@@ -1,0 +1,588 @@
+package com.gnet.app.core
+
+import com.gnet.app.ca.CaManager
+import com.gnet.app.data.GNetSettings
+import com.gnet.app.data.LogStore
+import com.gnet.app.data.Mode
+import com.gnet.app.data.StatsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
+import javax.net.ssl.SSLSocket
+
+/**
+ * Local proxy core: HTTP proxy (default 8085) + SOCKS5 (default 8086).
+ *
+ * HTTPS handling: the client TLS session is terminated locally with a
+ * per-domain leaf cert from the per-user CA (MITM), the plaintext HTTP
+ * request is then dispatched by mode:
+ *  - APPS_SCRIPT: JSON envelope via [RelayClient] (outbound = `o` field)
+ *  - DIRECT / fronting group: SNI-rewrite tunnel to the front IP
+ * Raw TCP (non-HTTP/TLS, e.g. Telegram MTProto) goes to the upstream
+ * SOCKS5 if configured, else direct.
+ */
+class ProxyCore(
+    private val caManager: CaManager,
+    @Volatile var settings: GNetSettings,
+) {
+    val relay = RelayClient(settings)
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var running = false
+    private var httpServer: ServerSocket? = null
+    private var socksServer: ServerSocket? = null
+
+    fun updateSettings(new: GNetSettings) {
+        settings = new
+        relay.settings = new
+    }
+
+    @Synchronized
+    fun start() {
+        if (running) return
+        val bind = if (settings.listenAll) "0.0.0.0" else "127.0.0.1"
+        httpServer = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(InetAddress.getByName(bind), settings.httpPort))
+        }
+        socksServer = ServerSocket().apply {
+            reuseAddress = true
+            bind(InetSocketAddress(InetAddress.getByName(bind), settings.socksPort))
+        }
+        running = true
+        LogStore.log(
+            "proxy",
+            "HTTP $bind:${settings.httpPort}  SOCKS5 $bind:${settings.socksPort}" +
+                if (settings.listenAll) " (hotspot sharing ON)" else "",
+        )
+        acceptLoop(httpServer!!, "http") { handleHttpProxy(it) }
+        acceptLoop(socksServer!!, "socks") { handleSocks(it) }
+    }
+
+    @Synchronized
+    fun stop() {
+        running = false
+        runCatching { httpServer?.close() }
+        runCatching { socksServer?.close() }
+        httpServer = null; socksServer = null
+        LogStore.log("proxy", "stopped")
+    }
+
+    val isRunning: Boolean get() = running
+
+    private fun acceptLoop(server: ServerSocket, name: String, handler: (Socket) -> Unit) {
+        scope.launch {
+            while (running) {
+                val client = try {
+                    server.accept()
+                } catch (e: Exception) {
+                    if (running) LogStore.log(name, "accept failed: ${e.message}")
+                    break
+                }
+                launch {
+                    runCatching { handler(client) }
+                        .onFailure { LogStore.log(name, "conn error: ${it.message}") }
+                    runCatching { client.close() }
+                }
+            }
+        }
+    }
+
+    // ── HTTP proxy ───────────────────────────────────────────────────────
+
+    private fun handleHttpProxy(client: Socket) {
+        client.tcpNoDelay = true
+        val input = BufferedInputStream(client.inputStream)
+        val out = client.outputStream
+        val request = HttpUtil.readRequest(input) ?: return
+
+        if (request.method == "CONNECT") {
+            val hostPort = request.target
+            val host = hostPort.substringBefore(':')
+            val port = hostPort.substringAfter(':', "443").toIntOrNull() ?: 443
+            out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
+            out.flush()
+            handleTlsStream(client, input, host, port)
+            return
+        }
+
+        // Plain HTTP, absolute-form target.
+        val uri = runCatching { URI(request.target) }.getOrNull()
+        if (uri == null || uri.host == null) {
+            HttpUtil.writeSimple(out, 400, "G-net: expected absolute-form URL or CONNECT")
+            return
+        }
+        val response = dispatchHttp(
+            method = request.method,
+            url = request.target,
+            host = uri.host,
+            headers = HttpUtil.scrub(request.headers),
+            body = request.body,
+        )
+        HttpUtil.writeResponse(out, response, keepAlive = false)
+    }
+
+    // ── SOCKS5 ───────────────────────────────────────────────────────────
+
+    private fun handleSocks(client: Socket) {
+        client.tcpNoDelay = true
+        val input = BufferedInputStream(client.inputStream)
+        val out = client.outputStream
+
+        val version = input.read()
+        if (version != 5) return
+        val nMethods = input.read()
+        if (nMethods < 0) return
+        repeat(nMethods) { input.read() }
+        out.write(byteArrayOf(5, 0)); out.flush() // no-auth
+
+        val header = ByteArray(4)
+        if (!readFully(input, header)) return
+        val cmd = header[1].toInt()
+        val atyp = header[3].toInt()
+        val host: String = when (atyp) {
+            1 -> {
+                val b = ByteArray(4); if (!readFully(input, b)) return
+                InetAddress.getByAddress(b).hostAddress
+            }
+            3 -> {
+                val len = input.read(); if (len < 0) return
+                val b = ByteArray(len); if (!readFully(input, b)) return
+                String(b, Charsets.UTF_8)
+            }
+            4 -> {
+                val b = ByteArray(16); if (!readFully(input, b)) return
+                InetAddress.getByAddress(b).hostAddress
+            }
+            else -> return
+        }
+        val portBytes = ByteArray(2)
+        if (!readFully(input, portBytes)) return
+        val port = ((portBytes[0].toInt() and 0xFF) shl 8) or (portBytes[1].toInt() and 0xFF)
+
+        if (cmd != 1) { // only CONNECT (UDP ASSOCIATE: see README TODO)
+            out.write(byteArrayOf(5, 7, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush()
+            return
+        }
+        out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0)); out.flush()
+
+        // Sniff the first bytes: TLS ClientHello -> MITM path (SNI gives the
+        // real domain even when SOCKS target was an IP, e.g. from TUN);
+        // HTTP -> parse; anything else -> raw TCP.
+        input.mark(8192)
+        val first = input.read()
+        input.reset()
+        when {
+            first == 0x16 -> {
+                val sni = peekClientHelloSni(input)
+                handleTlsStream(client, input, sni ?: host, port)
+            }
+            first in 'A'.code..'Z'.code -> handlePlainHttpStream(client, input, host, port)
+            else -> handleRawTcp(client, input, host, port)
+        }
+    }
+
+    private fun handlePlainHttpStream(
+        client: Socket, input: BufferedInputStream, host: String, port: Int,
+    ) {
+        val out = client.outputStream
+        while (true) {
+            val request = HttpUtil.readRequest(input) ?: return
+            val path = if (request.target.startsWith("http")) request.target
+            else "http://$host${if (port == 80) "" else ":$port"}${request.target}"
+            val response = dispatchHttp(
+                request.method, path, host,
+                HttpUtil.scrub(request.headers), request.body,
+            )
+            val keepAlive = request.header("connection")
+                ?.equals("close", true) != true
+            HttpUtil.writeResponse(out, response, keepAlive)
+            if (!keepAlive) return
+        }
+    }
+
+    // ── TLS / MITM ───────────────────────────────────────────────────────
+
+    /**
+     * Terminate client TLS with a leaf cert for [host], then serve HTTP
+     * requests inside. If MITM fails (pinned app, no CA trust), fall back
+     * to raw piping via upstream/direct so the app still works unproxied
+     * at the HTTP layer.
+     */
+    private fun handleTlsStream(
+        client: Socket, input: BufferedInputStream, host: String, port: Int,
+    ) {
+        val ssl: SSLSocket = try {
+            val factory = caManager.serverSocketFactoryFor(host)
+            // Android's SSLSocketFactory has no (Socket, InputStream, Boolean)
+            // overload; feed any bytes already buffered by [input] (e.g. the
+            // start of the ClientHello read past CONNECT headers) through a
+            // delegating socket whose input stream replays them first.
+            val buffered = ByteArray(input.available())
+            if (buffered.isNotEmpty()) {
+                var off = 0
+                while (off < buffered.size) {
+                    val n = input.read(buffered, off, buffered.size - off)
+                    if (n < 0) break
+                    off += n
+                }
+            }
+            val wrapped = if (buffered.isEmpty()) client
+            else LeftoverSocket(client, buffered)
+            (factory.createSocket(wrapped, host, port, true) as SSLSocket).apply {
+                useClientMode = false
+                startHandshake()
+            }
+        } catch (e: Exception) {
+            LogStore.log("mitm", "TLS terminate failed for $host (${e.message}); raw pipe")
+            // Bytes may already be consumed by the failed handshake; a clean
+            // fallback isn't possible on this connection. Close it — apps
+            // that pin certs should bypass G-net or use upstream raw mode
+            // via SOCKS with a non-TLS first byte. (Documented limitation.)
+            StatsStore.onError("MITM failed for $host")
+            return
+        }
+
+        val sslIn = BufferedInputStream(ssl.inputStream)
+        val sslOut = ssl.outputStream
+        while (true) {
+            val request = try {
+                HttpUtil.readRequest(sslIn)
+            } catch (e: Exception) {
+                return
+            } ?: return
+
+            if (request.header("upgrade")?.equals("websocket", true) == true) {
+                // WebSockets can't ride the request/response relay.
+                if (settings.mode == Mode.DIRECT || settings.frontingGroupFor(host) != null) {
+                    pipeWebSocketUpgrade(ssl, request, host, port)
+                } else {
+                    HttpUtil.writeSimple(
+                        sslOut, 501,
+                        "G-net: WebSocket not supported in Apps Script relay mode",
+                    )
+                }
+                return
+            }
+
+            val path = if (request.target.startsWith("http")) request.target
+            else "https://$host${if (port == 443) "" else ":$port"}${request.target}"
+            val response = dispatchHttp(
+                request.method, path, host,
+                HttpUtil.scrub(request.headers), request.body,
+            )
+            val keepAlive = request.header("connection")
+                ?.equals("close", true) != true
+            HttpUtil.writeResponse(sslOut, response, keepAlive)
+            if (!keepAlive) return
+        }
+    }
+
+    private fun pipeWebSocketUpgrade(
+        ssl: SSLSocket, request: HttpRequest, host: String, port: Int,
+    ) {
+        val group = settings.frontingGroupFor(host)
+        val upstream: Socket = if (group != null) {
+            TlsUtil.connectPinned(
+                group.frontIp ?: settings.googleIp, 443, group.frontSni,
+            )
+        } else {
+            TlsUtil.connectHost(host, port)
+        }
+        val head = buildString {
+            append(request.method).append(' ').append(request.target).append(" HTTP/1.1\r\n")
+            request.headers.forEach { (k, v) -> append(k).append(": ").append(v).append("\r\n") }
+            append("\r\n")
+        }
+        upstream.outputStream.write(head.toByteArray(Charsets.ISO_8859_1))
+        upstream.outputStream.flush()
+        pipeBothWays(ssl, upstream)
+    }
+
+    // ── Dispatch ─────────────────────────────────────────────────────────
+
+    /** Route one plaintext HTTP request by mode / fronting group. */
+    private fun dispatchHttp(
+        method: String,
+        url: String,
+        host: String,
+        headers: LinkedHashMap<String, String>,
+        body: ByteArray,
+    ): HttpResponse {
+        val group = settings.frontingGroupFor(host)
+        return try {
+            when {
+                group != null -> frontedFetch(method, url, host, headers, body, group.frontSni, group.frontIp)
+                settings.mode == Mode.DIRECT -> directFetch(method, url, host, headers, body)
+                else -> relayFetch(method, url, host, headers, body)
+            }.also {
+                StatsStore.onRequest(body.size.toLong(), it.body.size.toLong())
+            }
+        } catch (e: Exception) {
+            StatsStore.onError("$method $host: ${e.message}")
+            LogStore.log("proxy", "$method $url failed: ${e.message}")
+            HttpResponse(
+                502, "Bad Gateway",
+                linkedMapOf("Content-Type" to "text/plain; charset=utf-8"),
+                "G-net error: ${e.message}".toByteArray(),
+            )
+        }
+    }
+
+    private fun relayFetch(
+        method: String, url: String, host: String,
+        headers: Map<String, String>, body: ByteArray,
+    ): HttpResponse {
+        val outbound = settings.outboundFor(host)
+        val item = RelayItem(
+            url = url,
+            method = method,
+            headers = headers,
+            body = body.takeIf { it.isNotEmpty() },
+            contentType = HttpUtil.headerOf(headers, "content-type"),
+            followRedirects = true,
+            outbound = outbound.inlineJson ?: outbound.id,
+            outboundIsInline = outbound.inlineJson != null,
+        )
+        val result = runBlocking { relay.fetch(item) }
+        return HttpResponse(
+            result.status, HttpUtil.reasonFor(result.status),
+            result.headers, result.body,
+        )
+    }
+
+    /** SNI-rewrite tunnel: TLS to front IP with front SNI, real Host inside. */
+    private fun frontedFetch(
+        method: String, url: String, host: String,
+        headers: Map<String, String>, body: ByteArray,
+        frontSni: String, frontIp: String?,
+    ): HttpResponse {
+        val uri = URI(url)
+        val path = (uri.rawPath.ifBlank { "/" }) + (uri.rawQuery?.let { "?$it" } ?: "")
+        TlsUtil.connectPinned(frontIp ?: settings.googleIp, 443, frontSni).use { socket ->
+            return httpOverSocket(socket, method, path, host, headers, body)
+        }
+    }
+
+    private fun directFetch(
+        method: String, url: String, host: String,
+        headers: Map<String, String>, body: ByteArray,
+    ): HttpResponse {
+        val uri = URI(url)
+        val isTls = uri.scheme.equals("https", true)
+        val port = if (uri.port > 0) uri.port else if (isTls) 443 else 80
+        val path = (uri.rawPath.ifBlank { "/" }) + (uri.rawQuery?.let { "?$it" } ?: "")
+        val socket: Socket = if (isTls) TlsUtil.connectHost(host, port)
+        else Socket().apply {
+            connect(InetSocketAddress(host, port), 15_000); soTimeout = 60_000
+        }
+        socket.use { return httpOverSocket(it, method, path, host, headers, body) }
+    }
+
+    private fun httpOverSocket(
+        socket: Socket, method: String, path: String, host: String,
+        headers: Map<String, String>, body: ByteArray,
+    ): HttpResponse {
+        val out = socket.outputStream
+        val head = buildString {
+            append(method).append(' ').append(path).append(" HTTP/1.1\r\n")
+            append("Host: ").append(host).append("\r\n")
+            for ((k, v) in HttpUtil.scrub(headers, dropHost = true)) {
+                append(k).append(": ").append(v).append("\r\n")
+            }
+            if (body.isNotEmpty() || method in setOf("POST", "PUT", "PATCH")) {
+                append("Content-Length: ").append(body.size).append("\r\n")
+            }
+            append("Connection: close\r\n\r\n")
+        }
+        out.write(head.toByteArray(Charsets.ISO_8859_1))
+        if (body.isNotEmpty()) out.write(body)
+        out.flush()
+        return HttpUtil.readResponse(BufferedInputStream(socket.inputStream), method)
+            ?: throw IllegalStateException("empty response from $host")
+    }
+
+    // ── Raw TCP ──────────────────────────────────────────────────────────
+
+    private fun handleRawTcp(
+        client: Socket, input: BufferedInputStream, host: String, port: Int,
+    ) {
+        val upstreamSpec = settings.upstreamSocks.trim()
+        val remote: Socket = if (upstreamSpec.isNotEmpty()) {
+            val (uh, up) = parseHostPort(upstreamSpec, 1080)
+            socks5Connect(uh, up, host, port)
+        } else {
+            Socket().apply {
+                connect(InetSocketAddress(host, port), 15_000)
+                tcpNoDelay = true
+            }
+        }
+        LogStore.log(
+            "raw", "TCP $host:$port via " +
+                if (upstreamSpec.isNotEmpty()) "upstream $upstreamSpec" else "direct",
+        )
+        pipeBothWays(client, remote, clientInput = input)
+    }
+
+    /** Minimal SOCKS5 client for upstream chaining. */
+    fun socks5Connect(
+        proxyHost: String, proxyPort: Int, host: String, port: Int,
+    ): Socket {
+        val socket = Socket()
+        socket.connect(InetSocketAddress(proxyHost, proxyPort), 15_000)
+        socket.tcpNoDelay = true
+        val out = socket.outputStream
+        val input = BufferedInputStream(socket.inputStream)
+        out.write(byteArrayOf(5, 1, 0)); out.flush()
+        val hello = ByteArray(2)
+        check(readFully(input, hello) && hello[1].toInt() == 0) {
+            "upstream SOCKS5 auth not supported"
+        }
+        val hostBytes = host.toByteArray(Charsets.UTF_8)
+        val req = ByteArrayOutputStream().apply {
+            write(byteArrayOf(5, 1, 0, 3, hostBytes.size.toByte()))
+            write(hostBytes)
+            write((port shr 8) and 0xFF); write(port and 0xFF)
+        }
+        out.write(req.toByteArray()); out.flush()
+        val reply = ByteArray(4)
+        check(readFully(input, reply) && reply[1].toInt() == 0) {
+            "upstream SOCKS5 connect failed (${reply.getOrNull(1)})"
+        }
+        when (reply[3].toInt()) {
+            1 -> readFully(input, ByteArray(4))
+            3 -> { val len = input.read(); readFully(input, ByteArray(len)) }
+            4 -> readFully(input, ByteArray(16))
+        }
+        readFully(input, ByteArray(2))
+        return socket
+    }
+
+    private fun pipeBothWays(
+        a: Socket, b: Socket, clientInput: InputStream? = null,
+    ) {
+        val t = Thread {
+            runCatching { pump(b.inputStream, a.outputStream, down = true) }
+            runCatching { a.close() }
+        }
+        t.isDaemon = true; t.start()
+        runCatching { pump(clientInput ?: a.inputStream, b.outputStream, down = false) }
+        runCatching { b.close() }
+        t.join(2_000)
+    }
+
+    private fun pump(input: InputStream, out: OutputStream, down: Boolean) {
+        val buf = ByteArray(16 * 1024)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            out.write(buf, 0, n); out.flush()
+            StatsStore.onBytes(up = if (down) 0 else n.toLong(), down = if (down) n.toLong() else 0)
+        }
+    }
+
+    // ── ClientHello SNI peek ─────────────────────────────────────────────
+
+    /** Parse SNI from a TLS ClientHello without consuming the stream. */
+    private fun peekClientHelloSni(input: BufferedInputStream): String? {
+        input.mark(8192)
+        return try {
+            val record = ByteArray(5)
+            if (!readFully(input, record)) return null
+            val recordLen = ((record[3].toInt() and 0xFF) shl 8) or (record[4].toInt() and 0xFF)
+            val body = ByteArray(minOf(recordLen, 8192 - 5))
+            if (!readFully(input, body)) return null
+            parseSni(body)
+        } catch (e: Exception) {
+            null
+        } finally {
+            input.reset()
+        }
+    }
+
+    private fun parseSni(body: ByteArray): String? {
+        // Handshake: type(1) len(3) version(2) random(32) sessionIdLen(1)+id
+        // cipherSuitesLen(2)+suites compressionLen(1)+methods extensionsLen(2)...
+        var i = 0
+        fun u8(): Int = body[i++].toInt() and 0xFF
+        fun u16(): Int { val v = ((body[i].toInt() and 0xFF) shl 8) or (body[i + 1].toInt() and 0xFF); i += 2; return v }
+        if (body.size < 44 || u8() != 1) return null
+        i += 3 + 2 + 32
+        val sessionLen = u8(); i += sessionLen
+        val cipherLen = u16(); i += cipherLen
+        val compressionLen = u8(); i += compressionLen
+        if (i + 2 > body.size) return null
+        val extTotal = u16()
+        val extEnd = minOf(body.size, i + extTotal)
+        while (i + 4 <= extEnd) {
+            val type = u16(); val len = u16()
+            if (type == 0) { // server_name
+                var j = i + 2 // list length
+                if (j + 3 > body.size) return null
+                val nameType = body[j].toInt() and 0xFF; j++
+                val nameLen = ((body[j].toInt() and 0xFF) shl 8) or (body[j + 1].toInt() and 0xFF); j += 2
+                if (nameType != 0 || j + nameLen > body.size) return null
+                return String(body, j, nameLen, Charsets.UTF_8)
+            }
+            i += len
+        }
+        return null
+    }
+
+    companion object {
+        fun readFully(input: InputStream, buf: ByteArray): Boolean {
+            var off = 0
+            while (off < buf.size) {
+                val n = input.read(buf, off, buf.size - off)
+                if (n < 0) return false
+                off += n
+            }
+            return true
+        }
+
+        fun parseHostPort(spec: String, defaultPort: Int): Pair<String, Int> {
+            val idx = spec.lastIndexOf(':')
+            return if (idx > 0) {
+                spec.substring(0, idx) to (spec.substring(idx + 1).toIntOrNull() ?: defaultPort)
+            } else spec to defaultPort
+        }
+    }
+}
+
+/** Socket delegating to [delegate], replaying [leftover] bytes first. */
+private class LeftoverSocket(
+    private val delegate: Socket,
+    leftover: ByteArray,
+) : Socket() {
+    private val input: InputStream = java.io.SequenceInputStream(
+        java.io.ByteArrayInputStream(leftover),
+        delegate.inputStream,
+    )
+
+    override fun getInputStream(): InputStream = input
+    override fun getOutputStream(): OutputStream = delegate.outputStream
+    override fun close() = delegate.close()
+    override fun shutdownInput() = delegate.shutdownInput()
+    override fun shutdownOutput() = delegate.shutdownOutput()
+    override fun getInetAddress(): InetAddress? = delegate.inetAddress
+    override fun getLocalAddress(): InetAddress? = delegate.localAddress
+    override fun getPort(): Int = delegate.port
+    override fun getLocalPort(): Int = delegate.localPort
+    override fun isConnected(): Boolean = delegate.isConnected
+    override fun isClosed(): Boolean = delegate.isClosed
+    override fun setSoTimeout(timeout: Int) { delegate.soTimeout = timeout }
+    override fun getSoTimeout(): Int = delegate.soTimeout
+    override fun setTcpNoDelay(on: Boolean) { delegate.tcpNoDelay = on }
+    override fun getTcpNoDelay(): Boolean = delegate.tcpNoDelay
+}

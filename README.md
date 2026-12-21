@@ -1,0 +1,331 @@
+# G-net
+
+Free DPI bypass with selectable outbounds. The G-net client talks to your own
+Google Apps Script (SNI-fronted as `www.google.com`), the script relays to
+your Cloudflare Worker, and the Worker fetches the target through an outbound
+you choose **per request**: direct, an HTTP proxy, a SOCKS5 proxy, or a
+VLESS-over-WebSocket config.
+
+Inspired by [MasterHttpRelayVPN](https://github.com/masterking32/MasterHttpRelayVPN)
+and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-RUST)
+(MIT). G-net code is written fresh; the relay pattern is theirs.
+
+> Phase 1 (this folder): `Code.gs` + `worker.js` + logo + tests.
+> The Android app (native Kotlin, per-user random CA, Material UI) is phase 2,
+> along with tunnel mode. See [Phase 2 plan](#phase-2-plan).
+
+## Architecture
+
+```
+┌────────────┐  TLS, SNI=www.google.com   ┌──────────────────┐
+│ G-net app  │ ─────────────────────────▶ │ Google edge      │
+│ (MITM CA,  │   Host: script.google.com  │  └▶ Apps Script  │
+│  HTTP/     │ ◀───────────────────────── │     (Code.gs)    │
+│  SOCKS5)   │      JSON envelope         └────────┬─────────┘
+└────────────┘                                     │ UrlFetchApp
+                                          ┌────────▼─────────┐
+                                          │ Cloudflare Worker│
+                                          │    (worker.js)   │
+                                          └────────┬─────────┘
+                        outbound `o` per item      │
+              ┌──────────────┬──────────────┬──────┴───────┐
+              ▼              ▼              ▼              ▼
+           direct        HTTP proxy      SOCKS5        VLESS-WS
+           (fetch)     (connect+TLS)  (connect+TLS)  (WS upgrade)
+              └──────────────┴──────┬───────┴──────────────┘
+                                    ▼
+                                 target site
+```
+
+Why this shape:
+
+- **Apps Script can't read HTTP headers** in `doPost`, so outbound selection
+  travels inside the JSON envelope as field `o` (an outbound id string),
+  per item, including inside batches.
+- **Outbound definitions live in Cloudflare KV** (bound to the Worker), so
+  proxy/VLESS credentials never pass through Google during normal traffic
+  and never sit in the client. The client only knows ids like `"my-socks"`,
+  and manages the definitions through the Worker's
+  [management API](#management-api-kv-backed-outbounds) — add a proxy in
+  the app, it lands in KV, no Worker redeploy. (Inline `o: {...}` objects
+  are supported for personal testing — with a warning, and they can be
+  disabled.)
+- The Apps Script is a **thin relay**: auth, header scrubbing, chunking.
+  All protocol work is in the Worker, where it's easy to update.
+
+## Deploy
+
+Order matters: Worker first (the script needs its URL), then Apps Script,
+then the client.
+
+### 1. Cloudflare Worker
+
+1. Create a Worker (dashboard paste, or `wrangler deploy worker.js`).
+2. Set the auth key: either edit `AUTH_KEY` at the top of `worker.js`, or
+   (better) add a Worker **secret** named `AUTH_KEY`. Use a long random
+   string. Until it's set, the Worker refuses everything (fail-closed).
+3. **Create the KV namespace** (this is where your proxies live):
+   dashboard → Storage & Databases → KV → Create namespace, e.g.
+   `g-net-outbounds`. Then Worker → Settings → Bindings → Add → KV
+   namespace, variable name **`OUTBOUNDS_KV`**, select the namespace.
+   (Wrangler: `[[kv_namespaces]] binding = "OUTBOUNDS_KV"`, `id = "..."`.)
+   The Worker stores one key, `outbounds`, holding a JSON object
+   `{id: definition}`. Without the binding, relay traffic still works
+   with built-in/env outbounds, but management writes return `503`.
+4. Add a second Worker **secret** `ADMIN_KEY` (different from `AUTH_KEY`)
+   for the management API. If unset, the API falls back to `AUTH_KEY`.
+5. Note the Worker URL, e.g. `https://g-net.<you>.workers.dev/`.
+   A GET on it returns `G-net worker` (health check / decoy).
+6. Add your first proxy via the API (or later from the app) — see
+   [Management API](#management-api-kv-backed-outbounds). Static
+   definitions in the `OUTBOUNDS` object / env `OUTBOUNDS_JSON` still
+   work and merge underneath KV (precedence: built-ins ← code ← env
+   JSON ← **KV wins**).
+
+### 2. Google Apps Script
+
+1. [script.google.com](https://script.google.com) → New project → paste
+   `Code.gs`.
+2. Set `AUTH_KEY` (same value as the Worker) and `WORKER_URL` (step 1.4).
+   Until both are replaced, every request gets a decoy page.
+3. Deploy → New deployment → **Web app**, Execute as **Me**, access
+   **Anyone**. Copy the **Deployment ID**.
+4. Updating later: Deploy → Manage deployments → edit → New version
+   (keeps the same Deployment ID).
+
+### 3. Client
+
+Give the G-net app (phase 2) / any mhrv-compatible client:
+
+- Apps Script **Deployment ID** (one per Google account; more accounts =
+  more quota/concurrency),
+- the **AUTH_KEY** (and **ADMIN_KEY** for the Outbounds section),
+- the outbound **id** to use by default (e.g. `direct`, `my-socks`),
+  switchable per request/app in the client UI.
+
+## Outbound config format
+
+```js
+const OUTBOUNDS = {
+  direct: { type: 'direct' },
+
+  'my-http': {                      // HTTP proxy
+    type: 'http-proxy',
+    host: 'proxy.example.com', port: 8080,
+    username: 'user', password: 'pass',        // optional
+  },
+
+  'my-socks': {                     // SOCKS5 (domain targets stay domains,
+    type: 'socks5',                 // DNS resolves at the proxy)
+    host: 'socks.example.com', port: 1080,
+    username: 'user', password: 'pass',        // optional
+  },
+
+  'my-vless': {                     // VLESS over WebSocket
+    type: 'vless-ws',
+    url: 'wss://vless.example.com/path',
+    uuid: '00000000-0000-4000-8000-000000000000',
+    // host: 'cdn.example.com',     // optional Host header override
+  },
+};
+```
+
+Add `"enabled": false` to an outbound to park it without deleting it.
+The same object shape works in `OUTBOUNDS_JSON` / KV and (discouraged) as an
+inline `o: {...}` in a request item. An optional `"label"` string is kept
+for display in the app.
+
+## Management API (KV-backed outbounds)
+
+Proxies are managed through an API and stored in KV — no code edits, no
+redeploy. Two paths, same handlers, same responses:
+
+**Direct** (preferred — app/curl/panel straight to the Worker, admin key
+in a header):
+
+| endpoint | body | result |
+|---|---|---|
+| `GET /api/outbounds` | — | `{ok, outbounds:{id:def…}, sources:{id:"kv"\|"env"\|"builtin"}, kv:true}` — passwords/UUIDs **masked**, never returned in full |
+| `POST /api/outbounds` | `{id, ...def}` (or `{id, def}`) | upsert into KV → `{ok, id, outbound}` (masked) |
+| `DELETE /api/outbounds/:id` | — | delete from KV (`direct` refused; code/env-defined ids return 404) |
+| `POST /api/outbounds/test` | `{id}` or `{def}`, optional `url` | probe through that outbound → `{ok, status, ms}` or `{ok:false, ms, error}` |
+
+Auth: header `x-admin-key` must match the `ADMIN_KEY` secret (or `AUTH_KEY`
+if no `ADMIN_KEY` is set). Missing/wrong → `401`; unconfigured → `503`;
+invalid definition → `400` with a reason; no KV binding on writes → `503`.
+
+```sh
+W=https://g-net.<you>.workers.dev
+# add a SOCKS5 proxy
+curl -X POST $W/api/outbounds -H "x-admin-key: $ADMIN_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"my-socks","type":"socks5","host":"socks.example.com",
+       "port":1080,"username":"u","password":"p","label":"Home"}'
+# add a VLESS-WS config
+curl -X POST $W/api/outbounds -H "x-admin-key: $ADMIN_KEY" \
+  -H 'Content-Type: application/json' \
+  -d '{"id":"my-vless","type":"vless-ws",
+       "url":"wss://vless.example.com/path",
+       "uuid":"00000000-0000-4000-8000-000000000000"}'
+curl $W/api/outbounds -H "x-admin-key: $ADMIN_KEY"          # list (masked)
+curl -X POST $W/api/outbounds/test -H "x-admin-key: $ADMIN_KEY" \
+  -H 'Content-Type: application/json' -d '{"id":"my-socks"}' # probe
+curl -X DELETE $W/api/outbounds/my-socks -H "x-admin-key: $ADMIN_KEY"
+```
+
+**Via Apps Script relay** (when `workers.dev` is filtered and the app
+can't reach the Worker directly): the client sends a management envelope
+to the script, which forwards it untouched to `POST /api/relay-op`:
+
+```jsonc
+{ "k": "<AUTH_KEY>", "op": "outbounds.upsert",
+  "admin": "<ADMIN_KEY>",
+  "data": { "id": "my-socks", "type": "socks5",
+            "host": "socks.example.com", "port": 1080 } }
+// op: outbounds.list | outbounds.upsert | outbounds.delete | outbounds.test
+// data: {} | {id, ...def} | {id} | {id}|{def}   — response = same JSON as direct
+```
+
+⚠ In the relay path the admin key and any proxy credentials in `data`
+**transit Google** (unavoidable — that's the road in). Prefer the direct
+path when reachable, and always use a separate `ADMIN_KEY` distinct from
+`AUTH_KEY` so a leaked relay key can't rewrite your outbounds.
+
+**App flow:** the Outbounds section lists via `outbounds.list` (masked —
+the app never needs the secrets back), "add proxy" sends
+`outbounds.upsert`, swipe/delete sends `outbounds.delete`, the test button
+sends `outbounds.test`, and the "current outbound" selector just sets
+which id goes into field `o` of traffic envelopes. Sources let the UI
+mark code/env-defined entries as non-editable.
+
+**KV notes:** free tier is roughly 100k reads/day, **1k writes/day**,
+1 GB storage (check your dashboard) — plenty for outbound management,
+which is why writes are one key holding the whole object. KV is
+eventually consistent: a change can take up to ~60 s to propagate
+globally, and the Worker additionally caches the KV read in-isolate for
+10 s to save read quota (writes through the same isolate are visible
+immediately). So after adding a proxy, give it a few seconds before
+judging a test from a different network/region.
+
+## Protocol spec
+
+Request (client → Apps Script → Worker; the script forwards verbatim after
+scrubbing):
+
+```jsonc
+// single
+{ "k": "<AUTH_KEY>", "u": "https://example.com/", "m": "GET",
+  "h": { "User-Agent": "..." }, "b": "<base64 body>", "ct": "text/plain",
+  "r": true, "o": "my-socks" }
+
+// batch (script forwards to the Worker in chunks of 40)
+{ "k": "<AUTH_KEY>", "q": [ { "u": "...", "o": "direct" }, { "u": "...", "o": "my-vless" } ] }
+```
+
+| field | meaning |
+|---|---|
+| `k` | auth key (required, top level only) |
+| `u` | target URL, `http:`/`https:` only |
+| `m` | method, default `GET` |
+| `h` | request headers (hop-by-hop + identity headers are scrubbed) |
+| `b` | request body, base64 (ignored for GET/HEAD) |
+| `ct` | content type if `h` has none |
+| `r` | follow redirects, default `true` (max 5 on manual paths) |
+| `o` | outbound id string (default `"direct"`) or inline object |
+| `op`/`admin`/`data` | management op instead of traffic (see Management API) |
+
+Response:
+
+```jsonc
+{ "s": 200, "h": { "content-type": "...", "set-cookie": "a=1\nb=2" }, "b": "<base64>" }
+{ "e": "human-readable error" }              // per item, never kills a batch
+{ "q": [ /* one response per batch item, same order */ ] }
+```
+
+Notes: bodies are raw bytes in base64 — gzip responses pass through as-is
+(`Accept-Encoding: gzip` is offered on manual paths; brotli is not).
+Repeated response headers (notably `Set-Cookie`) are folded with `\n`.
+
+## Known limitations
+
+- **https via http-proxy/socks5** uses `connect()` + `startTls()`. On
+  Cloudflare's production edge the SNI sent by `startTls` may be derived
+  from the `connect()` hostname (the proxy) rather than
+  `expectedServerHostname` (the target), so some targets reject the
+  handshake or serve a mismatched cert. http targets via proxy and https
+  via `direct` are unaffected. If https-via-proxy fails while
+  http-via-proxy works, this is why.
+- **vless-ws is http-only in phase 1.** https targets need a TLS client
+  inside the VLESS TCP stream, which Workers doesn't offer as a primitive.
+  They return a clear per-item error. Phase 2 tunnel mode fixes this.
+- **`connect()` cannot dial Cloudflare IP ranges.** A SOCKS5/HTTP proxy
+  hosted behind Cloudflare IPs is unreachable as an outbound. VLESS-WS via
+  `fetch` Upgrade works fine against Cloudflare-hosted servers — that's
+  the usual setup.
+- **Quotas.** Apps Script free tier: ~20,000 `UrlFetchApp` calls/day per
+  Google account, 50 MB per fetch, 30 concurrent executions per account.
+  Batching helps: one chunk of 40 items = 1 UrlFetchApp call. Workers free
+  tier: 100k requests/day; each batch chunk is 1 Worker request but up to
+  40 subrequests (mind the subrequest limit on the free plan).
+- **Request/response only.** No WebSockets, no raw TCP, no UDP through the
+  relay in phase 1 (Telegram MTProto etc. need phase 2 tunnel mode).
+- **Google sees the envelope**: target URLs and headers of relayed
+  requests (same trust model as mhrv). Outbound credentials in the Worker
+  are *not* visible to Google; inline `o: {...}` credentials are.
+- Response cap 32 MB per item in the Worker (Apps Script ceiling).
+
+## Security notes
+
+- `AUTH_KEY` gates client → script → Worker traffic. Treat it like a
+  password; rotate by changing it in both places + the client.
+- `ADMIN_KEY` (separate secret) gates outbound management. The direct API
+  takes it in the `x-admin-key` header; the relay path carries it in the
+  envelope through Google — one more reason to keep it distinct from
+  `AUTH_KEY` and to prefer the direct path. List responses mask
+  passwords/UUIDs, so the app/panel never holds outbound secrets.
+- Anyone with the admin key can point your traffic at their proxy —
+  guard it like the keys to the tunnel itself.
+- Bad auth / unconfigured script returns a decoy HTML page; the Worker
+  returns a plain `401`/`503` JSON (it's not the SNI-fronted surface).
+- Loop guards: the Worker refuses to fetch itself, refuses proxy→itself
+  targets, blocks cloud metadata hosts, and re-checks redirect targets.
+- The client's MITM CA is generated per user on-device (phase 2) and must
+  never be shared — same rule as mhrv / MITM-DomainFronting.
+
+## Tests
+
+```sh
+node --test test/*.test.mjs # unit tests (VLESS/SOCKS5 bytes, HTTP parser,
+                           # base64, outbound resolution, header scrubbing,
+                           # KV merge/masking/validation, admin auth direct
+                           # + relay-op, upsert/delete roundtrip, probe)
+node --check worker.js     # syntax (ESM)
+cp Code.gs /tmp/Code.js && node --check /tmp/Code.js
+```
+
+The harness strips the `cloudflare:sockets` import and evals `worker.js`
+in a `vm` with stubs, so no build step or wrangler is needed. Live-path
+testing (real proxy/VLESS servers) needs a deployed Worker — not covered
+here.
+
+## Phase 2 plan
+
+1. **Android app** — native Kotlin rewrite (not an mhrv-rs fork), clean
+   Material Design UI, feature parity with mhrv-rs: HTTP + SOCKS5 local
+   proxy, TUN mode, per-user **random CA generation** + install flow,
+   multi-deployment round-robin, SNI pool + `test-sni`, IP scanner,
+   direct/fronting-groups mode, upstream SOCKS5 chaining, stats/logs,
+   and an Outbounds section: send proxies to CF KV via the management
+   API (direct or relay-op), test them, and select the outbound for
+   current traffic (the selector only sets the `o` id — definitions and
+   secrets stay in KV).
+2. **Tunnel mode** — Durable Object in the Worker holding persistent
+   sessions; client batches tunnel ops through Apps Script (mhrv "full"
+   mode pattern). Unlocks raw TCP, TLS-in-VLESS (https via vless-ws),
+   Telegram/WhatsApp, UDP via SOCKS5 UDP ASSOCIATE.
+3. **Desktop client** — same core, CLI + tray UI (after Android).
+
+## Credits
+
+Relay concept and Apps Script pattern: masterking32 (MasterHttpRelayVPN),
+therealaleph (mhrv-rs, MIT). G-net is an independent implementation.

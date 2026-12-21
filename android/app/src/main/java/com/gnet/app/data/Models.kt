@@ -1,0 +1,243 @@
+package com.gnet.app.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class Mode { APPS_SCRIPT, DIRECT }
+
+/** An outbound as known by the app. Definitions (proxy/VLESS credentials)
+ *  live in the Cloudflare Worker; the app normally stores only id + label
+ *  and sends the id as envelope field `o`. [inlineJson] is the advanced
+ *  escape hatch: a full outbound object sent inline (passes through Google,
+ *  personal use only). */
+data class Outbound(
+    val id: String,
+    val label: String,
+    val inlineJson: String? = null,
+)
+
+/** Per-domain outbound rule. [pattern] is a suffix match: "example.com"
+ *  matches example.com and *.example.com; "*.example.com" same; "*" = all. */
+data class DomainRule(
+    val pattern: String,
+    val outboundId: String,
+) {
+    fun matches(host: String): Boolean {
+        val p = pattern.trim().lowercase().removePrefix("*.")
+        if (p == "*" || p.isEmpty()) return true
+        val h = host.lowercase()
+        return h == p || h.endsWith(".$p")
+    }
+}
+
+/**
+ * An outbound as stored in Cloudflare KV and returned by the management
+ * API. Secrets (password, uuid) come back masked from the Worker; when
+ * editing, a blank secret field means "keep the stored value" only if the
+ * backend supports it — the form warns to re-enter secrets on edit.
+ * Types: "direct", "http-proxy", "socks5", "vless-ws".
+ */
+data class RemoteOutbound(
+    val id: String,
+    val type: String,
+    val host: String? = null,
+    val port: Int? = null,
+    val username: String? = null,
+    val passwordMasked: String? = null,
+    val url: String? = null,
+    val uuidMasked: String? = null,
+) {
+    val summary: String
+        get() = when (type) {
+            "vless-ws" -> url ?: "vless-ws"
+            "direct" -> "Worker fetch"
+            else -> buildString {
+                username?.takeIf { it.isNotBlank() }?.let { append(it).append('@') }
+                append(host ?: "?")
+                port?.let { append(':').append(it) }
+            }
+        }
+
+    companion object {
+        fun fromJson(o: JSONObject): RemoteOutbound = RemoteOutbound(
+            id = o.optString("id"),
+            type = o.optString("type", "direct"),
+            host = o.optString("host").ifBlank { null },
+            port = if (o.has("port") && !o.isNull("port")) o.optInt("port") else null,
+            username = o.optString("username").ifBlank { null },
+            passwordMasked = o.optString("password").ifBlank { null },
+            url = o.optString("url").ifBlank { null },
+            uuidMasked = o.optString("uuid").ifBlank { null },
+        )
+    }
+}
+
+/** A domain-fronting group for direct mode: hosts in [domains] are reached
+ *  by TLS to [frontIp] (or the configured Google IP) with SNI [frontSni],
+ *  real host only in the HTTP Host header inside the tunnel. */
+data class FrontingGroup(
+    val name: String,
+    val domains: List<String>,
+    val frontSni: String,
+    val frontIp: String? = null,
+) {
+    fun matches(host: String): Boolean =
+        domains.any { DomainRule(it, "").matches(host) }
+}
+
+data class GNetSettings(
+    val mode: Mode = Mode.APPS_SCRIPT,
+    val scriptIds: List<String> = emptyList(),
+    val authKey: String = "",
+    val googleIp: String = "216.239.38.120",
+    val sniPool: List<String> = DEFAULT_SNI_POOL,
+    val httpPort: Int = 8085,
+    val socksPort: Int = 8086,
+    /** Hotspot sharing: listen on 0.0.0.0 instead of 127.0.0.1. */
+    val listenAll: Boolean = false,
+    /** "host:port" of an upstream SOCKS5 (e.g. local Xray) for raw TCP. */
+    val upstreamSocks: String = "",
+    val parallelRelay: Boolean = false,
+    val cacheEnabled: Boolean = true,
+    val vpnMode: Boolean = true,
+    val outbounds: List<Outbound> = listOf(Outbound("direct", "Direct (Worker fetch)")),
+    val selectedOutboundId: String = "direct",
+    val domainRules: List<DomainRule> = emptyList(),
+    val frontingGroups: List<FrontingGroup> = DEFAULT_FRONTING_GROUPS,
+    /** Worker base URL for direct outbound management (fallback path). */
+    val workerUrl: String = "",
+    /** Admin key for outbound management API. Separate from authKey.
+     *  Stored encrypted at rest (see SettingsStore); never exported. */
+    val adminKey: String = "",
+    /** true = manage outbounds via Apps Script envelope (preferred,
+     *  workers.dev may be filtered); false = direct HTTPS to Worker. */
+    val manageViaScript: Boolean = true,
+) {
+    fun outboundFor(host: String): Outbound {
+        val rule = domainRules.firstOrNull { it.matches(host) }
+        val id = rule?.outboundId ?: selectedOutboundId
+        return outbounds.firstOrNull { it.id == id }
+            ?: Outbound(id, id)
+    }
+
+    fun frontingGroupFor(host: String): FrontingGroup? =
+        frontingGroups.firstOrNull { it.matches(host) }
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("mode", mode.name)
+        put("scriptIds", JSONArray(scriptIds))
+        put("authKey", authKey)
+        put("googleIp", googleIp)
+        put("sniPool", JSONArray(sniPool))
+        put("httpPort", httpPort)
+        put("socksPort", socksPort)
+        put("listenAll", listenAll)
+        put("upstreamSocks", upstreamSocks)
+        put("parallelRelay", parallelRelay)
+        put("cacheEnabled", cacheEnabled)
+        put("vpnMode", vpnMode)
+        put("selectedOutboundId", selectedOutboundId)
+        put("workerUrl", workerUrl)
+        put("manageViaScript", manageViaScript)
+        // adminKey intentionally NOT exported; SettingsStore persists it
+        // separately, encrypted with an AndroidKeyStore key.
+        put("outbounds", JSONArray().apply {
+            outbounds.forEach { o ->
+                put(JSONObject().apply {
+                    put("id", o.id); put("label", o.label)
+                    o.inlineJson?.let { put("inlineJson", it) }
+                })
+            }
+        })
+        put("domainRules", JSONArray().apply {
+            domainRules.forEach { r ->
+                put(JSONObject().apply {
+                    put("pattern", r.pattern); put("outboundId", r.outboundId)
+                })
+            }
+        })
+        put("frontingGroups", JSONArray().apply {
+            frontingGroups.forEach { g ->
+                put(JSONObject().apply {
+                    put("name", g.name); put("domains", JSONArray(g.domains))
+                    put("frontSni", g.frontSni)
+                    g.frontIp?.let { put("frontIp", it) }
+                })
+            }
+        })
+    }
+
+    companion object {
+        val DEFAULT_SNI_POOL = listOf(
+            "www.google.com", "drive.google.com", "docs.google.com",
+            "mail.google.com", "calendar.google.com",
+        )
+
+        val DEFAULT_FRONTING_GROUPS = listOf(
+            FrontingGroup(
+                name = "Google",
+                domains = listOf(
+                    "google.com", "youtube.com", "youtu.be",
+                    "youtube-nocookie.com", "fonts.googleapis.com",
+                    "googleapis.com", "gstatic.com", "googleusercontent.com",
+                ),
+                frontSni = "www.google.com",
+            ),
+        )
+
+        fun fromJson(json: JSONObject): GNetSettings {
+            fun strList(key: String): List<String> {
+                val arr = json.optJSONArray(key) ?: return emptyList()
+                return List(arr.length()) { arr.optString(it) }.filter { it.isNotBlank() }
+            }
+            val d = GNetSettings()
+            return GNetSettings(
+                mode = runCatching { Mode.valueOf(json.optString("mode")) }
+                    .getOrDefault(d.mode),
+                scriptIds = strList("scriptIds"),
+                authKey = json.optString("authKey"),
+                googleIp = json.optString("googleIp", d.googleIp),
+                sniPool = strList("sniPool").ifEmpty { d.sniPool },
+                httpPort = json.optInt("httpPort", d.httpPort),
+                socksPort = json.optInt("socksPort", d.socksPort),
+                listenAll = json.optBoolean("listenAll", false),
+                upstreamSocks = json.optString("upstreamSocks"),
+                parallelRelay = json.optBoolean("parallelRelay", false),
+                cacheEnabled = json.optBoolean("cacheEnabled", true),
+                vpnMode = json.optBoolean("vpnMode", true),
+                selectedOutboundId = json.optString("selectedOutboundId", "direct"),
+                workerUrl = json.optString("workerUrl"),
+                adminKey = json.optString("adminKey"),
+                manageViaScript = json.optBoolean("manageViaScript", true),
+                outbounds = json.optJSONArray("outbounds")?.let { arr ->
+                    List(arr.length()) { i ->
+                        val o = arr.getJSONObject(i)
+                        Outbound(
+                            o.optString("id"), o.optString("label", o.optString("id")),
+                            o.optString("inlineJson").ifBlank { null },
+                        )
+                    }.filter { it.id.isNotBlank() }
+                }?.ifEmpty { d.outbounds } ?: d.outbounds,
+                domainRules = json.optJSONArray("domainRules")?.let { arr ->
+                    List(arr.length()) { i ->
+                        val r = arr.getJSONObject(i)
+                        DomainRule(r.optString("pattern"), r.optString("outboundId"))
+                    }.filter { it.pattern.isNotBlank() }
+                } ?: emptyList(),
+                frontingGroups = json.optJSONArray("frontingGroups")?.let { arr ->
+                    List(arr.length()) { i ->
+                        val g = arr.getJSONObject(i)
+                        val doms = g.optJSONArray("domains")
+                        FrontingGroup(
+                            g.optString("name"),
+                            if (doms == null) emptyList()
+                            else List(doms.length()) { doms.optString(it) },
+                            g.optString("frontSni", "www.google.com"),
+                            g.optString("frontIp").ifBlank { null },
+                        )
+                    }
+                } ?: d.frontingGroups,
+            )
+        }
+    }
+}

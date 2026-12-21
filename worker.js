@@ -1,0 +1,1299 @@
+/**
+ * G-net — Cloudflare Worker relay with selectable outbounds (phase 1)
+ * =====================================================================
+ *
+ *   G-net client -> Apps Script (Code.gs) -> THIS WORKER -> outbound -> target
+ *
+ * Outbounds: direct | http-proxy | socks5 | vless-ws.
+ * Selection is per request item, field `o` = outbound id defined below
+ * (Apps Script doPost cannot read HTTP headers, so selection travels in the
+ * JSON envelope, never in a header). Credentials live HERE, in the Worker,
+ * so they never pass through Google.
+ *
+ * Inline outbounds: an item may instead carry `o: {type:..., ...}`.
+ * ⚠ WARNING: inline outbound credentials pass through Google Apps Script
+ * (and sit in the client config). Personal use / testing only — prefer ids.
+ * Set ALLOW_INLINE_OUTBOUNDS = false (or env ALLOW_INLINE_OUTBOUNDS="false")
+ * to forbid them.
+ *
+ * Config overrides (optional, no code edit needed):
+ *   env.AUTH_KEY          — overrides AUTH_KEY below (use a Worker secret)
+ *   env.ADMIN_KEY         — management-API key (secret); falls back to AUTH_KEY
+ *   env.OUTBOUNDS_JSON    — JSON object merged over OUTBOUNDS below
+ *   env.OUTBOUNDS_KV      — KV binding; key "outbounds" holds the same JSON.
+ *                           This is the primary store: the app manages
+ *                           proxies through the API below, no redeploy.
+ *
+ * Outbound merge precedence (later wins):
+ *   built-in defaults (direct) <- OUTBOUNDS const <- env.OUTBOUNDS_JSON <- KV
+ *
+ * Management API (admin key required, fail-closed):
+ *   Direct (header `x-admin-key`):
+ *     GET    /api/outbounds          list (secrets masked)
+ *     POST   /api/outbounds          upsert {id, ...def} into KV
+ *     DELETE /api/outbounds/:id      delete from KV ("direct" refused)
+ *     POST   /api/outbounds/test     probe {id} or {def} -> {ok,status,ms}
+ *   Via Apps Script relay (workers.dev may be filtered for the app):
+ *     POST   /api/relay-op           {op, admin, data} — same handlers;
+ *     op in outbounds.list|upsert|delete|test. Code.gs forwards the
+ *     client envelope {k, op, admin, data} here. NOTE: in this path the
+ *     admin key transits Google — prefer the direct path when reachable
+ *     and use a separate ADMIN_KEY distinct from AUTH_KEY.
+ *
+ * Known limitations (see README.md for detail):
+ *   - https targets via http-proxy/socks5 use connect() + startTls().
+ *     On Cloudflare's production edge the SNI sent by startTls may be
+ *     derived from the connect() hostname (the proxy) rather than
+ *     expectedServerHostname, so some targets reject the handshake or
+ *     serve the wrong cert. http targets via proxy, and https via direct,
+ *     are unaffected.
+ *   - vless-ws carries plaintext HTTP only in phase 1. https targets need
+ *     TLS-inside-VLESS (raw TCP tunnel), which is phase 2 (Durable Object
+ *     tunnel mode). They return a clear per-item error, never a silent fail.
+ *   - connect() cannot dial Cloudflare IP ranges, so a proxy/VLESS server
+ *     hosted behind Cloudflare IPs is unreachable via socks5/http-proxy
+ *     outbounds (vless-ws via fetch Upgrade is fine — that's the point).
+ *
+ * Inspired by MasterHttpRelayVPN / mhrv-rs (masterking32; therealaleph/
+ * MasterHttpRelayVPN-RUST, MIT) and its Cloudflare Worker variant pattern.
+ * Written fresh for G-net.
+ */
+
+import { connect } from 'cloudflare:sockets';
+
+// ── Configuration ────────────────────────────────────────────────────────────
+// Fail-closed placeholder: until replaced (or env.AUTH_KEY is set), the
+// Worker refuses every request.
+const AUTH_KEY = 'CHANGE_ME_TO_A_LONG_RANDOM_SECRET';
+const ALLOW_INLINE_OUTBOUNDS = true;
+
+const OUTBOUNDS = {
+  // Always available. Worker fetch() straight to the target.
+  direct: { type: 'direct' },
+
+  // HTTP proxy. For https targets: CONNECT + startTls (see limitation above).
+  // 'my-http': {
+  //   type: 'http-proxy',
+  //   host: 'proxy.example.com', port: 8080,
+  //   username: 'user', password: 'pass',   // optional
+  // },
+
+  // SOCKS5 proxy (no-auth or username/password). Domain targets are sent
+  // as domains, so DNS resolves at the proxy, not here.
+  // 'my-socks': {
+  //   type: 'socks5',
+  //   host: 'socks.example.com', port: 1080,
+  //   username: 'user', password: 'pass',   // optional
+  // },
+
+  // VLESS over WebSocket (e.g. a VLESS-WS inbound on a VPS, or a
+  // Cloudflare-hosted VLESS worker). Phase 1: http targets only.
+  // 'my-vless': {
+  //   type: 'vless-ws',
+  //   url: 'wss://vless.example.com/path',  // ws:// or wss://
+  //   uuid: '00000000-0000-4000-8000-000000000000',
+  //   // host: 'cdn.example.com',           // optional Host header override
+  // },
+};
+
+const MAX_BATCH_ITEMS = 200;
+const MAX_RESPONSE_BYTES = 32 * 1024 * 1024; // Apps Script caps ~50 MB
+const SOCKET_TIMEOUT_MS = 25000;
+const MAX_REDIRECTS = 5;
+const KV_KEY = 'outbounds';
+const KV_CACHE_TTL_MS = 10000; // in-isolate cache; saves KV read quota
+const PROBE_URL = 'http://example.com/';
+const OUTBOUND_TYPES = new Set(['direct', 'http-proxy', 'socks5', 'vless-ws']);
+
+const SCRUB_HEADERS = new Set([
+  'host', 'content-length', 'connection', 'proxy-connection', 'keep-alive',
+  'te', 'trailer', 'transfer-encoding', 'upgrade', 'proxy-authorization',
+  'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip',
+  'forwarded', 'via', 'cf-connecting-ip', 'cf-ipcountry', 'cf-ray',
+  'cf-visitor', 'true-client-ip', 'fastly-client-ip', 'x-client-ip',
+  'x-cluster-client-ip',
+]);
+
+// Targets that must never be fetched, whatever the outbound (SSRF hygiene;
+// the auth key is the real gate, this is belt-and-braces).
+const BLOCKED_HOSTS = new Set([
+  '169.254.169.254', 'metadata.google.internal', 'metadata.google',
+]);
+
+// ── Entry point ──────────────────────────────────────────────────────────────
+
+export default {
+  async fetch(request, env) {
+    const authKey = (env && env.AUTH_KEY) || AUTH_KEY;
+    if (!authKey || authKey.startsWith('CHANGE_ME')) {
+      return jsonResponse({ e: 'worker not configured: set AUTH_KEY' }, 503);
+    }
+    const pathname = new URL(request.url).pathname;
+    if (pathname === '/api' || pathname.startsWith('/api/')) {
+      return handleApiRequest(request, env);
+    }
+    if (request.method === 'GET') {
+      // Health check / decoy. Reveals nothing.
+      return new Response('G-net worker\n', { status: 200 });
+    }
+    if (request.method !== 'POST') {
+      return jsonResponse({ e: 'method not allowed' }, 405);
+    }
+
+    let req;
+    try {
+      req = await request.json();
+    } catch {
+      return jsonResponse({ e: 'invalid JSON' }, 400);
+    }
+    if (!req || typeof req !== 'object' || !keyMatches(req.k, authKey)) {
+      return jsonResponse({ e: 'unauthorized' }, 401);
+    }
+
+    const ctx = {
+      env: env || {},
+      selfHost: new URL(request.url).hostname.toLowerCase(),
+      outbounds: await loadOutbounds(env),
+      allowInline: env && env.ALLOW_INLINE_OUTBOUNDS !== undefined
+        ? env.ALLOW_INLINE_OUTBOUNDS !== 'false'
+        : ALLOW_INLINE_OUTBOUNDS,
+    };
+
+    if (Array.isArray(req.q)) {
+      const items = req.q.slice(0, MAX_BATCH_ITEMS);
+      // Sequential on purpose: bounded subrequests per invocation and
+      // predictable ordering; Apps Script already chunks at 40.
+      const results = [];
+      for (const item of items) results.push(await processOne(item, ctx));
+      return jsonResponse({ q: results });
+    }
+    return jsonResponse(await processOne(req, ctx));
+  },
+};
+
+// ── Outbound storage: defaults <- const <- env JSON <- KV (KV wins) ─────────
+
+// In-isolate KV cache. KV itself is eventually consistent (~60 s global
+// propagation); this adds up to KV_CACHE_TTL_MS more staleness in exchange
+// for not burning a KV read on every relay request. Writes through this
+// isolate update the cache immediately (write-through below).
+let kvCache = { kv: null, at: 0, value: null };
+
+function clearOutboundsCache() {
+  kvCache = { kv: null, at: 0, value: null };
+}
+
+async function readKvOutbounds(env) {
+  if (!env || !env.OUTBOUNDS_KV) return null;
+  const now = Date.now();
+  if (kvCache.kv === env.OUTBOUNDS_KV && kvCache.value !== null &&
+      now - kvCache.at < KV_CACHE_TTL_MS) {
+    return kvCache.value;
+  }
+  let value = {};
+  try {
+    const raw = await env.OUTBOUNDS_KV.get(KV_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        value = parsed;
+      }
+    }
+  } catch {
+    // Unreadable/corrupt KV: treat as empty rather than dying; the API
+    // upsert path will overwrite it with valid JSON.
+    value = {};
+  }
+  kvCache = { kv: env.OUTBOUNDS_KV, at: now, value };
+  return value;
+}
+
+async function writeKvOutbounds(env, obj) {
+  await env.OUTBOUNDS_KV.put(KV_KEY, JSON.stringify(obj));
+  kvCache = { kv: env.OUTBOUNDS_KV, at: Date.now(), value: obj };
+}
+
+/** Merged outbound view + where each id came from (for the app UI). */
+async function loadOutboundsWithSources(env) {
+  const outbounds = { direct: { type: 'direct' } };
+  const sources = { direct: 'builtin' };
+  const merge = (obj, source) => {
+    if (!obj || typeof obj !== 'object') return;
+    for (const [id, def] of Object.entries(obj)) {
+      outbounds[id] = def;
+      sources[id] = source;
+    }
+  };
+  merge(OUTBOUNDS, 'builtin');
+  try {
+    if (env && env.OUTBOUNDS_JSON) merge(JSON.parse(env.OUTBOUNDS_JSON), 'env');
+  } catch { /* bad env JSON: ignore, KV/builtins still apply */ }
+  merge(await readKvOutbounds(env), 'kv');
+  return { outbounds, sources };
+}
+
+async function loadOutbounds(env) {
+  return (await loadOutboundsWithSources(env)).outbounds;
+}
+
+// ── Management API ───────────────────────────────────────────────────────────
+//
+// Handlers return {status, body}; the direct routes and /api/relay-op
+// share them so both paths behave identically. Auth: env.ADMIN_KEY if
+// set, else AUTH_KEY. Fail-closed: unconfigured key -> 503, wrong or
+// missing key -> 401, no KV binding on writes -> 503.
+
+function adminKeyFor(env) {
+  return (env && env.ADMIN_KEY) || (env && env.AUTH_KEY) || AUTH_KEY;
+}
+
+function isAdmin(given, env) {
+  const expected = adminKeyFor(env);
+  if (!expected || expected.startsWith('CHANGE_ME')) return false;
+  return keyMatches(given, expected);
+}
+
+async function handleApiRequest(request, env) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/api';
+  const authKey = (env && env.AUTH_KEY) || AUTH_KEY;
+  if (!authKey || authKey.startsWith('CHANGE_ME') ||
+      adminKeyFor(env).startsWith('CHANGE_ME')) {
+    return jsonResponse({ e: 'worker not configured: set AUTH_KEY/ADMIN_KEY' }, 503);
+  }
+
+  // Relay path: admin key travels in the JSON body (Apps Script cannot
+  // set/forward the x-admin-key header from the client envelope).
+  if (path === '/api/relay-op') {
+    if (request.method !== 'POST') {
+      return jsonResponse({ e: 'method not allowed' }, 405);
+    }
+    let req;
+    try { req = await request.json(); } catch {
+      return jsonResponse({ e: 'invalid JSON' }, 400);
+    }
+    if (!req || typeof req !== 'object' || !isAdmin(req.admin, env)) {
+      return jsonResponse({ e: 'unauthorized' }, 401);
+    }
+    const r = await dispatchOp(req.op, req.data || {}, env, url.hostname);
+    return jsonResponse(r.body, r.status);
+  }
+
+  // Direct path: header auth.
+  const given = request.headers && typeof request.headers.get === 'function'
+    ? request.headers.get('x-admin-key') : null;
+  if (!isAdmin(given, env)) {
+    return jsonResponse({ e: 'unauthorized' }, 401);
+  }
+
+  if (path === '/api/outbounds' && request.method === 'GET') {
+    const r = await opList(env);
+    return jsonResponse(r.body, r.status);
+  }
+  if (path === '/api/outbounds' && request.method === 'POST') {
+    const data = await readJsonBody(request);
+    if (data.error) return jsonResponse({ e: data.error }, 400);
+    const r = await opUpsert(data, env);
+    return jsonResponse(r.body, r.status);
+  }
+  if (path === '/api/outbounds/test' && request.method === 'POST') {
+    const data = await readJsonBody(request);
+    if (data.error) return jsonResponse({ e: data.error }, 400);
+    const r = await opTest(data, env, url.hostname);
+    return jsonResponse(r.body, r.status);
+  }
+  const del = path.match(/^\/api\/outbounds\/(.+)$/);
+  if (del && request.method === 'DELETE') {
+    const r = await opDelete({ id: decodeURIComponent(del[1]) }, env);
+    return jsonResponse(r.body, r.status);
+  }
+  return jsonResponse({ e: 'not found' }, 404);
+}
+
+async function readJsonBody(request) {
+  try {
+    const body = await request.json();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { error: 'body must be a JSON object' };
+    }
+    return body;
+  } catch {
+    return { error: 'invalid JSON' };
+  }
+}
+
+/** Dispatch a relay op to the same handlers as the direct API. */
+async function dispatchOp(op, data, env, selfHost) {
+  switch (op) {
+    case 'outbounds.list': return opList(env);
+    case 'outbounds.upsert': return opUpsert(data, env);
+    case 'outbounds.delete': return opDelete(data, env);
+    case 'outbounds.test': return opTest(data, env, selfHost);
+    default: return { status: 400, body: { e: `unknown op: ${op}` } };
+  }
+}
+
+async function opList(env) {
+  const { outbounds, sources } = await loadOutboundsWithSources(env);
+  const masked = {};
+  for (const [id, def] of Object.entries(outbounds)) {
+    masked[id] = maskOutbound(def);
+  }
+  return {
+    status: 200,
+    body: { ok: true, outbounds: masked, sources, kv: Boolean(env && env.OUTBOUNDS_KV) },
+  };
+}
+
+async function opUpsert(data, env) {
+  if (!env || !env.OUTBOUNDS_KV) {
+    return { status: 503, body: { e: 'OUTBOUNDS_KV binding not configured' } };
+  }
+  // Accept {id, ...def} or {id, def: {...}}.
+  const id = data && data.id;
+  const rawDef = data && data.def && typeof data.def === 'object'
+    ? data.def : data;
+  const checked = validateOutboundDef(id, rawDef);
+  if (checked.error) return { status: 400, body: { e: checked.error } };
+  const kvObj = { ...(await readKvOutbounds(env)) };
+  kvObj[id] = checked.def;
+  try {
+    await writeKvOutbounds(env, kvObj);
+  } catch (err) {
+    return { status: 502, body: { e: `KV write failed: ${err && err.message ? err.message : err}` } };
+  }
+  return { status: 200, body: { ok: true, id, outbound: maskOutbound(checked.def) } };
+}
+
+async function opDelete(data, env) {
+  const id = data && data.id;
+  if (typeof id !== 'string' || !id) {
+    return { status: 400, body: { e: 'id required' } };
+  }
+  if (id === 'direct') {
+    return { status: 400, body: { e: 'refusing to delete "direct"' } };
+  }
+  if (!env || !env.OUTBOUNDS_KV) {
+    return { status: 503, body: { e: 'OUTBOUNDS_KV binding not configured' } };
+  }
+  const kvObj = { ...(await readKvOutbounds(env)) };
+  if (!Object.prototype.hasOwnProperty.call(kvObj, id)) {
+    return {
+      status: 404,
+      body: { e: `outbound "${id}" not found in KV (it may be defined in code/env)` },
+    };
+  }
+  delete kvObj[id];
+  try {
+    await writeKvOutbounds(env, kvObj);
+  } catch (err) {
+    return { status: 502, body: { e: `KV write failed: ${err && err.message ? err.message : err}` } };
+  }
+  return { status: 200, body: { ok: true, id, deleted: true } };
+}
+
+async function opTest(data, env, selfHost) {
+  const probeUrl = data && typeof data.url === 'string' && data.url
+    ? data.url : PROBE_URL;
+  const parsed = parseTargetUrl(probeUrl);
+  if (parsed.error) return { status: 400, body: { e: parsed.error } };
+
+  const ctx = {
+    env: env || {},
+    selfHost: String(selfHost || '').toLowerCase(),
+    outbounds: await loadOutbounds(env),
+    allowInline: true, // test-by-def is an admin-only path
+  };
+  let item;
+  if (data && typeof data.id === 'string' && data.id) {
+    if (!ctx.outbounds[data.id]) {
+      return { status: 404, body: { e: `unknown outbound id: ${data.id}` } };
+    }
+    item = { u: probeUrl, m: 'GET', o: data.id };
+  } else if (data && data.def && typeof data.def === 'object') {
+    const checked = validateOutboundDef('test-probe', data.def);
+    if (checked.error) return { status: 400, body: { e: checked.error } };
+    item = { u: probeUrl, m: 'GET', o: checked.def };
+  } else {
+    return { status: 400, body: { e: 'test requires {id} or {def}' } };
+  }
+
+  const started = Date.now();
+  const result = await processOne(item, ctx);
+  const ms = Date.now() - started;
+  if (result.e) {
+    return { status: 200, body: { ok: false, ms, error: result.e } };
+  }
+  return {
+    status: 200,
+    body: { ok: result.s >= 200 && result.s < 400, status: result.s, ms },
+  };
+}
+
+/** Validate + clean an outbound definition for storage. Returns {def}|{error}. */
+function validateOutboundDef(id, def) {
+  if (typeof id !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(id)) {
+    return { error: 'id must be 1-64 chars: letters, digits, dot, dash, underscore' };
+  }
+  if (!def || typeof def !== 'object' || Array.isArray(def)) {
+    return { error: 'outbound definition must be an object' };
+  }
+  if (!OUTBOUND_TYPES.has(def.type)) {
+    return { error: `type must be one of: ${[...OUTBOUND_TYPES].join(', ')}` };
+  }
+  const clean = { type: def.type };
+  if (def.label !== undefined) {
+    if (typeof def.label !== 'string' || def.label.length > 64) {
+      return { error: 'label must be a string of at most 64 chars' };
+    }
+    if (def.label) clean.label = def.label;
+  }
+  if (def.enabled !== undefined) {
+    if (typeof def.enabled !== 'boolean') {
+      return { error: 'enabled must be a boolean' };
+    }
+    clean.enabled = def.enabled;
+  }
+
+  if (def.type === 'http-proxy' || def.type === 'socks5') {
+    const colonCount = typeof def.host === 'string'
+      ? (def.host.match(/:/g) || []).length : 0;
+    if (typeof def.host !== 'string' || !def.host ||
+        /\s/.test(def.host) || def.host.includes('/') ||
+        (colonCount === 1 && !def.host.startsWith('['))) {
+      // Single colon = host:port pasted into host; IPv6 has 2+ (or [..]).
+      return { error: 'host must be a hostname or IP (no scheme/port)' };
+    }
+    if (def.host.length > 255) return { error: 'host too long' };
+    const port = Number(def.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { error: 'port must be an integer 1-65535' };
+    }
+    clean.host = def.host;
+    clean.port = port;
+    for (const field of ['username', 'password']) {
+      if (def[field] !== undefined && def[field] !== null && def[field] !== '') {
+        if (typeof def[field] !== 'string' || def[field].length > 255) {
+          return { error: `${field} must be a string of at most 255 chars` };
+        }
+        clean[field] = def[field];
+      }
+    }
+  }
+
+  if (def.type === 'vless-ws') {
+    let url;
+    try { url = new URL(def.url); } catch {
+      return { error: 'url must be a valid ws:// or wss:// URL' };
+    }
+    if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
+      return { error: 'url must use ws:// or wss://' };
+    }
+    if (!isValidUuid(def.uuid || '')) {
+      return { error: 'uuid is not a valid UUID' };
+    }
+    clean.url = def.url;
+    clean.uuid = def.uuid;
+    if (def.host !== undefined && def.host !== null && def.host !== '') {
+      if (typeof def.host !== 'string' || /[\s/]/.test(def.host) ||
+          def.host.length > 255) {
+        return { error: 'host override must be a hostname' };
+      }
+      clean.host = def.host;
+    }
+  }
+  return { def: clean };
+}
+
+/** Copy of a def with secrets partially masked — never returned in full. */
+function maskOutbound(def) {
+  if (!def || typeof def !== 'object') return def;
+  const out = { ...def };
+  if (typeof out.password === 'string' && out.password) {
+    out.password = maskSecret(out.password);
+  }
+  if (typeof out.uuid === 'string' && out.uuid) {
+    out.uuid = out.uuid.slice(0, 8) + '-…-' + out.uuid.slice(-4);
+  }
+  return out;
+}
+
+function maskSecret(value) {
+  return value.length <= 4 ? '••••' : '••••' + value.slice(-2);
+}
+
+// ── Core ─────────────────────────────────────────────────────────────────────
+
+/** Process one envelope item. Never throws: errors come back as {e}. */
+async function processOne(item, ctx, redirectDepth = 0) {
+  try {
+    if (!item || typeof item !== 'object') return { e: 'item is not an object' };
+    const url = parseTargetUrl(item.u);
+    if (url.error) return { e: url.error };
+    if (BLOCKED_HOSTS.has(url.hostname.toLowerCase())) {
+      return { e: 'target host is blocked' };
+    }
+    if (url.hostname.toLowerCase() === ctx.selfHost) {
+      return { e: 'loop guard: target is this worker' };
+    }
+
+    const outbound = resolveOutbound(item.o, ctx);
+    if (outbound.error) return { e: outbound.error };
+
+    const norm = normalizeItem(item, url);
+    switch (outbound.type) {
+      case 'direct':
+        return await viaDirect(norm, ctx);
+      case 'http-proxy':
+      case 'socks5':
+        return await viaSocketProxy(norm, outbound, ctx, redirectDepth);
+      case 'vless-ws':
+        return await viaVlessWs(norm, outbound, ctx, redirectDepth);
+      default:
+        return { e: `unknown outbound type: ${outbound.type}` };
+    }
+  } catch (err) {
+    return { e: `worker error: ${err && err.message ? err.message : err}` };
+  }
+}
+
+function parseTargetUrl(u) {
+  if (typeof u !== 'string') return { error: 'item.u must be a URL string' };
+  let url;
+  try {
+    url = new URL(u);
+  } catch {
+    return { error: `invalid URL: ${u}` };
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return { error: `unsupported scheme: ${url.protocol}` };
+  }
+  return url;
+}
+
+function resolveOutbound(o, ctx) {
+  if (o === undefined || o === null || o === '') return { type: 'direct' };
+  if (typeof o === 'string') {
+    const found = ctx.outbounds[o];
+    if (!found) return { error: `unknown outbound id: ${o}` };
+    if (found.enabled === false) return { error: `outbound disabled: ${o}` };
+    return validateOutbound(found, o);
+  }
+  if (typeof o === 'object') {
+    if (!ctx.allowInline) return { error: 'inline outbounds are disabled' };
+    return validateOutbound(o, '(inline)');
+  }
+  return { error: 'item.o must be an outbound id string or object' };
+}
+
+function validateOutbound(ob, label) {
+  if (!ob || typeof ob !== 'object' || typeof ob.type !== 'string') {
+    return { error: `outbound ${label}: missing type` };
+  }
+  if (ob.type === 'http-proxy' || ob.type === 'socks5') {
+    if (!ob.host || !ob.port) {
+      return { error: `outbound ${label}: host and port required` };
+    }
+  }
+  if (ob.type === 'vless-ws') {
+    if (!ob.url || !ob.uuid) {
+      return { error: `outbound ${label}: url and uuid required` };
+    }
+    if (!isValidUuid(ob.uuid)) {
+      return { error: `outbound ${label}: uuid is not a valid UUID` };
+    }
+  }
+  return ob;
+}
+
+/** Normalize an envelope item into {url, method, headers, bodyBytes, follow}. */
+function normalizeItem(item, url) {
+  const headers = {};
+  if (item.h && typeof item.h === 'object') {
+    for (const [name, value] of Object.entries(item.h)) {
+      if (SCRUB_HEADERS.has(name.toLowerCase())) continue;
+      headers[name] = String(value);
+    }
+  }
+  if (item.ct && !Object.keys(headers).some((n) => n.toLowerCase() === 'content-type')) {
+    headers['Content-Type'] = String(item.ct);
+  }
+  const method = (typeof item.m === 'string' && item.m ? item.m : 'GET').toUpperCase();
+  let bodyBytes = null;
+  if (typeof item.b === 'string' && item.b && method !== 'GET' && method !== 'HEAD') {
+    bodyBytes = base64ToBytes(item.b);
+  }
+  return { url, method, headers, bodyBytes, follow: item.r !== false };
+}
+
+function envelope(status, headers, bodyBytes) {
+  return { s: status, h: headers, b: bytesToBase64(bodyBytes) };
+}
+
+// ── direct ───────────────────────────────────────────────────────────────────
+
+async function viaDirect(norm, ctx) {
+  const resp = await fetch(norm.url.toString(), {
+    method: norm.method,
+    headers: norm.headers,
+    body: norm.bodyBytes || undefined,
+    redirect: norm.follow ? 'follow' : 'manual',
+  });
+  const buf = new Uint8Array(await resp.arrayBuffer());
+  if (buf.length > MAX_RESPONSE_BYTES) return { e: 'response too large' };
+  const headers = {};
+  resp.headers.forEach((value, name) => { headers[name] = value; });
+  // Preserve multiple Set-Cookie values (Headers.forEach folds them).
+  if (typeof resp.headers.getSetCookie === 'function') {
+    const cookies = resp.headers.getSetCookie();
+    if (cookies.length) headers['set-cookie'] = cookies.join('\n');
+  }
+  return envelope(resp.status, headers, buf);
+}
+
+// ── http-proxy / socks5 via cloudflare:sockets ───────────────────────────────
+
+async function viaSocketProxy(norm, outbound, ctx, redirectDepth) {
+  const isHttps = norm.url.protocol === 'https:';
+  const targetPort = Number(norm.url.port) || (isHttps ? 443 : 80);
+
+  // Loop guard: don't dial the proxy to reach itself.
+  if (norm.url.hostname.toLowerCase() === String(outbound.host).toLowerCase() &&
+      targetPort === Number(outbound.port)) {
+    return { e: 'loop guard: target is the proxy itself' };
+  }
+
+  let socket = connect(
+    { hostname: outbound.host, port: Number(outbound.port) },
+    { allowHalfOpen: false, secureTransport: isHttps ? 'starttls' : 'off' },
+  );
+  try {
+    let reader = new SocketReader(socket.readable);
+    const writer = socket.writable.getWriter();
+
+    if (outbound.type === 'socks5') {
+      await socks5Handshake(reader, writer, outbound, norm.url.hostname, targetPort);
+    } else if (isHttps) {
+      await httpConnectHandshake(reader, writer, outbound, norm.url.hostname, targetPort);
+    }
+    // http-proxy + http target needs no handshake: absolute-URI request line.
+    writer.releaseLock();
+
+    if (isHttps) {
+      // Upgrade the tunnelled TCP connection to TLS to the TARGET.
+      // ⚠ Known prod-edge limitation: startTls SNI may be taken from the
+      // connect() hostname (the proxy) instead of expectedServerHostname,
+      // so the target may reject the handshake / present a mismatched
+      // cert. If https-via-proxy fails while http-via-proxy works, this
+      // is why — use direct for https, or phase-2 tunnel mode.
+      socket = socket.startTls({ expectedServerHostname: norm.url.hostname });
+      reader = new SocketReader(socket.readable);
+    }
+
+    const w2 = socket.writable.getWriter();
+    const absoluteUri = outbound.type === 'http-proxy' && !isHttps;
+    await w2.write(buildHttpRequest(norm, absoluteUri));
+    w2.releaseLock();
+
+    const resp = await readHttpResponse(reader, norm.method);
+    return await maybeRedirect(resp, norm, outbound, ctx, redirectDepth,
+      (next) => viaSocketProxy(next, outbound, ctx, redirectDepth + 1));
+  } finally {
+    try { await socket.close(); } catch { /* already closed */ }
+  }
+}
+
+async function socks5Handshake(reader, writer, outbound, targetHost, targetPort) {
+  const hasAuth = Boolean(outbound.username);
+  await writer.write(buildSocks5Greeting(hasAuth));
+  const greeting = await reader.readExact(2);
+  if (greeting[0] !== 0x05) throw new Error('socks5: bad version in greeting reply');
+  if (greeting[1] === 0xff) throw new Error('socks5: no acceptable auth method');
+  if (greeting[1] === 0x02) {
+    if (!hasAuth) throw new Error('socks5: server demands auth, none configured');
+    await writer.write(buildSocks5Auth(outbound.username, outbound.password || ''));
+    const auth = await reader.readExact(2);
+    if (auth[1] !== 0x00) throw new Error('socks5: username/password rejected');
+  } else if (greeting[1] !== 0x00) {
+    throw new Error(`socks5: unsupported auth method ${greeting[1]}`);
+  }
+  await writer.write(buildSocks5Connect(targetHost, targetPort));
+  // Reply: VER REP RSV ATYP BND.ADDR BND.PORT — address length varies.
+  const head = await reader.readExact(4);
+  if (head[0] !== 0x05) throw new Error('socks5: bad version in connect reply');
+  if (head[1] !== 0x00) throw new Error(`socks5: connect failed, REP=${head[1]}`);
+  const atyp = head[3];
+  if (atyp === 0x01) await reader.readExact(4 + 2);
+  else if (atyp === 0x03) {
+    const len = (await reader.readExact(1))[0];
+    await reader.readExact(len + 2);
+  } else if (atyp === 0x04) await reader.readExact(16 + 2);
+  else throw new Error(`socks5: unknown ATYP ${atyp} in reply`);
+}
+
+async function httpConnectHandshake(reader, writer, outbound, targetHost, targetPort) {
+  const authority = `${targetHost}:${targetPort}`;
+  let req = `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n`;
+  if (outbound.username) {
+    const creds = bytesToBase64(new TextEncoder().encode(
+      `${outbound.username}:${outbound.password || ''}`));
+    req += `Proxy-Authorization: Basic ${creds}\r\n`;
+  }
+  req += 'Proxy-Connection: keep-alive\r\n\r\n';
+  await writer.write(new TextEncoder().encode(req));
+  const head = await reader.readUntilHeaderEnd();
+  const statusLine = new TextDecoder().decode(head).split('\r\n')[0];
+  const status = Number((statusLine.match(/^HTTP\/\d\.\d\s+(\d{3})/) || [])[1]);
+  if (status !== 200) {
+    throw new Error(`http-proxy: CONNECT failed (${statusLine.trim()})`);
+  }
+  // Any bytes buffered past the CONNECT headers belong to the TLS stream;
+  // a well-behaved proxy sends none before the client speaks. SocketReader
+  // keeps leftovers in its buffer, but startTls replaces the socket, so
+  // leftovers would be lost — fail loudly instead of corrupting TLS.
+  if (reader.buffered > 0) {
+    throw new Error('http-proxy: unexpected bytes after CONNECT response');
+  }
+}
+
+// ── Manual HTTP/1.1 client (shared by socket + vless paths) ─────────────────
+
+/** Build request bytes. absoluteUri=true for http-proxy http targets. */
+function buildHttpRequest(norm, absoluteUri) {
+  const { url, method, headers, bodyBytes } = norm;
+  const target = absoluteUri
+    ? url.toString()
+    : (url.pathname || '/') + url.search;
+  const lines = [`${method} ${target} HTTP/1.1`];
+  lines.push(`Host: ${url.host}`);
+  let hasAcceptEncoding = false;
+  for (const [name, value] of Object.entries(headers)) {
+    const lower = name.toLowerCase();
+    if (lower === 'host' || lower === 'content-length' || lower === 'connection') continue;
+    if (lower === 'accept-encoding') hasAcceptEncoding = true;
+    lines.push(`${name}: ${value}`);
+  }
+  // gzip passes through untouched in the envelope; the client decodes.
+  // (Brotli is not offered: the client/MITM layer may not decode it.)
+  if (!hasAcceptEncoding) lines.push('Accept-Encoding: gzip');
+  if (bodyBytes) lines.push(`Content-Length: ${bodyBytes.length}`);
+  lines.push('Connection: close');
+  const head = new TextEncoder().encode(lines.join('\r\n') + '\r\n\r\n');
+  if (!bodyBytes) return head;
+  const out = new Uint8Array(head.length + bodyBytes.length);
+  out.set(head, 0);
+  out.set(bodyBytes, head.length);
+  return out;
+}
+
+/** Read a full HTTP response from a SocketReader. */
+async function readHttpResponse(reader, method) {
+  const headBytes = await reader.readUntilHeaderEnd();
+  const head = parseHttpHead(headBytes);
+  let body;
+  if (method === 'HEAD' || head.status === 204 || head.status === 304 ||
+      (head.status >= 100 && head.status < 200)) {
+    body = new Uint8Array(0);
+  } else if (/chunked/i.test(head.headers['transfer-encoding'] || '')) {
+    body = await readChunkedBody(reader);
+  } else if (head.headers['content-length'] !== undefined) {
+    const len = Number(head.headers['content-length']);
+    if (!Number.isFinite(len) || len < 0 || len > MAX_RESPONSE_BYTES) {
+      throw new Error(`bad content-length: ${head.headers['content-length']}`);
+    }
+    body = await reader.readExact(len);
+  } else {
+    body = await reader.readToEnd(MAX_RESPONSE_BYTES);
+  }
+  // The envelope carries the raw body; hop headers are meaningless to the
+  // client and content-length would be wrong after base64 anyway.
+  const headers = { ...head.headers };
+  delete headers['transfer-encoding'];
+  delete headers['connection'];
+  return { status: head.status, headers, bodyBytes: body };
+}
+
+async function readChunkedBody(reader) {
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const line = await reader.readLine();
+    const size = parseInt(line.split(';')[0].trim(), 16);
+    if (!Number.isFinite(size) || size < 0) {
+      throw new Error(`bad chunk size line: ${line}`);
+    }
+    if (size === 0) {
+      // Trailers end with an empty line.
+      let trailer;
+      do { trailer = await reader.readLine(); } while (trailer !== '');
+      break;
+    }
+    total += size;
+    if (total > MAX_RESPONSE_BYTES) throw new Error('response too large');
+    chunks.push(await reader.readExact(size));
+    const crlf = await reader.readExact(2);
+    if (crlf[0] !== 0x0d || crlf[1] !== 0x0a) throw new Error('bad chunk terminator');
+  }
+  return concatBytes(chunks);
+}
+
+/** Parse status line + headers from raw head bytes (incl. final CRLFCRLF). */
+function parseHttpHead(headBytes) {
+  const text = new TextDecoder().decode(headBytes);
+  const lines = text.split('\r\n');
+  const m = lines[0].match(/^HTTP\/\d\.\d\s+(\d{3})/);
+  if (!m) throw new Error(`bad HTTP status line: ${lines[0]}`);
+  const headers = {};
+  for (let i = 1; i < lines.length; i++) {
+    const idx = lines[i].indexOf(':');
+    if (idx <= 0) continue;
+    const name = lines[i].slice(0, idx).trim().toLowerCase();
+    const value = lines[i].slice(idx + 1).trim();
+    // Fold repeats with \n (matters for set-cookie).
+    headers[name] = headers[name] !== undefined
+      ? headers[name] + '\n' + value : value;
+  }
+  return { status: Number(m[1]), headers };
+}
+
+/** Pure one-shot parser (used by tests; socket path streams instead). */
+function parseHttpResponse(bytes) {
+  const headEnd = indexOfHeaderEnd(bytes);
+  if (headEnd === -1) throw new Error('incomplete HTTP headers');
+  const head = parseHttpHead(bytes.slice(0, headEnd + 4));
+  let rest = bytes.slice(headEnd + 4);
+  let body;
+  if (/chunked/i.test(head.headers['transfer-encoding'] || '')) {
+    body = decodeChunked(rest);
+  } else if (head.headers['content-length'] !== undefined) {
+    body = rest.slice(0, Number(head.headers['content-length']));
+  } else {
+    body = rest;
+  }
+  return { status: head.status, headers: head.headers, bodyBytes: body };
+}
+
+function decodeChunked(bytes) {
+  const chunks = [];
+  let pos = 0;
+  for (;;) {
+    const lineEnd = indexOfCrlf(bytes, pos);
+    if (lineEnd === -1) throw new Error('incomplete chunk size');
+    const size = parseInt(
+      new TextDecoder().decode(bytes.slice(pos, lineEnd)).split(';')[0].trim(), 16);
+    if (!Number.isFinite(size)) throw new Error('bad chunk size');
+    pos = lineEnd + 2;
+    if (size === 0) break;
+    chunks.push(bytes.slice(pos, pos + size));
+    pos += size + 2; // chunk + CRLF
+  }
+  return concatBytes(chunks);
+}
+
+/** Follow redirects for the manual-HTTP paths (direct uses fetch's). */
+async function maybeRedirect(resp, norm, outbound, ctx, depth, retry) {
+  const isRedirect = [301, 302, 303, 307, 308].includes(resp.status);
+  const location = resp.headers['location'];
+  if (!norm.follow || !isRedirect || !location) {
+    return envelope(resp.status, resp.headers, resp.bodyBytes);
+  }
+  if (depth >= MAX_REDIRECTS) return { e: 'too many redirects' };
+  let nextUrl;
+  try {
+    nextUrl = new URL(location, norm.url);
+  } catch {
+    return envelope(resp.status, resp.headers, resp.bodyBytes);
+  }
+  if (nextUrl.hostname.toLowerCase() === ctx.selfHost ||
+      BLOCKED_HOSTS.has(nextUrl.hostname.toLowerCase())) {
+    return { e: 'loop guard: redirect to blocked/self host' };
+  }
+  const next = { ...norm, url: nextUrl };
+  if (resp.status === 303 ||
+      ((resp.status === 301 || resp.status === 302) && norm.method === 'POST')) {
+    next.method = 'GET';
+    next.bodyBytes = null;
+    delete next.headers['Content-Type'];
+    delete next.headers['content-type'];
+  }
+  return retry(next);
+}
+
+/** Buffered reader over a socket readable stream, with timeout. */
+class SocketReader {
+  constructor(readable) {
+    this.reader = readable.getReader();
+    this.buf = new Uint8Array(0);
+    this.done = false;
+  }
+  get buffered() { return this.buf.length; }
+
+  async fill() {
+    if (this.done) return false;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error('socket read timeout')), SOCKET_TIMEOUT_MS);
+    });
+    let result;
+    try {
+      result = await Promise.race([this.reader.read(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+    const { value, done } = result;
+    if (done) { this.done = true; return false; }
+    const merged = new Uint8Array(this.buf.length + value.length);
+    merged.set(this.buf, 0);
+    merged.set(value, this.buf.length);
+    this.buf = merged;
+    return true;
+  }
+
+  async readExact(n) {
+    while (this.buf.length < n) {
+      if (!await this.fill()) throw new Error('socket closed early');
+    }
+    const out = this.buf.slice(0, n);
+    this.buf = this.buf.slice(n);
+    return out;
+  }
+
+  async readUntilHeaderEnd() {
+    for (;;) {
+      const idx = indexOfHeaderEnd(this.buf);
+      if (idx !== -1) {
+        const out = this.buf.slice(0, idx + 4);
+        this.buf = this.buf.slice(idx + 4);
+        return out;
+      }
+      if (this.buf.length > 128 * 1024) throw new Error('HTTP headers too large');
+      if (!await this.fill()) throw new Error('socket closed before HTTP headers');
+    }
+  }
+
+  async readLine() {
+    for (;;) {
+      const idx = indexOfCrlf(this.buf, 0);
+      if (idx !== -1) {
+        const line = new TextDecoder().decode(this.buf.slice(0, idx));
+        this.buf = this.buf.slice(idx + 2);
+        return line;
+      }
+      if (!await this.fill()) throw new Error('socket closed mid-line');
+    }
+  }
+
+  async readToEnd(max) {
+    while (!this.done) {
+      if (this.buf.length > max) throw new Error('response too large');
+      await this.fill();
+    }
+    const out = this.buf;
+    this.buf = new Uint8Array(0);
+    return out;
+  }
+}
+
+// ── vless-ws ─────────────────────────────────────────────────────────────────
+//
+// VLESS over WebSocket to the configured server, then plaintext HTTP to the
+// target inside that TCP stream. https targets would need a TLS client
+// inside the VLESS stream — Workers has no such primitive in phase 1
+// (phase 2: Durable Object tunnel mode), so they error clearly.
+
+async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
+  if (norm.url.protocol === 'https:') {
+    return {
+      e: 'vless-ws outbound: https targets need TLS-in-VLESS (raw tunnel), ' +
+         'not available in phase 1 — use direct/http-proxy/socks5 for https, ' +
+         'or wait for phase 2 tunnel mode',
+    };
+  }
+  const targetPort = Number(norm.url.port) || 80;
+
+  const wsUrl = new URL(outbound.url);
+  if (wsUrl.protocol === 'wss:') wsUrl.protocol = 'https:';
+  else if (wsUrl.protocol === 'ws:') wsUrl.protocol = 'http:';
+  if (wsUrl.hostname.toLowerCase() === ctx.selfHost) {
+    return { e: 'loop guard: vless server is this worker' };
+  }
+
+  const headers = { Upgrade: 'websocket' };
+  if (outbound.host) headers.Host = outbound.host;
+  const resp = await fetch(wsUrl.toString(), { headers });
+  const ws = resp.webSocket;
+  if (!ws) {
+    return { e: `vless-ws: server did not upgrade (HTTP ${resp.status})` };
+  }
+  ws.accept();
+
+  // First message: VLESS header + the HTTP request bytes. The server
+  // strips the header and forwards the rest as a TCP stream to the target.
+  const header = buildVlessHeader(outbound.uuid, norm.url.hostname, targetPort);
+  const request = buildHttpRequest(norm, false);
+  const first = new Uint8Array(header.length + request.length);
+  first.set(header, 0);
+  first.set(request, header.length);
+  ws.send(first);
+
+  // Collect the byte stream until we have a complete HTTP response or the
+  // socket closes. VLESS response header is 2 bytes (version + addons len,
+  // then that many addon bytes) and must be skipped once.
+  const bytes = await collectWsBytes(ws, (buf) => {
+    const skipped = vlessResponseHeaderLength(buf);
+    if (skipped === -1) return false;
+    try {
+      const parsed = parseHttpResponse(buf.slice(skipped));
+      const cl = parsed.headers['content-length'];
+      if (cl !== undefined) {
+        const headEnd = indexOfHeaderEnd(buf.slice(skipped));
+        return buf.length - skipped >= headEnd + 4 + Number(cl);
+      }
+      return /chunked/i.test(parsed.headers['transfer-encoding'] || '') &&
+        chunkedComplete(buf.slice(skipped + indexOfHeaderEnd(buf.slice(skipped)) + 4));
+    } catch {
+      return false;
+    }
+  });
+  try { ws.close(); } catch { /* ignore */ }
+
+  const skipped = vlessResponseHeaderLength(bytes);
+  if (skipped === -1 || bytes.length <= skipped) {
+    return { e: 'vless-ws: empty response from server (bad uuid/path?)' };
+  }
+  const parsed = parseHttpResponse(bytes.slice(skipped));
+  const respHeaders = { ...parsed.headers };
+  delete respHeaders['transfer-encoding'];
+  delete respHeaders['connection'];
+  return maybeRedirect(
+    { status: parsed.status, headers: respHeaders, bodyBytes: parsed.bodyBytes },
+    norm, outbound, ctx, redirectDepth,
+    (next) => viaVlessWs(next, outbound, ctx, redirectDepth + 1));
+}
+
+/** Length of the VLESS response header in buf, or -1 if not yet complete. */
+function vlessResponseHeaderLength(buf) {
+  if (buf.length < 2) return -1;
+  const total = 2 + buf[1];
+  return buf.length >= total ? total : -1;
+}
+
+function chunkedComplete(bytes) {
+  try {
+    decodeChunked(bytes);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function collectWsBytes(ws, isComplete) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    const timer = setTimeout(() => finish(), SOCKET_TIMEOUT_MS);
+    function finish() {
+      clearTimeout(timer);
+      resolve(concatBytes(chunks));
+    }
+    ws.addEventListener('message', (event) => {
+      const data = event.data instanceof ArrayBuffer
+        ? new Uint8Array(event.data)
+        : new TextEncoder().encode(String(event.data));
+      chunks.push(data);
+      total += data.length;
+      if (total > MAX_RESPONSE_BYTES + 1024 * 1024) {
+        clearTimeout(timer);
+        reject(new Error('response too large'));
+        return;
+      }
+      if (isComplete(concatBytes(chunks))) finish();
+    });
+    ws.addEventListener('close', finish);
+    ws.addEventListener('error', () => {
+      clearTimeout(timer);
+      reject(new Error('vless-ws: websocket error'));
+    });
+  });
+}
+
+/**
+ * VLESS request header (TCP):
+ *   [0] version=0, [1..16] uuid, [17] addons length=0,
+ *   [18] command=1 (TCP), [19..20] port BE,
+ *   [21] addr type (1=IPv4, 2=domain, 3=IPv6), then address.
+ */
+function buildVlessHeader(uuid, targetHost, targetPort) {
+  const uuidBytes = uuidToBytes(uuid);
+  const addr = encodeAddress(targetHost); // {type, bytes}
+  const out = new Uint8Array(1 + 16 + 1 + 1 + 2 + 1 + addr.bytes.length);
+  let p = 0;
+  out[p++] = 0x00;
+  out.set(uuidBytes, p); p += 16;
+  out[p++] = 0x00; // addons length
+  out[p++] = 0x01; // command: TCP
+  out[p++] = (targetPort >> 8) & 0xff;
+  out[p++] = targetPort & 0xff;
+  out[p++] = addr.type;
+  out.set(addr.bytes, p);
+  return out;
+}
+
+function encodeAddress(host) {
+  const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (v4 && v4.slice(1).every((n) => Number(n) <= 255)) {
+    return { type: 0x01, bytes: new Uint8Array(v4.slice(1).map(Number)) };
+  }
+  if (host.includes(':')) {
+    return { type: 0x03, bytes: ipv6ToBytes(host) };
+  }
+  const name = new TextEncoder().encode(host);
+  if (name.length > 255) throw new Error('target hostname too long');
+  const bytes = new Uint8Array(1 + name.length);
+  bytes[0] = name.length;
+  bytes.set(name, 1);
+  return { type: 0x02, bytes };
+}
+
+function ipv6ToBytes(host) {
+  let h = host.replace(/^\[|\]$/g, '');
+  const halves = h.split('::');
+  let groups;
+  if (halves.length === 2) {
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves[1] ? halves[1].split(':') : [];
+    const missing = 8 - left.length - right.length;
+    groups = [...left, ...Array(missing).fill('0'), ...right];
+  } else {
+    groups = h.split(':');
+  }
+  if (groups.length !== 8) throw new Error(`bad IPv6 address: ${host}`);
+  const out = new Uint8Array(16);
+  groups.forEach((g, i) => {
+    const v = parseInt(g || '0', 16);
+    out[i * 2] = (v >> 8) & 0xff;
+    out[i * 2 + 1] = v & 0xff;
+  });
+  return out;
+}
+
+function isValidUuid(uuid) {
+  return /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/
+    .test(uuid);
+}
+
+function uuidToBytes(uuid) {
+  if (!isValidUuid(uuid)) throw new Error(`invalid uuid: ${uuid}`);
+  const hex = uuid.replace(/-/g, '');
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 16; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+
+// ── SOCKS5 byte builders (pure, unit-tested) ─────────────────────────────────
+
+function buildSocks5Greeting(hasAuth) {
+  return hasAuth
+    ? new Uint8Array([0x05, 0x02, 0x00, 0x02]) // no-auth + user/pass
+    : new Uint8Array([0x05, 0x01, 0x00]);
+}
+
+function buildSocks5Auth(username, password) {
+  const u = new TextEncoder().encode(username);
+  const p = new TextEncoder().encode(password);
+  if (u.length > 255 || p.length > 255) throw new Error('socks5 credentials too long');
+  const out = new Uint8Array(1 + 1 + u.length + 1 + p.length);
+  let i = 0;
+  out[i++] = 0x01; // auth subnegotiation version
+  out[i++] = u.length;
+  out.set(u, i); i += u.length;
+  out[i++] = p.length;
+  out.set(p, i);
+  return out;
+}
+
+function buildSocks5Connect(targetHost, targetPort) {
+  const addr = encodeAddress(targetHost); // same ATYP encoding as VLESS
+  const out = new Uint8Array(3 + 1 + addr.bytes.length + 2);
+  out[0] = 0x05; // VER
+  out[1] = 0x01; // CMD = CONNECT
+  out[2] = 0x00; // RSV
+  out[3] = addr.type;
+  out.set(addr.bytes, 4);
+  out[out.length - 2] = (targetPort >> 8) & 0xff;
+  out[out.length - 1] = targetPort & 0xff;
+  return out;
+}
+
+// ── Small helpers ────────────────────────────────────────────────────────────
+
+function keyMatches(given, expected) {
+  if (typeof given !== 'string' || given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function jsonResponse(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(b64) {
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+  return out;
+}
+
+function concatBytes(chunks) {
+  const total = chunks.reduce((n, c) => n + c.length, 0);
+  const out = new Uint8Array(total);
+  let p = 0;
+  for (const c of chunks) { out.set(c, p); p += c.length; }
+  return out;
+}
+
+function indexOfHeaderEnd(bytes) {
+  for (let i = 0; i + 3 < bytes.length; i++) {
+    if (bytes[i] === 0x0d && bytes[i + 1] === 0x0a &&
+        bytes[i + 2] === 0x0d && bytes[i + 3] === 0x0a) return i;
+  }
+  return -1;
+}
+
+function indexOfCrlf(bytes, from) {
+  for (let i = from; i + 1 < bytes.length; i++) {
+    if (bytes[i] === 0x0d && bytes[i + 1] === 0x0a) return i;
+  }
+  return -1;
+}
+
+// Test hook: inert in the Worker (no CommonJS `module` there), lets the
+// node test harness import the pure helpers without a build step. Safe to
+// leave in when paste-deploying.
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {
+    buildVlessHeader, buildSocks5Greeting, buildSocks5Auth,
+    buildSocks5Connect, buildHttpRequest, parseHttpResponse, parseHttpHead,
+    decodeChunked, bytesToBase64, base64ToBytes, uuidToBytes, isValidUuid,
+    encodeAddress, resolveOutbound, normalizeItem, vlessResponseHeaderLength,
+    loadOutbounds, loadOutboundsWithSources, readKvOutbounds,
+    clearOutboundsCache, validateOutboundDef, maskOutbound, maskSecret,
+    handleApiRequest, dispatchOp, isAdmin, adminKeyFor,
+  };
+}
