@@ -38,11 +38,15 @@ jobs:
           java-version: '17'
           cache: gradle
 
+      # Explicit packages only: setup-android's defaults include the
+      # legacy 'tools' package, which Google removed from the SDK
+      # repository — with no `packages:` input the action now fails
+      # with "Failed to find package 'tools'".
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
-
-      - name: Install SDK packages (compileSdk 34)
-        run: sdkmanager "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+        with:
+          accept-android-sdk-licenses: true
+          packages: 'platforms;android-34 build-tools;34.0.0 platform-tools'
 
       - name: Make gradlew executable
         run: chmod +x ./gradlew
