@@ -554,6 +554,31 @@ therealaleph (mhrv-rs, MIT). G-net is an independent implementation.
   cannot create the DO binding. Quota-heavy: every read/write op is an
   Apps Script item (~4/min idle per connection).
 
+## v0.6.2 (dispatch precedence, relay pool, blank-page framing)
+
+- **Google hosts never MITM'd while googlePipe is on:** the legacy
+  built-in "Google" fronting group was removed from defaults and is
+  filtered out of stored settings on load; dispatch precedence is
+  passthrough -> blockDoh -> mtalk/non-443 pipe -> googlePipe ->
+  fronting groups -> MITM+relay (also in plain-HTTP dispatch).
+- **Relay keep-alive pool keyed by (host, SNI):** a connection that
+  served `script.google.com` is never reused for the
+  `script.googleusercontent.com` redirect. Stale pooled connections
+  retry once on a *forced-fresh* connection (previously the retry
+  could borrow another stale prewarmed connection and still fail
+  with "no response from GET target"); read-side IOExceptions on
+  pooled connections retry too.
+- **Blank-page framing fixes:** `Accept-Encoding` normalized to
+  `gzip` upstream (br/zstd could be decompressed by Worker/UrlFetchApp
+  while keeping `Content-Encoding`, rendering blank); writeResponse
+  drops a `Content-Encoding: gzip` header when the body lacks gzip
+  magic, emits folded `set-cookie` values as separate header lines,
+  strips CR/LF from header values, recomputes Content-Length, and
+  handles HEAD/204/304 body rules. Relay results log
+  `METHOD host -> status, bytes, content-type` for diagnosis.
+- **IP-literal TLS** (no SNI hostname) raw-pipes to the IP instead of
+  MITM.
+
 ## v0.6.1 (HTTPS MITM root-cause fix)
 
 - **Leaf issuer DN bug fixed:** leaves were minted with

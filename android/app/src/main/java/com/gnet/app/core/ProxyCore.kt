@@ -54,6 +54,9 @@ class ProxyCore(
     // Passthrough log-once guard (per host, per session).
     private val passthroughLogged =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // IP-literal pipe log-once guard (per host, per session).
+    private val ipPipeLogged =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     // DoH-block log throttle: host -> last log time (<=1/min/host).
     private val dohLogAtMs =
         java.util.concurrent.ConcurrentHashMap<String, Long>()
@@ -171,7 +174,7 @@ class ProxyCore(
             headers = HttpUtil.scrub(request.headers),
             body = request.body,
         )
-        HttpUtil.writeResponse(out, response, keepAlive = false)
+        HttpUtil.writeResponse(out, response, keepAlive = false, requestMethod = request.method)
     }
 
     // ── SOCKS5 ───────────────────────────────────────────────────────────
@@ -264,7 +267,7 @@ class ProxyCore(
             )
             val keepAlive = request.header("connection")
                 ?.equals("close", true) != true
-            HttpUtil.writeResponse(out, response, keepAlive)
+            HttpUtil.writeResponse(out, response, keepAlive, requestMethod = request.method)
             if (!keepAlive) return
         }
     }
@@ -310,6 +313,20 @@ class ProxyCore(
         if (port != 443 || isGooglePushHost(host) ||
             (settings.googlePipe && isGoogleHost(host) && !youtubeRelayed)
         ) {
+            pipeRawTls(client, input, host, port)
+            return
+        }
+        // 4) IP-literal target with no SNI hostname (SOCKS/TUN gave an
+        // IP and the ClientHello carried no server_name, or CONNECT to
+        // an IP): a leaf cert for a bare IP is useless to apps and
+        // MITM only produces DECODE_ERROR/alerts. Raw-pipe to the IP.
+        if (isIpLiteral(host)) {
+            if (ipPipeLogged.add(host.lowercase())) {
+                LogStore.log(
+                    "raw",
+                    "TLS pipe (IP literal, no SNI) $host:$port",
+                )
+            }
             pipeRawTls(client, input, host, port)
             return
         }
@@ -398,7 +415,7 @@ class ProxyCore(
             )
             val keepAlive = request.header("connection")
                 ?.equals("close", true) != true
-            HttpUtil.writeResponse(sslOut, response, keepAlive)
+            HttpUtil.writeResponse(sslOut, response, keepAlive, requestMethod = request.method)
             if (!keepAlive) return
         }
     }
@@ -428,6 +445,15 @@ class ProxyCore(
     /** YouTube host (for youtubeViaRelay). */
     private fun isYoutubeHost(host: String): Boolean =
         hostMatchesAny(host, YOUTUBE_SUFFIXES)
+
+    /** IPv4 or IPv6 literal (no hostname / SNI). */
+    private fun isIpLiteral(host: String): Boolean {
+        val h = host.trim().removeSurrounding("[", "]")
+        if (h.contains(':')) return true // IPv6 literal
+        val parts = h.split('.')
+        return parts.size == 4 &&
+            parts.all { (it.toIntOrNull() ?: -1) in 0..255 }
+    }
 
     /** RFC1918 / link-local IPv4 literal (e.g. TUN gateway 10.8.0.1). */
     private fun isPrivateIp(host: String): Boolean {
@@ -643,15 +669,29 @@ class ProxyCore(
         body: ByteArray,
     ): HttpResponse {
         corsPreflightResponse(method, headers)?.let { return it }
-        // youtubeViaRelay must be literal: skip the Google fronting
-        // group so YouTube really goes through MITM+relay.
-        val group = if (settings.youtubeViaRelay && isYoutubeHost(host)) null
-            else settings.frontingGroupFor(host)
+        // Dispatch precedence: googlePipe owns Google hosts (TLS was
+        // already raw-piped in handleTlsStream; plain HTTP here must
+        // not be hijacked by a fronting group either).
+        // youtubeViaRelay must be literal: skip fronting so YouTube
+        // really goes through MITM+relay.
+        val group = if (isGoogleHost(host) &&
+            (settings.googlePipe ||
+                (settings.youtubeViaRelay && isYoutubeHost(host)))
+        ) null else settings.frontingGroupFor(host)
+        // Normalize Accept-Encoding to gzip only: Chrome offers
+        // br/zstd, but the relay legs (Worker fetch / UrlFetchApp)
+        // may decompress while keeping the Content-Encoding header,
+        // which renders as a blank page. gzip is verifiable by magic
+        // bytes in writeResponse.
+        val fwdHeaders = LinkedHashMap(headers).apply {
+            keys.removeAll { it.equals("accept-encoding", true) }
+            put("Accept-Encoding", "gzip")
+        }
         return try {
             when {
-                group != null -> frontedFetch(method, url, host, headers, body, group)
-                settings.mode == Mode.DIRECT -> directFetch(method, url, host, headers, body)
-                else -> relayFetch(method, url, host, headers, body)
+                group != null -> frontedFetch(method, url, host, fwdHeaders, body, group)
+                settings.mode == Mode.DIRECT -> directFetch(method, url, host, fwdHeaders, body)
+                else -> relayFetch(method, url, host, fwdHeaders, body)
             }.also {
                 StatsStore.onRequest(body.size.toLong(), it.body.size.toLong())
             }
@@ -682,6 +722,17 @@ class ProxyCore(
             outboundIsInline = outbound.inlineJson != null,
         )
         val result = runBlocking { relay.fetch(item) }
+        // Diagnostic: did a body actually arrive from script/worker?
+        // (LogStore dedupes repeats.) Blank page + body>0 here means
+        // local framing/encoding; body=0 means upstream/script.
+        LogStore.log(
+            "relay",
+            "$method $host -> ${result.status}, ${result.body.size}B, " +
+                (HttpUtil.headerOf(result.headers, "content-type")
+                    ?: "no content-type") +
+                (HttpUtil.headerOf(result.headers, "content-encoding")
+                    ?.let { ", enc=$it" } ?: ""),
+        )
         return HttpResponse(
             result.status, HttpUtil.reasonFor(result.status),
             result.headers, result.body,

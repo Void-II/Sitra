@@ -465,11 +465,12 @@ class RelayClient(
     // ── keep-alive connection pool ───────────────────────────────────────
     // Raw SSLSocket per call before; now connections whose response had
     // explicit framing (Content-Length or chunked) and no
-    // "Connection: close" are returned to a small pool keyed by SNI
-    // (the SNI is only the DPI-visible front; the real host travels in
-    // the Host header, so a pooled connection serves script.google.com
-    // and the googleusercontent redirect alike — followRedirect reuses
-    // the POST's SNI to hit the same pool slot). The BufferedInputStream
+    // "Connection: close" are returned to a small pool keyed by
+    // (host, SNI). A connection that served Host: script.google.com
+    // must NEVER be reused for the script.googleusercontent.com
+    // redirect (or vice versa): the Google frontend closes / does not
+    // answer cross-host reuse on a fronted-SNI connection, which
+    // surfaced as "no response from GET target". The BufferedInputStream
     // is kept with the socket so any buffered bytes are preserved.
     // Close-delimited responses are never pooled. Idle TTL 45 s, max 4.
 
@@ -478,6 +479,8 @@ class RelayClient(
         val input: BufferedInputStream,
         val sni: String,
         val ip: String,
+        /** Real HTTP host this connection served (pool key part). */
+        val hostKey: String,
         @Volatile var idleSinceMs: Long,
     )
 
@@ -510,7 +513,8 @@ class RelayClient(
                         offerIdle(
                             PooledConn(
                                 socket, BufferedInputStream(socket.inputStream),
-                                sni, ip, System.currentTimeMillis(),
+                                sni, ip, SCRIPT_HOST,
+                                System.currentTimeMillis(),
                             ),
                         )
                     }.onFailure {
@@ -553,19 +557,33 @@ class RelayClient(
         }
     }
 
-    /** Borrow a pooled connection for [sni], or open a fresh one.
-     *  Returns the connection and whether it came from the pool. */
-    private fun borrow(sni: String): Pair<PooledConn, Boolean> {
-        synchronized(poolLock) {
-            prunePoolLocked()
-            val idx = idlePool.indexOfFirst { it.sni == sni }
-            if (idx >= 0) return idlePool.removeAt(idx) to true
+    /**
+     * Borrow a pooled connection for ([hostKey], [sni]), or open a
+     * fresh one. [forceFresh] skips the pool entirely — used on the
+     * stale-connection retry, where borrowing another pooled (possibly
+     * equally stale, e.g. prewarmed) connection burned the one retry
+     * and still failed with "no response".
+     * Returns the connection and whether it came from the pool.
+     */
+    private fun borrow(
+        sni: String,
+        hostKey: String,
+        forceFresh: Boolean = false,
+    ): Pair<PooledConn, Boolean> {
+        if (!forceFresh) {
+            synchronized(poolLock) {
+                prunePoolLocked()
+                val idx = idlePool.indexOfFirst {
+                    it.sni == sni && it.hostKey == hostKey
+                }
+                if (idx >= 0) return idlePool.removeAt(idx) to true
+            }
         }
         val ip = settings.googleIp
         val socket = TlsUtil.connectPinned(ip, 443, sni)
         return PooledConn(
             socket, BufferedInputStream(socket.inputStream),
-            sni, ip, System.currentTimeMillis(),
+            sni, ip, hostKey, System.currentTimeMillis(),
         ) to false
     }
 
@@ -614,35 +632,47 @@ class RelayClient(
      */
     private fun exchange(
         sni: String,
+        hostKey: String,
         method: String,
         head: String,
         payload: ByteArray?,
     ): HttpResponse {
         var retried = false
+        var forceFresh = false
         while (true) {
-            val (conn, wasPooled) = borrow(sni)
-            var writing = true
+            val (conn, wasPooled) = borrow(sni, hostKey, forceFresh)
             try {
                 val out = conn.socket.outputStream
                 out.write(head.toByteArray(Charsets.ISO_8859_1))
                 if (payload != null) out.write(payload)
                 out.flush()
-                writing = false
                 val resp = HttpUtil.readResponse(conn.input, method)
                 if (resp == null) {
+                    // EOF before any response byte: classic stale
+                    // pooled connection (server closed it while idle).
                     runCatching { conn.socket.close() }
                     if (wasPooled && !retried) {
                         retried = true
+                        forceFresh = true
                         continue
                     }
-                    throw IllegalStateException("no response from $method target")
+                    throw IllegalStateException(
+                        "no response from $method $hostKey" +
+                            if (wasPooled) " (pooled conn)" else " (fresh conn)",
+                    )
                 }
                 release(conn, resp)
                 return resp
             } catch (e: IOException) {
                 runCatching { conn.socket.close() }
-                if (wasPooled && !retried && writing) {
+                // Stale pooled conns also fail as reset/SSL errors on
+                // read, not just clean EOF. Retry once, fresh. The
+                // relay is at-least-once anyway (execute() retries on
+                // other scripts); a stale conn means the request
+                // almost certainly never reached the server.
+                if (wasPooled && !retried) {
                     retried = true
+                    forceFresh = true
                     continue
                 }
                 throw e
@@ -664,12 +694,12 @@ class RelayClient(
             append("Accept: application/json\r\n")
             append("Connection: keep-alive\r\n\r\n")
         }
-        val resp = exchange(sni, "POST", head, payload)
+        val resp = exchange(sni, SCRIPT_HOST, "POST", head, payload)
         if (resp.status in 301..308) {
             val location = HttpUtil.headerOf(resp.headers, "location")
                 ?: throw IllegalStateException("redirect without Location")
-            // Same SNI as the POST: the just-released connection is in
-            // that pool slot and gets reused for the redirect leg.
+            // Same fronted SNI, but a DIFFERENT pool host key: the
+            // POST connection is never reused cross-host.
             return followRedirect(location, sni)
         }
         if (resp.status !in 200..299) {
@@ -692,8 +722,20 @@ class RelayClient(
             if (port != 443) append(':').append(port)
             append("\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n")
         }
-        val resp = exchange(sni, "GET", head, payload = null)
+        val resp = try {
+            exchange(sni, host, "GET", head, payload = null)
+        } catch (e: Exception) {
+            LogStore.log(
+                "relay",
+                "redirect GET $host failed: ${e.message}",
+            )
+            throw e
+        }
         if (resp.status !in 200..299) {
+            LogStore.log(
+                "relay",
+                "redirect GET $host -> HTTP ${resp.status}",
+            )
             throw IllegalStateException("redirect target HTTP ${resp.status}")
         }
         return resp.body
@@ -790,6 +832,7 @@ class RelayClient(
         private const val MAX_PAD_CHARS = 512
         private const val MAX_IDLE_CONNS = 4
         private const val POOL_TTL_MS = 45_000L
+        private const val SCRIPT_HOST = "script.google.com"
         private val secureRandom = SecureRandom()
     }
 }

@@ -269,16 +269,12 @@ data class GNetSettings(
             "mtalk.google.com",
         )
 
+        // NOTE: no Google fronting group. Google hosts are handled by
+        // googlePipe (raw pipe, no MITM) with higher dispatch
+        // precedence; a Google fronting group hijacked them into
+        // MITM+frontedFetch (android.apis.google.com CA rejections).
+        // Legacy stored copies are filtered out in fromJson.
         val DEFAULT_FRONTING_GROUPS = listOf(
-            FrontingGroup(
-                name = "Google",
-                domains = listOf(
-                    "google.com", "youtube.com", "youtu.be",
-                    "youtube-nocookie.com", "fonts.googleapis.com",
-                    "googleapis.com", "gstatic.com", "googleusercontent.com",
-                ),
-                frontSni = "www.google.com",
-            ),
             // Catalog groups ship DISABLED: enable after Test passes.
             // frontIp null = resolve frontSni at use/re-resolve time.
             // Cross-tenant warning: only works while member domains are
@@ -379,6 +375,11 @@ data class GNetSettings(
                             g.optString("frontIp").ifBlank { null },
                             g.optBoolean("enabled", true),
                         )
+                    }.filterNot { g ->
+                        // Migration: drop the legacy built-in Google
+                        // group; googlePipe owns Google hosts now.
+                        g.name == "Google" &&
+                            g.frontSni == "www.google.com"
                     }
                 } ?: d.frontingGroups,
             )

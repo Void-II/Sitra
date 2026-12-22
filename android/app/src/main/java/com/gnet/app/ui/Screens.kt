@@ -1548,7 +1548,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    "Relay 0.6.1",
+                    "Relay 0.6.2",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                 )

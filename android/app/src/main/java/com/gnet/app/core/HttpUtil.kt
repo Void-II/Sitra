@@ -158,18 +158,61 @@ object HttpUtil {
         return out
     }
 
-    fun writeResponse(out: OutputStream, resp: HttpResponse, keepAlive: Boolean) {
+    fun writeResponse(
+        out: OutputStream,
+        resp: HttpResponse,
+        keepAlive: Boolean,
+        requestMethod: String = "GET",
+    ) {
+        val noBody = resp.status == 204 || resp.status == 304 ||
+            resp.status in 100..199
+        val headOnly = requestMethod.equals("HEAD", true)
         val sb = StringBuilder()
         sb.append("HTTP/1.1 ").append(resp.status).append(' ')
             .append(resp.reason.ifBlank { reasonFor(resp.status) }).append("\r\n")
-        for ((k, v) in scrub(resp.headers)) sb.append(k).append(": ").append(v).append("\r\n")
-        sb.append("Content-Length: ").append(resp.body.size).append("\r\n")
+        for ((k, v) in scrub(resp.headers)) {
+            // Content-Encoding must match the actual body: relay legs
+            // may decompress upstream while keeping the header, and
+            // Chrome then gunzips plain HTML -> blank page. gzip is
+            // verifiable by magic bytes; anything else claiming an
+            // encoding we cannot verify is dropped only for gzip
+            // mismatch (accept-encoding is normalized to gzip in
+            // dispatch, so br/zstd should not arrive).
+            if (k.equals("content-encoding", true) &&
+                v.contains("gzip", true) && !isGzip(resp.body)
+            ) continue
+            if (k.equals("set-cookie", true)) {
+                // Worker/Code.gs fold multiple cookies with '\n';
+                // emit one header line per cookie. A raw embedded
+                // newline would corrupt the response head.
+                for (cookie in v.split('\n')) {
+                    val c = cookie.trim()
+                    if (c.isNotEmpty()) {
+                        sb.append(k).append(": ").append(c).append("\r\n")
+                    }
+                }
+            } else {
+                // No raw CR/LF in header values, ever.
+                val clean = v.replace(Regex("[\r\n]+"), " ").trim()
+                sb.append(k).append(": ").append(clean).append("\r\n")
+            }
+        }
+        // Content-Length always recomputed from the actual body
+        // (scrub already dropped upstream content-length / TE).
+        sb.append("Content-Length: ")
+            .append(if (noBody) 0 else resp.body.size).append("\r\n")
         sb.append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n")
         sb.append("\r\n")
         out.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
-        if (resp.body.isNotEmpty()) out.write(resp.body)
+        if (!noBody && !headOnly && resp.body.isNotEmpty()) {
+            out.write(resp.body)
+        }
         out.flush()
     }
+
+    private fun isGzip(body: ByteArray): Boolean =
+        body.size >= 2 &&
+            body[0] == 0x1f.toByte() && body[1] == 0x8b.toByte()
 
     fun writeSimple(out: OutputStream, status: Int, text: String) {
         writeResponse(
