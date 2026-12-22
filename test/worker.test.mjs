@@ -744,6 +744,31 @@ test('direct fetch timeout returns clear error + signal passed', async () => {
   }
 });
 
+test('direct fetch per-item ft raises timeout ceiling (telegram long-poll)', async () => {
+  setFetch(async (url, init) => {
+    const err = new Error('The operation timed out');
+    err.name = 'TimeoutError';
+    throw err;
+  });
+  try {
+    const ctx = {
+      env: {}, selfHost: 'worker.example',
+      outbounds: { direct: { type: 'direct' } }, allowInline: false,
+    };
+    const r = await h.processOne(
+      { u: 'https://venus.web.telegram.org/apiw1', m: 'POST',
+        o: 'direct', ft: 55000 }, ctx);
+    assert.match(r.e, /direct fetch timed out after 55s: venus\.web\.telegram\.org/);
+    // Absurd ft is clamped to 120s, not honored verbatim.
+    const r2 = await h.processOne(
+      { u: 'https://venus.web.telegram.org/apiw1', m: 'POST',
+        o: 'direct', ft: 99999999 }, ctx);
+    assert.match(r2.e, /timed out after 120s/);
+  } finally {
+    setFetch(async () => { throw new Error('fetch not stubbed in this test'); });
+  }
+});
+
 test('SOCKS5 CONNECT ATYP: domain=3, IPv4=1, IPv6=4 (not VLESS types)', () => {
   // Domain target: VER CMD RSV ATYP=3 len name port
   assert.equal(hex(h.buildSocks5Connect('example.com', 80)),

@@ -816,3 +816,20 @@ Honest caveats:
   fetch). Errors now include status, endpoint, outbound and the
   response-body preview, and the final failure logs its full stack
   trace to Logs. No backend redeploy needed.
+
+## v0.11.4
+
+- Telegram long-poll stall fixed. Most packets answered in 1.5-4.6s,
+  but one recurring 104B packet (updates long-poll: the DC holds the
+  HTTP response) was killed by the Worker's 20s direct-fetch ceiling
+  on all 3 direct attempts, then succeeded via script-direct in
+  27-58s. Telethon never sends `http_wait`, so there is no max_delay
+  knob; instead the envelope gained a per-item fetch-timeout field
+  `ft` (Worker clamps 1-120s, default 20s) and Telegram packets ask
+  for 55s with a 90s app read deadline. Direct attempts capped at 2
+  before the script-direct fallback. Outgoing packet request types
+  are now logged to Logs for diagnosis.
+- **Redeploy required:** paste the new `worker.js` over the deployed
+  Worker (keep secrets + KV binding). Code.gs unchanged (UrlFetchApp
+  has no timeout option). Without the redeploy the app still works
+  as v0.11.3 (old Worker ignores `ft`).

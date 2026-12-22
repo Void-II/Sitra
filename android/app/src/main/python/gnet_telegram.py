@@ -50,8 +50,34 @@ def _load_telethon():
         PhoneNumberUnoccupiedError,
         SessionPasswordNeededError,
     )
+    from telethon.extensions.messagepacker import MessagePacker
     from telethon.network.connection.connection import Connection
     from telethon.sessions import StringSession
+
+    # Log outgoing packet composition (request class names + packed
+    # size) to Logs via the bridge: RelayConnection.send only sees the
+    # encrypted packet, so this is the one place the constructor/type
+    # of e.g. the held 104B long-poll packet is visible. Telethon
+    # itself never sends http_wait (verified in 1.36 source: HttpWait
+    # type exists, no sender usage), so there is no max_delay knob to
+    # turn; the hold is absorbed by the 55s Worker fetch ceiling.
+    if not getattr(MessagePacker, "_gnet_logged", False):
+        _orig_get = MessagePacker.get
+
+        async def _logged_get(self):
+            batch, data = await _orig_get(self)
+            if batch and _bridge is not None:
+                try:
+                    names = ",".join(
+                        type(s.request).__name__ for s in batch)
+                    _bridge.log("packet types={} packed={}B".format(
+                        names, len(data) if data else 0))
+                except Exception:
+                    pass
+            return batch, data
+
+        MessagePacker.get = _logged_get
+        MessagePacker._gnet_logged = True
 
     class RelayConnection(Connection):
         """Connection with no socket: packet == one relay POST."""
@@ -154,7 +180,7 @@ class _Client:
             timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.11.3",
+            app_version="0.11.4",
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)

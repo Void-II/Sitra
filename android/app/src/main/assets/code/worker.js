@@ -707,7 +707,14 @@ function normalizeItem(item, url) {
   if (typeof item.b === 'string' && item.b && method !== 'GET' && method !== 'HEAD') {
     bodyBytes = base64ToBytes(item.b);
   }
-  return { url, method, headers, bodyBytes, follow: item.r !== false };
+  // Per-item direct-fetch ceiling (ms): Telegram long-poll packets
+  // are held by the DC past the 20s default. Clamp to sane bounds.
+  const ft = Number(item.ft);
+  const fetchTimeoutMs = Number.isFinite(ft) && ft > 0
+    ? Math.min(120000, Math.max(1000, Math.round(ft)))
+    : FETCH_TIMEOUT_MS;
+  return { url, method, headers, bodyBytes, follow: item.r !== false,
+    fetchTimeoutMs };
 }
 
 function envelope(status, headers, bodyBytes) {
@@ -1135,17 +1142,18 @@ async function viaDirect(norm, ctx) {
       body: norm.bodyBytes || undefined,
       redirect: norm.follow ? 'follow' : 'manual',
       // Hard ceiling: a hanging target must not stall the whole
-      // Apps Script execution (app read timeout is 25 s).
+      // Apps Script execution. Per-item `ft` may raise it (Telegram
+      // long-poll, 55s); default stays 20s.
       signal: (typeof AbortSignal !== 'undefined' &&
         AbortSignal.timeout)
-        ? AbortSignal.timeout(FETCH_TIMEOUT_MS) : undefined,
+        ? AbortSignal.timeout(norm.fetchTimeoutMs) : undefined,
     });
     buf = new Uint8Array(await resp.arrayBuffer());
   } catch (err) {
     if (err && (err.name === 'TimeoutError' ||
         err.name === 'AbortError')) {
       return {
-        e: `direct fetch timed out after ${FETCH_TIMEOUT_MS / 1000}s: ` +
+        e: `direct fetch timed out after ${norm.fetchTimeoutMs / 1000}s: ` +
           norm.url.hostname,
       };
     }

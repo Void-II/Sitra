@@ -49,6 +49,10 @@ data class RelayItem(
     val singleAttempt: Boolean = false,
     /** Timeouts on this item must not blacklist the script. */
     val skipBlacklist: Boolean = false,
+    /** Worker direct-fetch ceiling (ms), serialized as `ft`.
+     *  Null = Worker default (20s). Telegram long-poll packets are
+     *  held by the DC, so they ask for 55s. */
+    val fetchTimeoutMs: Int? = null,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("u", url)
@@ -59,6 +63,7 @@ data class RelayItem(
             contentType?.let { put("ct", it) }
         }
         put("r", followRedirects)
+        fetchTimeoutMs?.let { put("ft", it) }
         if (!outboundIsInline && outbound == SCRIPT_DIRECT_ID) {
             // Apps Script direct: script fetches itself, no Worker/outbound.
             put("d", 1)

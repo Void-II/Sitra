@@ -74,11 +74,14 @@ class RelayBridge(private val settings: GNetSettings) {
         // final script-direct attempt uses Google egress instead --
         // possible now that the endpoint is a domain, which
         // UrlFetchApp can fetch. Apps Script execution is slow/variable
-        // (2-10s+ observed), hence the 60s read timeout, immediate
+        // (2-10s+ observed) and the DC holds long-poll packets, hence
+        // the 90s read timeout + 55s Worker fetch ceiling (ft), immediate
         // (unbatched) envelope, no script blacklisting from Telegram
         // timeouts, and bridge-level retries with backoff.
         val dc = url.substringAfter("://").substringBefore('/')
-        val outbounds = listOf("direct", "direct", "direct", "script-direct")
+        // Cap direct at 2: a held long-poll packet burning 3x20s
+        // before script-direct succeeded was the v0.11.3 stall.
+        val outbounds = listOf("direct", "direct", "script-direct")
         var lastError: Exception? = null
         for ((attempt, outbound) in outbounds.withIndex()) {
             val startedNs = System.nanoTime()
@@ -94,7 +97,8 @@ class RelayBridge(private val settings: GNetSettings) {
                     contentType = "application/x-www-form-urlencoded",
                     followRedirects = false,
                     outbound = outbound,
-                    readTimeoutMs = 60_000,
+                    readTimeoutMs = 90_000,
+                    fetchTimeoutMs = 55_000,
                     immediate = true,
                     singleAttempt = true,
                     skipBlacklist = true,
@@ -159,6 +163,9 @@ class RelayBridge(private val settings: GNetSettings) {
     }
 
     fun on_event(json: String) = TelegramManager.onPythonEvent(json)
+
+    /** Python/Telethon diagnostic lines -> Logs (not UI). */
+    fun log(message: String) = LogStore.log("telegram", message)
 }
 
 /**
