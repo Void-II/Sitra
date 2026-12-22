@@ -52,19 +52,47 @@ def _load_telethon():
     )
     from telethon.extensions.messagepacker import MessagePacker
     from telethon.network.connection.connection import Connection
+    from telethon.network.requeststate import RequestState
     from telethon.sessions import StringSession
+    from telethon.tl import TLRequest
+    from telethon.tl.types import HttpWait
 
-    # Log outgoing packet composition (request class names + packed
-    # size) to Logs via the bridge: RelayConnection.send only sees the
-    # encrypted packet, so this is the one place the constructor/type
-    # of e.g. the held 104B long-poll packet is visible. Telethon
-    # itself never sends http_wait (verified in 1.36 source: HttpWait
-    # type exists, no sender usage), so there is no max_delay knob to
-    # turn; the hold is absorbed by the 55s Worker fetch ceiling.
+    # Two jobs at the MessagePacker.get hook:
+    #
+    # 1. Remove the 25s DC hold. MTProto HTTP transport: if a container
+    #    carries no http_wait, the server defaults to max_wait=25000ms
+    #    and holds the HTTP response when nothing is queued. That hits
+    #    Telethon's internal MsgsAck-only batches (the recurring 104B
+    #    packet in device logs, held 25.6s in VM reproduction), and
+    #    because RelayConnection.send is synchronous the whole send
+    #    loop blocks behind it. Proven fix (VM vs venus apiw1):
+    #    inject HttpWait(0,0,0) ONLY into batches containing no
+    #    TLRequest (ack/service-only), riding the same container, no
+    #    extra relay envelope item; ack POST drops to one relay RTT,
+    #    idle sends 0 packets. NEVER inject into RPC batches:
+    #    max_wait=0 there makes the server answer before queueing the
+    #    rpc_result, which then arrived 61s late in testing. Acks are
+    #    not suppressed (that stalls connect). HttpWait is a TL type,
+    #    not a TLRequest, so Telethon never awaits its future and
+    #    gives it a non-content-related seqno, correct for a service
+    #    message. The 55s Worker fetch ceiling (envelope ft) stays as
+    #    a safety net for RPC batches, which keep default semantics.
+    #
+    # 2. Log outgoing packet composition (request class names + packed
+    #    size) to Logs via the bridge: RelayConnection.send only sees
+    #    the encrypted packet, so this is the one place the
+    #    constructor/type of a packet is visible.
     if not getattr(MessagePacker, "_gnet_logged", False):
         _orig_get = MessagePacker.get
 
         async def _logged_get(self):
+            if not self._deque:
+                self._ready.clear()
+                await self._ready.wait()
+            if self._deque and not any(
+                    isinstance(s.request, TLRequest)
+                    for s in self._deque):
+                self._deque.append(RequestState(HttpWait(0, 0, 0)))
             batch, data = await _orig_get(self)
             if batch and _bridge is not None:
                 try:
@@ -180,7 +208,7 @@ class _Client:
             timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.11.4",
+            app_version="0.11.5",
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)

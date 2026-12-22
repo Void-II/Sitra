@@ -833,3 +833,20 @@ Honest caveats:
   Worker (keep secrets + KV binding). Code.gs unchanged (UrlFetchApp
   has no timeout option). Without the redeploy the app still works
   as v0.11.3 (old Worker ignores `ft`).
+
+## v0.11.5
+
+- Telegram 25s hold removed. The held 104B packet was identified as
+  Telethon's internal MsgsAck-only batch: with no `http_wait` in the
+  container the DC defaults to `max_wait=25000`ms and holds the HTTP
+  response, blocking the synchronous relay send loop behind it
+  (connect took 33s in VM reproduction). Fix, proven against the
+  real DC: inject `HttpWait(0,0,0)` only into ack/service-only
+  batches (no TLRequest) at MessagePacker level, riding the same
+  container at no extra relay cost; ack packets return in one relay
+  RTT and idle sends nothing. RPC batches are untouched (max_wait=0
+  there breaks same-response delivery). The v0.11.4 55s Worker fetch
+  ceiling stays as a safety net.
+- **Redeploy reminder:** if the v0.11.4 `worker.js` was not yet
+  pasted over the deployed Worker, do it now (keep secrets + KV
+  binding); Code.gs unchanged.
