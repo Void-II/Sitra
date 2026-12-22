@@ -359,10 +359,11 @@ async function dispatchOp(op, data, env, selfHost) {
 
 async function opList(env) {
   const { outbounds, sources } = await loadOutboundsWithSources(env);
-  const masked = {};
-  for (const [id, def] of Object.entries(outbounds)) {
-    masked[id] = maskOutbound(def);
-  }
+  // Array form [{id, ...maskedDef}] — the app expects a list. (Older
+  // workers returned an object map; the app parses both.)
+  const masked = Object.entries(outbounds).map(([id, def]) => ({
+    id, ...maskOutbound(def),
+  }));
   return {
     status: 200,
     body: { ok: true, outbounds: masked, sources, kv: Boolean(env && env.OUTBOUNDS_KV) },
@@ -377,9 +378,16 @@ async function opUpsert(data, env) {
   const id = data && data.id;
   const rawDef = data && data.def && typeof data.def === 'object'
     ? data.def : data;
+  const kvObj = { ...(await readKvOutbounds(env)) };
+  // Editing: a blank password/uuid means "keep the stored secret" (the
+  // app only ever sees masked values, so it cannot resend them).
+  const existing = kvObj[id];
+  if (existing && rawDef && existing.type === rawDef.type) {
+    if (!rawDef.password && existing.password) rawDef.password = existing.password;
+    if (!rawDef.uuid && existing.uuid) rawDef.uuid = existing.uuid;
+  }
   const checked = validateOutboundDef(id, rawDef);
   if (checked.error) return { status: 400, body: { e: checked.error } };
-  const kvObj = { ...(await readKvOutbounds(env)) };
   kvObj[id] = checked.def;
   try {
     await writeKvOutbounds(env, kvObj);
@@ -511,13 +519,17 @@ function validateOutboundDef(id, def) {
     try { url = new URL(def.url); } catch {
       return { error: 'url must be a valid ws:// or wss:// URL' };
     }
+    // Accept https:// / http:// too (the app's vless:// import and most
+    // panels spell the WS endpoint that way) and normalize to wss/ws.
+    if (url.protocol === 'https:') url.protocol = 'wss:';
+    else if (url.protocol === 'http:') url.protocol = 'ws:';
     if (url.protocol !== 'ws:' && url.protocol !== 'wss:') {
       return { error: 'url must use ws:// or wss://' };
     }
     if (!isValidUuid(def.uuid || '')) {
       return { error: 'uuid is not a valid UUID' };
     }
-    clean.url = def.url;
+    clean.url = url.toString();
     clean.uuid = def.uuid;
     if (def.host !== undefined && def.host !== null && def.host !== '') {
       if (typeof def.host !== 'string' || /[\s/]/.test(def.host) ||

@@ -63,6 +63,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -457,6 +458,8 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
     val busy by vm.busy.collectAsState()
     val probeResults by vm.probeResults.collectAsState()
     val fingerprint by vm.caFingerprint.collectAsState()
+    val caInstalled by vm.caInstalled.collectAsState()
+    LaunchedEffect(Unit) { vm.refreshCaInstalled() }
     val clipboard = LocalClipboardManager.current
 
     var googleIp by remember(settings.googleIp) { mutableStateOf(settings.googleIp) }
@@ -861,6 +864,15 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Save management settings") }
+                Text(
+                    "No Worker? Leave WORKER_URL empty in Code.gs — Apps " +
+                        "Script then fetches directly (Google egress, no " +
+                        "outbounds/proxy/VLESS). Outbound management " +
+                        "needs the Worker. Direct fronting mode (VPN tab) " +
+                        "also works without a Worker for Google domains.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
 
@@ -880,6 +892,27 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    when (caInstalled) {
+                        true -> SmallChip("Installed ✓")
+                        false -> SmallChip("Not installed yet")
+                        null -> SmallChip("Checking…")
+                    }
+                    TextButton(onClick = { vm.refreshCaInstalled() }) {
+                        Text("Check again")
+                    }
+                }
+                if (caInstalled == false) {
+                    Text(
+                        "Until the CA is installed, HTTPS fails in Chrome " +
+                            "and only plain HTTP works.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 fingerprint?.let {
                     Text(
                         "SHA-256: $it",
@@ -955,7 +988,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    "Relay 0.3.1",
+                    "Relay 0.4.0",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -1294,6 +1327,16 @@ private fun SniEditorDialog(
                         modifier = Modifier.weight(1f),
                     ) { Text("Remove failed") }
                 }
+                OutlinedButton(
+                    onClick = {
+                        val have = rows.map(::cleanSniDomain).toSet()
+                        rows = rows.filter { it.isNotBlank() } +
+                            GNetSettings.DEFAULT_SNI_POOL
+                                .filter { it !in have }
+                    },
+                    shape = PillShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Add Google defaults") }
                 TextButton(
                     onClick = { rows = GNetSettings.DEFAULT_SNI_POOL },
                     modifier = Modifier.fillMaxWidth(),

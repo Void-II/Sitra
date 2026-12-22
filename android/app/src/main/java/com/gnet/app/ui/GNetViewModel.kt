@@ -45,6 +45,17 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
     private val _caFingerprint = MutableStateFlow<String?>(null)
     val caFingerprint: StateFlow<String?> = _caFingerprint
 
+    /** null = not checked yet; true/false = CA in Android trust store. */
+    private val _caInstalled = MutableStateFlow<Boolean?>(null)
+    val caInstalled: StateFlow<Boolean?> = _caInstalled
+
+    fun refreshCaInstalled() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _caInstalled.value = runCatching { caManager.isCaInstalled() }
+                .getOrDefault(false)
+        }
+    }
+
     init {
         viewModelScope.launch(Dispatchers.IO) {
             // Never let CA generation crash the app on launch; surface
@@ -52,6 +63,8 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
             _caFingerprint.value = runCatching { caManager.caFingerprintSha256() }
                 .onFailure { LogStore.log("ca", "CA generation failed: ${it.message}") }
                 .getOrNull()
+            _caInstalled.value = runCatching { caManager.isCaInstalled() }
+                .getOrDefault(false)
         }
     }
 
@@ -304,6 +317,7 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
                 caManager.caFingerprintSha256()
             }.onSuccess {
                 _caFingerprint.value = it
+                _caInstalled.value = false
                 LogStore.log("ca", "CA regenerated — reinstall the new certificate")
             }.onFailure {
                 _caFingerprint.value = null

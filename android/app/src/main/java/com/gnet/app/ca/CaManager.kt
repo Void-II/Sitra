@@ -4,8 +4,13 @@ import android.content.Context
 import android.util.Base64
 import com.gnet.app.data.LogStore
 import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.asn1.x509.AuthorityKeyIdentifier
 import org.bouncycastle.asn1.x509.BasicConstraints
+import org.bouncycastle.asn1.x509.ExtendedKeyUsage
 import org.bouncycastle.asn1.x509.Extension
+import org.bouncycastle.asn1.x509.KeyPurposeId
+import org.bouncycastle.asn1.x509.SubjectKeyIdentifier
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
 import org.bouncycastle.asn1.x509.GeneralName
 import org.bouncycastle.asn1.x509.GeneralNames
 import org.bouncycastle.asn1.x509.KeyUsage
@@ -158,6 +163,15 @@ class CaManager(private val context: Context) {
             Extension.keyUsage, true,
             KeyUsage(KeyUsage.keyCertSign or KeyUsage.cRLSign),
         )
+        val caSpki = SubjectPublicKeyInfo.getInstance(keyPair.public.encoded)
+        builder.addExtension(
+            Extension.subjectKeyIdentifier, false,
+            SubjectKeyIdentifier(caSpki),
+        )
+        builder.addExtension(
+            Extension.authorityKeyIdentifier, false,
+            AuthorityKeyIdentifier(caSpki),
+        )
         val cert = convertCertificate(builder.build(contentSigner(keyPair.private)))
 
         certFile.writeText(pem("CERTIFICATE", cert.encoded))
@@ -171,6 +185,24 @@ class CaManager(private val context: Context) {
         ensureCa()
         return certFile.readText()
     }
+
+    /**
+     * Is our CA in Android's user trust store? Compares encoded certs
+     * against every alias in AndroidCAStore. Tells the user whether an
+     * HTTPS failure is a trust problem (not installed) or a MITM problem.
+     */
+    fun isCaInstalled(): Boolean = runCatching {
+        val ours = ensureCa().encoded
+        val store = KeyStore.getInstance("AndroidCAStore")
+        store.load(null, null)
+        store.aliases().toList().any { alias ->
+            runCatching {
+                store.getCertificate(alias)?.encoded?.contentEquals(ours)
+            }.getOrNull() == true
+        }
+    }.onFailure {
+        LogStore.log("ca", "CA install check failed: ${it.message}")
+    }.getOrDefault(false)
 
     fun caFingerprintSha256(): String {
         val cert = ensureCa()
@@ -206,6 +238,18 @@ class CaManager(private val context: Context) {
                   else GeneralName(GeneralName.dNSName, host)
         builder.addExtension(
             Extension.subjectAlternativeName, false, GeneralNames(san),
+        )
+        // Chrome requires EKU serverAuth on leaf certs; without it the
+        // MITM cert is rejected even when the CA is trusted.
+        builder.addExtension(
+            Extension.extendedKeyUsage, false,
+            ExtendedKeyUsage(KeyPurposeId.id_kp_serverAuth),
+        )
+        builder.addExtension(
+            Extension.authorityKeyIdentifier, false,
+            AuthorityKeyIdentifier(
+                SubjectPublicKeyInfo.getInstance(caCert!!.publicKey.encoded),
+            ),
         )
         val leaf = convertCertificate(builder.build(contentSigner(caKey)))
 

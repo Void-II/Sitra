@@ -4,6 +4,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -769,6 +771,7 @@ private fun AddLocalOutbound(vm: GNetViewModel) {
 }
 
 /** Add/edit form per outbound type, with vless:// link import. */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun OutboundFormDialog(
     existing: RemoteOutbound?,
@@ -787,7 +790,12 @@ private fun OutboundFormDialog(
     var pasteLink by remember { mutableStateOf("") }
     var linkError by remember { mutableStateOf<String?>(null) }
 
-    val types = listOf("socks5", "http-proxy", "vless-ws", "direct")
+    val types = listOf(
+        "socks5" to "SOCKS5",
+        "http-proxy" to "HTTP proxy",
+        "vless-ws" to "VLESS WS",
+        "direct" to "Direct",
+    )
     val valid = id.isNotBlank() && when (type) {
         "vless-ws" -> url.isNotBlank() &&
             (uuid.isNotBlank() || (existing != null && !isDuplicate))
@@ -811,12 +819,16 @@ private fun OutboundFormDialog(
                 Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    types.forEach { t ->
+                // FlowRow: a plain Row squeezed "Direct" vertical.
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    types.forEach { (t, label) ->
                         FilterChip(
                             selected = type == t,
                             onClick = { type = t },
-                            label = { Text(t) },
+                            label = { Text(label, maxLines = 1) },
                         )
                     }
                 }
@@ -901,7 +913,7 @@ private fun OutboundFormDialog(
                     "vless-ws" -> {
                         OutlinedTextField(
                             url, { url = it },
-                            label = { Text("WebSocket URL (https://host/path)") },
+                            label = { Text("WebSocket URL (wss://host/path)") },
                             singleLine = true, modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
@@ -925,9 +937,9 @@ private fun OutboundFormDialog(
 
                 if (existing != null && !isDuplicate) {
                     Text(
-                        "Secrets are masked by the Worker. Re-enter the " +
-                            "password/UUID when editing, or leave blank to " +
-                            "send an empty value.",
+                        "Secrets are masked by the Worker. Leave the " +
+                            "password/UUID blank when editing to keep the " +
+                            "stored value, or type a new one to replace it.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -949,7 +961,12 @@ private fun OutboundFormDialog(
                                 if (password.isNotEmpty()) put("password", password)
                             }
                             "vless-ws" -> {
-                                put("url", url.trim())
+                                put(
+                                    "url",
+                                    url.trim()
+                                        .replaceFirst("https://", "wss://")
+                                        .replaceFirst("http://", "ws://"),
+                                )
                                 if (uuid.isNotBlank()) put("uuid", uuid.trim())
                             }
                         }

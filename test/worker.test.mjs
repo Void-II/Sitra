@@ -250,7 +250,7 @@ test('validation: rejects bad id/type/host/port/uuid/url, cleans junk', () => {
     ['x', { type: 'socks5', host: 'h', port: 0 }],
     ['x', { type: 'http-proxy', host: 'h', port: 70000 }],
     ['x', { type: 'http-proxy', host: 'h', port: 'abc' }],
-    ['x', { type: 'vless-ws', url: 'https://x.example', uuid: '12345678-1234-4000-8000-123456789abc' }],
+    ['x', { type: 'vless-ws', url: 'ftp://x.example', uuid: '12345678-1234-4000-8000-123456789abc' }],
     ['x', { type: 'vless-ws', url: 'wss://x.example', uuid: 'nope' }],
     ['x', null],
   ];
@@ -263,6 +263,13 @@ test('validation: rejects bad id/type/host/port/uuid/url, cleans junk', () => {
   });
   assert.equal(ok.error, undefined);
   // JSON roundtrip: ok.def comes from the vm realm (different prototypes).
+  // https:// WS endpoints are accepted and normalized to wss://.
+  const vless = h.validateOutboundDef('v', {
+    type: 'vless-ws', url: 'https://x.example/ws',
+    uuid: '12345678-1234-4000-8000-123456789abc',
+  });
+  assert.equal(vless.error, undefined);
+  assert.equal(vless.def.url, 'wss://x.example/ws');
   assert.deepEqual(JSON.parse(JSON.stringify(ok.def)), {
     type: 'socks5', label: 'Home', host: 'socks.example', port: 1080,
     username: 'u', password: 'p',
@@ -285,7 +292,7 @@ test('admin auth (direct): missing/wrong 401, ADMIN_KEY ok, AUTH_KEY fallback', 
   r = parseResp(await h.handleApiRequest(
     apiReq('GET', '/api/outbounds', { admin: 'test-admin-key' }), adminEnv(kv)));
   assert.equal(r.status, 200);
-  assert.equal(r.body.outbounds.direct.type, 'direct');
+  assert.equal(r.body.outbounds.find((o) => o.id === 'direct').type, 'direct');
   assert.equal(r.body.kv, true);
   // No ADMIN_KEY configured -> AUTH_KEY is the admin key.
   const env2 = { AUTH_KEY: 'only-key', OUTBOUNDS_KV: kv };
@@ -313,7 +320,7 @@ test('upsert/delete roundtrip against fake KV', async () => {
 
   r = parseResp(await h.handleApiRequest(
     apiReq('GET', '/api/outbounds', A), env));
-  assert.equal(r.body.outbounds['my-socks'].host, 'socks.example');
+  assert.equal(r.body.outbounds.find((o) => o.id === 'my-socks').host, 'socks.example');
   assert.equal(r.body.sources['my-socks'], 'kv');
   assert.ok(!JSON.stringify(r.body).includes('supersecret'));
 
@@ -337,7 +344,7 @@ test('upsert/delete roundtrip against fake KV', async () => {
   assert.equal(r.status, 200);
   r = parseResp(await h.handleApiRequest(
     apiReq('GET', '/api/outbounds', A), env));
-  assert.equal(r.body.outbounds['my-socks'], undefined);
+  assert.equal(r.body.outbounds.find((o) => o.id === 'my-socks'), undefined);
 
   // Writes without a KV binding fail closed with 503.
   r = parseResp(await h.handleApiRequest(apiReq('POST', '/api/outbounds', {
@@ -368,7 +375,7 @@ test('relay-op: admin in body, same handlers, unknown op 400', async () => {
     body: { op: 'outbounds.list', admin: 'test-admin-key', data: {} },
   }), env));
   assert.equal(r.status, 200);
-  assert.equal(r.body.outbounds['via-relay'].type, 'http-proxy');
+  assert.equal(r.body.outbounds.find((o) => o.id === 'via-relay').type, 'http-proxy');
 
   r = parseResp(await h.handleApiRequest(apiReq('POST', '/api/relay-op', {
     body: { op: 'outbounds.explode', admin: 'test-admin-key', data: {} },

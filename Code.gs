@@ -23,6 +23,14 @@
  *   3. Deploy this script as a Web App: Execute as "Me", access "Anyone".
  *   4. Put the Deployment ID + AUTH_KEY into the G-net client.
  *
+ * SCRIPT-ONLY MODE (no Worker): leave WORKER_URL empty (or as the
+ * CHANGE_ME placeholder) and this script fetches targets directly with
+ * UrlFetchApp. Egress is Google's datacenter IPs, there is NO outbound
+ * selection (o is ignored — no proxy/VLESS), outbound management ops
+ * return an error, some sites block datacenter IPs, and Apps Script
+ * UrlFetch quotas apply. Everything else (envelope, auth, decoy) is
+ * identical, so the app needs no change.
+ *
  * PROTOCOL (Apps Script doPost cannot read HTTP headers, so everything —
  * including outbound selection — travels inside the JSON body):
  *   Single: { k, u, m, h, b, ct, r, o }
@@ -58,8 +66,9 @@
  */
 
 // ── Configuration ────────────────────────────────────────────────────────────
-// Fail-closed placeholders: until BOTH are replaced, every request gets the
-// decoy page and nothing is forwarded.
+// Fail-closed placeholder: until AUTH_KEY is replaced, every request gets
+// the decoy page and nothing is forwarded. WORKER_URL may stay empty /
+// CHANGE_ME for script-only mode (see header).
 var AUTH_KEY = 'CHANGE_ME_TO_A_LONG_RANDOM_SECRET';
 var WORKER_URL = 'https://CHANGE_ME.workers.dev/';
 
@@ -117,6 +126,10 @@ function doPost(e) {
  * validates it and checks `admin`. Response JSON returns as-is.
  */
 function handleOp_(req) {
+  if (!hasWorker_()) {
+    return { e: 'outbound management needs the Worker ' +
+      '(script-only mode: set WORKER_URL in Code.gs)' };
+  }
   var url = WORKER_URL.replace(/\/?$/, '/') + 'api/relay-op';
   try {
     var resp = UrlFetchApp.fetch(url, {
@@ -176,8 +189,10 @@ function handleBatch_(items) {
   return results;
 }
 
-/** Forward one chunk to the Worker; always returns an array of chunk.length. */
+/** Forward one chunk to the Worker (or fetch directly in script-only
+ *  mode); always returns an array of chunk.length. */
 function forwardChunk_(chunk) {
+  if (!hasWorker_()) return chunk.map(fetchDirect_);
   try {
     var resp = UrlFetchApp.fetch(WORKER_URL, {
       method: 'post',
@@ -197,6 +212,58 @@ function forwardChunk_(chunk) {
   } catch (err) {
     var m = 'relay to worker failed: ' + (err && err.message ? err.message : err);
     return chunk.map(function () { return { e: m }; });
+  }
+}
+
+/** Script-only mode: fetch one sanitized item directly via UrlFetchApp.
+ *  Returns the same {s,h,b} / {e} shape the Worker returns. The outbound
+ *  field `o` is ignored (no proxy/VLESS without the Worker). */
+function fetchDirect_(item) {
+  var method = String(item.m || 'GET').toLowerCase();
+  if (['get', 'post', 'put', 'patch', 'delete'].indexOf(method) === -1) {
+    return { e: 'method ' + item.m +
+      ' is not supported in script-only mode (needs the Worker)' };
+  }
+  var headers = {};
+  var contentType = null;
+  for (var name in item.h) {
+    if (!Object.prototype.hasOwnProperty.call(item.h, name)) continue;
+    if (name.toLowerCase() === 'content-type') contentType = item.h[name];
+    else headers[name] = item.h[name];
+  }
+  var options = {
+    method: method,
+    headers: headers,
+    muteHttpExceptions: true,
+    followRedirects: item.r !== false,
+    validateHttpsCertificates: true
+  };
+  if (contentType) options.contentType = contentType;
+  if (item.b) {
+    try {
+      options.payload = Utilities.base64Decode(item.b);
+    } catch (err) {
+      return { e: 'request body is not valid base64' };
+    }
+  }
+  try {
+    var resp = UrlFetchApp.fetch(item.u, options);
+    var outHeaders = {};
+    var all = resp.getAllHeaders() || {};
+    for (var hName in all) {
+      if (!Object.prototype.hasOwnProperty.call(all, hName)) continue;
+      var v = all[hName];
+      outHeaders[hName] = Array.isArray(v) ? v.join(', ') : String(v);
+    }
+    var content = resp.getContent() || [];
+    return {
+      s: resp.getResponseCode(),
+      h: outHeaders,
+      b: content.length ? Utilities.base64Encode(content) : ''
+    };
+  } catch (err) {
+    return { e: 'script fetch failed: ' +
+      (err && err.message ? err.message : err) };
   }
 }
 
@@ -271,9 +338,16 @@ function hasHeader_(headers, lowerName) {
 
 // ── Auth / decoy / output ────────────────────────────────────────────────────
 
+function hasWorker_() {
+  return typeof WORKER_URL === 'string' &&
+    WORKER_URL.trim() !== '' &&
+    WORKER_URL.indexOf('CHANGE_ME') === -1;
+}
+
 function isConfigured_() {
-  return AUTH_KEY.indexOf('CHANGE_ME') !== 0 &&
-         WORKER_URL.indexOf('CHANGE_ME') === -1;
+  // AUTH_KEY must be set; WORKER_URL is optional (script-only mode).
+  return typeof AUTH_KEY === 'string' &&
+    AUTH_KEY.indexOf('CHANGE_ME') !== 0;
 }
 
 /** Length-checked compare; Apps Script has no timingSafeEqual, this at

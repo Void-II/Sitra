@@ -11,6 +11,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -29,6 +30,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Article
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Download
@@ -154,7 +156,7 @@ fun GNetRoot(vm: GNetViewModel) {
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
-                Tab.VPN -> VpnScreen(vm, settings, stats)
+                Tab.VPN -> VpnScreen(vm, settings, stats) { tab = Tab.SETTINGS }
                 Tab.SCRIPT -> ScriptsScreen(vm, settings, stats)
                 Tab.OUTBOUNDS -> OutboundsScreen(vm, settings)
                 Tab.LOGS -> LogsScreen()
@@ -209,14 +211,21 @@ private fun RelayTopBar(vpnMode: Boolean) {
 // ── VPN tab ──────────────────────────────────────────────────────────────
 
 @Composable
-private fun VpnScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
+private fun VpnScreen(
+    vm: GNetViewModel,
+    settings: GNetSettings,
+    stats: Stats,
+    onOpenSettings: () -> Unit,
+) {
     val context = LocalContext.current
     val haptics = LocalHapticFeedback.current
     val busy by vm.busy.collectAsState()
     val probeResults by vm.probeResults.collectAsState()
     val sniResults by vm.sniResults.collectAsState()
     val sniTesting by vm.sniTesting.collectAsState()
+    val caInstalled by vm.caInstalled.collectAsState()
     var showSniTest by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { vm.refreshCaInstalled() }
 
     // Session timer + live speed, sampled once a second while running.
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -521,6 +530,34 @@ private fun VpnScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
             }
         }
 
+        // CA trust warning: without it Chrome rejects every MITM cert
+        // and only plain HTTP works.
+        if (caInstalled == false) {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                ),
+                shape = CardShape,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "CA certificate not installed — HTTPS will fail " +
+                            "in Chrome (only HTTP works). Save the CA file " +
+                            "and install it from system settings.",
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    Button(
+                        onClick = onOpenSettings,
+                        shape = PillShape,
+                    ) { Text("Open CA settings in Relay") }
+                }
+            }
+        }
+
         // Relay mode chips.
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
@@ -610,6 +647,53 @@ private fun VpnScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
             }
         }
 
+        var sniMenu by remember { mutableStateOf(false) }
+        Box {
+            SelectorField(
+                icon = Icons.Outlined.Timeline,
+                label = "SNI",
+                value = settings.selectedSni.ifBlank { "Rotate all (auto)" },
+                onClick = { sniMenu = true },
+            )
+            DropdownMenu(
+                expanded = sniMenu,
+                onDismissRequest = { sniMenu = false },
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            (if (settings.selectedSni.isBlank()) "✓ " else "") +
+                                "Rotate all (auto)",
+                        )
+                    },
+                    onClick = {
+                        vm.update { it.copy(selectedSni = "") }
+                        sniMenu = false
+                    },
+                )
+                settings.sniPool.forEach { domain ->
+                    val result = sniResults[cleanSniDomain(domain)]
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                (if (settings.selectedSni == domain) "✓ "
+                                 else "") + domain +
+                                    if (result != null) {
+                                        if (result.ok) {
+                                            "  ·  ${result.latencyMs} ms"
+                                        } else "  ·  failed"
+                                    } else "",
+                            )
+                        },
+                        onClick = {
+                            vm.update { it.copy(selectedSni = domain) }
+                            sniMenu = false
+                        },
+                    )
+                }
+            }
+        }
+
         // Configuration import/export.
         SectionLabel("Configuration")
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -662,15 +746,6 @@ private fun VpnScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
             }
         }
 
-        probeResults.forEach { result ->
-            Text(
-                "${if (result.ok) "✓" else "✗"} ${result.target} — " +
-                    "${result.latencyMs} ms · ${result.detail}",
-                style = MaterialTheme.typography.bodySmall,
-                color = if (result.ok) MaterialTheme.colorScheme.tertiary
-                else MaterialTheme.colorScheme.error,
-            )
-        }
         Spacer(Modifier.height(16.dp))
     }
 
@@ -686,17 +761,31 @@ private fun VpnScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        "TLS handshake to ${settings.googleIp} per domain.",
+                        "TLS handshake to ${settings.googleIp} per domain. " +
+                            "Tap a domain to pin it as the SNI.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     settings.sniPool.forEach { domain ->
                         val result = sniResults[cleanSniDomain(domain)]
                         Row(
-                            Modifier.fillMaxWidth(),
+                            Modifier.fillMaxWidth()
+                                .clickable {
+                                    vm.update {
+                                        it.copy(selectedSni = domain)
+                                    }
+                                }
+                                .padding(vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            if (settings.selectedSni == domain) {
+                                Icon(
+                                    Icons.Outlined.Check, "Selected SNI",
+                                    Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                             Column(Modifier.weight(1f)) {
                                 Text(
                                     domain,

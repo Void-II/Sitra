@@ -41,10 +41,25 @@ class OutboundApi(
         } else {
             direct("GET", "/api/outbounds", null)
         }
+        // Current workers return an array [{id, ...def}]; older deployed
+        // workers return an object map {id: def}. Accept both so sync
+        // works before Mahdi redeploys the Worker.
         val arr = json.optJSONArray("outbounds")
-            ?: throw IllegalStateException("unexpected response: $json")
-        return List(arr.length()) { RemoteOutbound.fromJson(arr.getJSONObject(it)) }
-            .filter { it.id.isNotBlank() }
+        if (arr != null) {
+            return List(arr.length()) {
+                RemoteOutbound.fromJson(arr.getJSONObject(it))
+            }.filter { it.id.isNotBlank() }
+        }
+        val map = json.optJSONObject("outbounds")
+        if (map != null) {
+            return map.keys().asSequence().map { id ->
+                val def = map.optJSONObject(id) ?: JSONObject()
+                RemoteOutbound.fromJson(
+                    JSONObject(def.toString()).put("id", id),
+                )
+            }.filter { it.id.isNotBlank() }.toList()
+        }
+        throw IllegalStateException(serverError(json, "unexpected sync response"))
     }
 
     suspend fun upsert(data: JSONObject) {
@@ -92,13 +107,15 @@ class OutboundApi(
 
     private fun checkOk(json: JSONObject, what: String) {
         if (!json.optBoolean("ok", false)) {
-            throw IllegalStateException(
-                json.optString("error").ifBlank { null }
-                    ?: json.optString("e").ifBlank { null }
-                    ?: "$what failed: $json",
-            )
+            throw IllegalStateException(serverError(json, "$what failed"))
         }
     }
+
+    /** The server's own error message, never a raw JSON dump. */
+    private fun serverError(json: JSONObject, fallback: String): String =
+        json.optString("error").ifBlank { null }
+            ?: json.optString("e").ifBlank { null }
+            ?: fallback
 
     private suspend fun direct(
         method: String, path: String, body: JSONObject?,
@@ -125,7 +142,7 @@ class OutboundApi(
         }
         if (code !in 200..299) {
             throw IllegalStateException(
-                json.optString("error").ifBlank { null } ?: "Worker HTTP $code",
+                serverError(json, "Worker HTTP $code"),
             )
         }
         json
@@ -135,7 +152,7 @@ class OutboundApi(
         /**
          * Parse a vless:// link into upsert fields.
          * vless://uuid@host:port?security=tls&type=ws&host=cdn.example&path=/ws#name
-         * -> {url: "https://cdn.example:port/ws", uuid, suggestedId: name}
+         * -> {url: "wss://cdn.example:port/ws", uuid, suggestedId: name}
          */
         fun parseVlessLink(link: String): Triple<String, String, String?>? {
             return try {
@@ -152,9 +169,9 @@ class OutboundApi(
                 val wsHost = query["host"]?.ifBlank { null } ?: uri.host ?: return null
                 val port = if (uri.port > 0) uri.port else 443
                 val path = query["path"]?.ifBlank { null } ?: "/"
-                val scheme = if (query["security"] == "none" && port == 80) "http" else "https"
+                val scheme = if (query["security"] == "none" && port == 80) "ws" else "wss"
                 val url = "$scheme://$wsHost" +
-                    (if (port == 443 && scheme == "https") "" else ":$port") + path
+                    (if (port == 443 && scheme == "wss") "" else ":$port") + path
                 val name = uri.fragment?.let {
                     java.net.URLDecoder.decode(it, "UTF-8")
                 }?.ifBlank { null }

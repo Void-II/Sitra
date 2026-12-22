@@ -91,6 +91,8 @@ data class GNetSettings(
     val authKey: String = "",
     val googleIp: String = "216.239.38.120",
     val sniPool: List<String> = DEFAULT_SNI_POOL,
+    /** Pinned SNI domain; "" = rotate the whole pool per connection. */
+    val selectedSni: String = "",
     val httpPort: Int = 8085,
     val socksPort: Int = 8086,
     /** Hotspot sharing: listen on 0.0.0.0 instead of 127.0.0.1. */
@@ -140,6 +142,7 @@ data class GNetSettings(
         put("authKey", authKey)
         put("googleIp", googleIp)
         put("sniPool", JSONArray(sniPool))
+        put("selectedSni", selectedSni)
         put("httpPort", httpPort)
         put("socksPort", socksPort)
         put("listenAll", listenAll)
@@ -186,7 +189,17 @@ data class GNetSettings(
     companion object {
         val DEFAULT_SNI_POOL = listOf(
             "www.google.com", "drive.google.com", "docs.google.com",
-            "mail.google.com", "calendar.google.com",
+            "mail.google.com", "calendar.google.com", "accounts.google.com",
+            "play.google.com", "fonts.googleapis.com", "fonts.gstatic.com",
+            "www.gstatic.com", "ssl.gstatic.com",
+            "lh3.googleusercontent.com", "youtube.com", "www.youtube.com",
+            "i.ytimg.com", "storage.googleapis.com", "www.googleapis.com",
+            "maps.googleapis.com", "translate.googleapis.com",
+            "news.google.com", "photos.google.com", "meet.google.com",
+            "classroom.google.com", "scholar.google.com", "books.google.com",
+            "earth.google.com", "developers.google.com",
+            "firebase.googleapis.com", "firestore.googleapis.com",
+            "mtalk.google.com",
         )
 
         val DEFAULT_FRONTING_GROUPS = listOf(
@@ -214,6 +227,7 @@ data class GNetSettings(
                 authKey = json.optString("authKey"),
                 googleIp = json.optString("googleIp", d.googleIp),
                 sniPool = strList("sniPool").ifEmpty { d.sniPool },
+                selectedSni = json.optString("selectedSni"),
                 httpPort = json.optInt("httpPort", d.httpPort),
                 socksPort = json.optInt("socksPort", d.socksPort),
                 listenAll = json.optBoolean("listenAll", false),

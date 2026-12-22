@@ -1,7 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Relay logo">
-  <!-- Relay minimal logo: white shield outline + light dot on navy. -->
+  <!-- Relay minimal logo: white shield outline + G on navy. -->
   <rect width="512" height="512" rx="112" fill="#202d64"/>
   <path fill="none" stroke="#ffffff" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"
         d="M256 128 L356 168 L356 256 C356 325 312 370 256 394 C200 370 156 325 156 256 L156 168 Z"/>
-  <circle cx="256" cy="256" r="26" fill="#cfd8ff"/>
+  <path fill="none" stroke="#ffffff" stroke-width="28" stroke-linecap="round"
+        d="M296 225 A52 52 0 1 0 308 275"/>
+  <path fill="none" stroke="#ffffff" stroke-width="28" stroke-linecap="round"
+        d="M256 275 L308 275"/>
 </svg>

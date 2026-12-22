@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Relay minimal logo: white shield outline + light dot on navy,
+<!-- Relay minimal logo: white shield outline + G on navy,
      matching ../../../../logo.svg. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
@@ -12,7 +12,15 @@
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
         android:pathData="M54,27 L75,35.5 L75,54 C75,68.5 65.5,78 54,83 C42.5,78 33,68.5 33,54 L33,35.5 Z" />
+    <!-- Letter G in the middle: arc + bar. -->
     <path
-        android:fillColor="#CFD8FF"
-        android:pathData="M54,48.5 A5.5,5.5 0 1,0 54,59.5 A5.5,5.5 0 1,0 54,48.5 Z" />
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M62.5,47.5 A11,11 0 1,0 65,58" />
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6"
+        android:strokeLineCap="round"
+        android:pathData="M54,58 L65,58" />
 </vector>

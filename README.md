@@ -325,6 +325,38 @@ here.
    Telegram/WhatsApp, UDP via SOCKS5 UDP ASSOCIATE.
 3. **Desktop client** — same core, CLI + tray UI (after Android).
 
+## v0.4.0 notes
+
+- **Script-only mode (no Worker):** leave `WORKER_URL` empty (or as the
+  `CHANGE_ME` placeholder) in `Code.gs` and Apps Script fetches targets
+  directly with `UrlFetchApp`. Egress is Google datacenter IPs; there is
+  no outbound selection (`o` ignored — no proxy/VLESS), outbound
+  management ops error out, some sites block datacenter IPs, and Apps
+  Script UrlFetch quotas apply. The app needs no change. Direct
+  fronting mode in the app also works without a Worker for Google
+  domains.
+- **CA install:** Android forbids in-app CA installation. Settings →
+  Certificate authority → *Save CA file*, then install `relay-ca.crt`
+  via system settings (Samsung: Biometrics and security → Other
+  security settings → Install from device storage → CA certificate).
+  The app checks Android's trust store and shows "Installed ✓" /
+  "Not installed yet"; until installed, HTTPS fails in Chrome and only
+  plain HTTP works. MITM leaf certs carry EKU `serverAuth` and ALPN is
+  pinned to `http/1.1` (Chrome's h2 offer must not be negotiated).
+- **mtalk / non-443 TLS bypass:** Google push (`mtalk.google.com`,
+  port 5228) and any TLS on a non-443 port are raw-piped, never MITM'd
+  (long-lived binary protocol). Google hosts connect to the pinned
+  Google IP; upstream SOCKS5 is used when configured.
+- **Outbound sync:** the Worker list op returns an array
+  `[{id, ...def}]`; the app also parses the old object-map form, so
+  sync works even before redeploying the Worker. VLESS WS URLs may be
+  spelled `https://` (normalized to `wss://`); blank password/UUID on
+  edit keeps the stored secret.
+- **SNI selection:** VPN tab → Routing → SNI pins one domain (or
+  "Rotate all"); the SNI test dialog pins on tap. The default pool
+  covers ~30 Google domains; the editor's *Add Google defaults* merges
+  missing ones into an existing list.
+
 ## Credits
 
 Relay concept and Apps Script pattern: masterking32 (MasterHttpRelayVPN),

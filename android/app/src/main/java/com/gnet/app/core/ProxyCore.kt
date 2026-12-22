@@ -1,5 +1,6 @@
 package com.gnet.app.core
 
+import android.os.Build
 import com.gnet.app.ca.CaManager
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
@@ -223,6 +224,14 @@ class ProxyCore(
     private fun handleTlsStream(
         client: Socket, input: BufferedInputStream, host: String, port: Int,
     ) {
+        // Non-HTTP TLS must never be MITM'd: Google push (mtalk, port
+        // 5228) is a long-lived binary protocol — terminating it with a
+        // leaf cert and parsing HTTP breaks it. Same for any TLS on a
+        // non-443 port. Raw-pipe the client's own TLS instead.
+        if (port != 443 || isGooglePushHost(host)) {
+            pipeRawTls(client, input, host, port)
+            return
+        }
         val ssl: SSLSocket = try {
             val factory = caManager.serverSocketFactoryFor(host)
             // Android's SSLSocketFactory has no (Socket, InputStream, Boolean)
@@ -242,6 +251,16 @@ class ProxyCore(
             else LeftoverSocket(client, buffered)
             (factory.createSocket(wrapped, host, port, true) as SSLSocket).apply {
                 useClientMode = false
+                // ALPN: Chrome offers h2 first. If Conscrypt negotiates
+                // h2, HttpUtil would try to parse HTTP/2 frames as
+                // HTTP/1.1 and every HTTPS page breaks (plain HTTP still
+                // works — the exact symptom reported). Pin http/1.1.
+                if (Build.VERSION.SDK_INT >= 29) {
+                    setApplicationProtocols(arrayOf("http/1.1"))
+                }
+                enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
+                    .filter { it in supportedProtocols }
+                    .toTypedArray()
                 startHandshake()
             }
         } catch (e: Exception) {
@@ -287,6 +306,53 @@ class ProxyCore(
             HttpUtil.writeResponse(sslOut, response, keepAlive)
             if (!keepAlive) return
         }
+    }
+
+    /** Google push hosts (FCM/GCM): mtalk.google.com and variants. */
+    private fun isGooglePushHost(host: String): Boolean {
+        val h = host.lowercase()
+        return h == "mtalk.google.com" || h.endsWith(".mtalk.google.com") ||
+            h.endsWith("-mtalk.google.com") ||
+            h == "talk.google.com" || h.endsWith(".talk.google.com")
+    }
+
+    /**
+     * Raw-pipe a TLS stream we must not terminate (mtalk / non-443).
+     * The ClientHello SNI is already the real host (e.g. mtalk.google.com,
+     * a Google domain DPI usually passes), so no SNI rewrite is possible
+     * or needed: connect to the pinned Google IP for Google hosts (DNS
+     * may be poisoned), else resolve the host; upstream SOCKS if set.
+     */
+    private fun pipeRawTls(
+        client: Socket, input: BufferedInputStream, host: String, port: Int,
+    ) {
+        val upstreamSpec = settings.upstreamSocks.trim()
+        val remote: Socket = try {
+            if (upstreamSpec.isNotEmpty()) {
+                val (uh, up) = parseHostPort(upstreamSpec, 1080)
+                socks5Connect(uh, up, host, port)
+            } else {
+                val h = host.lowercase()
+                val dest = if (
+                    isGooglePushHost(h) || h.endsWith(".google.com") ||
+                    h.endsWith(".googleapis.com") || h.endsWith(".gstatic.com")
+                ) settings.googleIp else host
+                Socket().apply {
+                    connect(InetSocketAddress(dest, port), 15_000)
+                    tcpNoDelay = true
+                }
+            }
+        } catch (e: Exception) {
+            LogStore.log("raw", "TLS pipe $host:$port failed: ${e.message}")
+            StatsStore.onError("TLS pipe $host:$port: ${e.message}")
+            return
+        }
+        LogStore.log(
+            "raw", "TLS pipe (no MITM) $host:$port via " +
+                if (upstreamSpec.isNotEmpty()) "upstream $upstreamSpec"
+                else "direct/IP-pinned",
+        )
+        pipeBothWays(client, remote, clientInput = input)
     }
 
     private fun pipeWebSocketUpgrade(

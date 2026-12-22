@@ -246,6 +246,9 @@ class RelayClient(
     }
 
     private fun nextSni(): String {
+        // Pinned SNI (VPN tab selector) wins over pool rotation.
+        val pinned = settings.selectedSni.trim().lowercase()
+        if (pinned.isNotBlank()) return pinned
         val pool = settings.sniPool.ifEmpty { listOf("www.google.com") }
         return pool[Math.floorMod(sniCursor.getAndIncrement(), pool.size)]
     }
