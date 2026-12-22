@@ -888,7 +888,6 @@ object DownloadManager {
     private fun hostOf(url: String): String =
         runCatching { URL(url).host.lowercase() }.getOrDefault("")
 
-    companion object {
         private const val MAX_CHUNK_ATTEMPTS = 4
         private const val MAX_SINGLE_STREAM_BYTES = 24L * 1024 * 1024
         private const val PIPELINE_POLL_MS = 15_000L
@@ -932,5 +931,4 @@ object DownloadManager {
             val total = header.substringAfterLast('/').trim()
             return total.toLongOrNull()
         }
-    }
 }
