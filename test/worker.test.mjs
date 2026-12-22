@@ -22,6 +22,7 @@ const sandbox = {
   module: { exports: {} },
   console,
   TextEncoder, TextDecoder, URL, Set, Map, Promise, Uint8Array, ArrayBuffer,
+  Blob,
   ReadableStream, WritableStream,
   btoa, atob, setTimeout, clearTimeout, AbortSignal, crypto: globalThis.crypto,
   fetch: async () => { throw new Error('fetch not stubbed in this test'); },
@@ -1173,10 +1174,12 @@ test('range forwarding: Range header kept, 206 + Content-Range preserved', async
 function mockVlessServer(onFirstMessage) {
   const listeners = {};
   const sent = [];
+  const sentRaw = [];
   const ws = {
     accept() {},
     addEventListener: (n, fn) => { (listeners[n] ??= []).push(fn); },
     send(bytes) {
+      sentRaw.push(bytes);
       sent.push(new Uint8Array(bytes));
       if (sent.length === 1) queueMicrotask(() => onFirstMessage(api, sent));
     },
@@ -1184,10 +1187,16 @@ function mockVlessServer(onFirstMessage) {
   };
   const api = {
     sent,
+    sentRaw,
     emit(bytes) {
       const buf = new Uint8Array(bytes);
       for (const fn of listeners.message ?? [])
         fn({ data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length) });
+    },
+    emitBlob(bytes) {
+      // Cloudflare Workers default: binary WS messages arrive as Blob.
+      for (const fn of listeners.message ?? [])
+        fn({ data: new Blob([new Uint8Array(bytes)]) });
     },
     close(code = 1000, reason = '') {
       for (const fn of listeners.close ?? []) fn({ code, reason });
@@ -1247,4 +1256,18 @@ test('vless-ws mock: header ok then close -> stage+hex in error', async () => {
   const r = await h.viaVlessWs(vlessNorm(), vlessOut, { selfHost: 'x' }, 0);
   assert.match(r.e, /at target response \(2 bytes, first bytes hex=0000/);
   assert.match(r.e, /ws closed code=1000/);
+});
+
+test('vless-ws mock: Blob-delivered response parses (CF default)', async () => {
+  const srv = mockVlessServer((api) => {
+    api.emitBlob(new Uint8Array([0, 0, ...httpOk]));
+    api.close();
+  });
+  const r = await h.viaVlessWs(vlessNorm(), vlessOut, { selfHost: 'x' }, 0);
+  assert.equal(r.s, 200);
+  // Sent payloads are exact ArrayBuffers, never Blob/stringified objects.
+  for (const raw of srv.sentRaw) {
+    assert.ok(raw instanceof ArrayBuffer,
+      `sent payload must be ArrayBuffer, got ${typeof raw}`);
+  }
 });

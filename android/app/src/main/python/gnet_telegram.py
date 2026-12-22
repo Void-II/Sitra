@@ -208,7 +208,7 @@ class _Client:
             timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.11.9",
+            app_version="0.11.11",
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)

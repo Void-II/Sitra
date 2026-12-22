@@ -956,3 +956,13 @@ Honest caveats:
   first-bytes hex/ascii + close code. Mock-server tests added
   (correct, split header, addons, 13-byte text rejection).
 - **Redeploy worker.js** (keep secrets + KV); Code.gs unchanged.
+
+## v0.11.11
+
+- **VLESS-WS Blob fix:** Cloudflare Workers deliver binary WS
+  messages as `Blob` by default; the message handler stringified
+  them to `"[object Blob]"` (13 bytes) and parsed that as VLESS
+  data. Now `binaryType='arraybuffer'` is set and Blob messages
+  are converted via `arrayBuffer()` in order; sends always use
+  exact ArrayBuffers. Regression test added (52/52).
+- **Redeploy worker.js** (keep secrets + KV); Code.gs unchanged.

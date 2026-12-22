@@ -1851,28 +1851,61 @@ class WsByteStream extends BufferedByteReader {
     this.closeReason = '';
     this.totalRead = 0;
     this.firstBytes = new Uint8Array(0); // first <=32B, for error diagnosis
+    // Cloudflare Workers deliver binary WS messages as Blob by default;
+    // ask for ArrayBuffer, and still handle Blob below (String(blob)
+    // is "[object Blob]" — that string was being parsed as VLESS data).
+    try { ws.binaryType = 'arraybuffer'; } catch { /* ignore */ }
+    let msgChain = Promise.resolve();
     ws.addEventListener('message', (event) => {
-      const data = event.data instanceof ArrayBuffer
-        ? new Uint8Array(event.data)
-        : new TextEncoder().encode(String(event.data));
-      this.totalRead += data.length;
-      if (this.firstBytes.length < 32) {
-        this.firstBytes = concatBytes(
-          [this.firstBytes, data]).slice(0, 32);
-      }
-      if (waiter) { const w = waiter; waiter = null; w(data); }
-      else queue.push(data);
+      // Serialize conversions so Blob messages keep their order.
+      msgChain = msgChain.then(async () => {
+        let data;
+        if (event.data instanceof ArrayBuffer) {
+          data = new Uint8Array(event.data);
+        } else if (typeof Blob !== 'undefined' &&
+                   event.data instanceof Blob) {
+          data = new Uint8Array(await event.data.arrayBuffer());
+        } else if (ArrayBuffer.isView(event.data)) {
+          data = new Uint8Array(event.data.buffer, event.data.byteOffset,
+            event.data.byteLength);
+        } else {
+          data = new TextEncoder().encode(String(event.data));
+        }
+        this.totalRead += data.length;
+        if (this.firstBytes.length < 32) {
+          this.firstBytes = concatBytes(
+            [this.firstBytes, data]).slice(0, 32);
+        }
+        if (waiter) { const w = waiter; waiter = null; w(data); }
+        else queue.push(data);
+      });
     });
     const onClose = (event) => {
-      closed = true;
-      if (event && typeof event.code === 'number') this.closeCode = event.code;
-      if (event && event.reason) this.closeReason = String(event.reason);
-      if (waiter) { const w = waiter; waiter = null; w(null); }
+      // Let in-flight Blob conversions land before signalling EOF.
+      msgChain.then(() => {
+        closed = true;
+        if (event && typeof event.code === 'number') {
+          this.closeCode = event.code;
+        }
+        if (event && event.reason) this.closeReason = String(event.reason);
+        if (waiter) { const w = waiter; waiter = null; w(null); }
+      });
     };
     ws.addEventListener('close', onClose);
     ws.addEventListener('error', onClose);
   }
-  write(bytes) { this.ws.send(bytes); }
+  async write(bytes) {
+    // Never hand ws.send a Blob/typed-array view it might stringify or
+    // mis-slice: always send an exact ArrayBuffer.
+    if (typeof Blob !== 'undefined' && bytes instanceof Blob) {
+      this.ws.send(await bytes.arrayBuffer());
+    } else if (ArrayBuffer.isView(bytes)) {
+      this.ws.send(bytes.buffer.slice(
+        bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
+    } else {
+      this.ws.send(bytes);
+    }
+  }
   close() { try { this.ws.close(); } catch { /* ignore */ } }
 }
 
