@@ -494,11 +494,8 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader(
-            "Settings",
-            "Manage connection, appearance, and diagnostics.",
-        )
-
+        // No in-page header: the top bar already shows
+        // "G-net ● Settings".
         // Appearance: theme (incl. AMOLED), dynamic color, accent.
         SectionLabel("Appearance")
         RelayCard {

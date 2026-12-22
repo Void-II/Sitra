@@ -57,12 +57,12 @@ class CloudflareApi(
         contentType: String = "application/json",
     ): Response {
         val url = BASE + path
-        val headers = mapOf(
-            "Authorization" to "Bearer $token",
-            "Content-Type" to contentType,
-            "Accept" to "application/json",
-            "Accept-Encoding" to "identity",
-        )
+        val headers = buildMap {
+            put("Authorization", "Bearer $token")
+            if (body != null) put("Content-Type", contentType)
+            put("Accept", "application/json")
+            put("Accept-Encoding", "identity")
+        }
         val response = if (useGnet) {
             val relay = RelayClient(settings.copy(parallelRelay = false))
             val item = RelayItem(
@@ -161,18 +161,99 @@ class CloudflareApi(
         }.toByteArray(Charsets.UTF_8)
         return request(
             "PUT",
-            "/accounts/$accountId/workers/scripts/" +
-                URLEncoder.encode(name, "UTF-8"),
+            "/accounts/$accountId/workers/scripts/" + enc(name),
             body,
             "multipart/form-data; boundary=$boundary",
         )
     }
+
+    /**
+     * Write one KV value: PUT .../values/{key_name} with the RAW
+     * value as body. Cloudflare documents this endpoint for an
+     * `application/octet-stream` body (or multipart value/metadata);
+     * `text/plain` is not an accepted shape and the write errors.
+     * No metadata is sent, so no multipart is needed. Key and
+     * namespace are percent-encoded as single path segments.
+     */
+    suspend fun putKvValue(
+        accountId: String,
+        namespaceId: String,
+        key: String,
+        value: String,
+    ): Response {
+        val shape = kvValuePutShape(accountId, namespaceId, key, value)
+        return request(
+            shape.method, shape.path, shape.body, shape.contentType,
+        )
+    }
+
+    /** Account workers.dev subdomain, e.g. "situla" (may be blank). */
+    suspend fun accountSubdomain(accountId: String): String =
+        get("/accounts/$accountId/workers/subdomain")
+            .resultObject().optString("subdomain")
+
+    /** Whether [name] is enabled on the workers.dev subdomain. */
+    suspend fun scriptSubdomainEnabled(
+        accountId: String,
+        name: String,
+    ): Boolean = get(
+        "/accounts/$accountId/workers/scripts/" +
+            enc(name) + "/subdomain",
+    ).resultObject().optBoolean("enabled")
+
+    /** Enable/disable [name] on workers.dev; returns new state. */
+    suspend fun setScriptSubdomain(
+        accountId: String,
+        name: String,
+        enabled: Boolean,
+    ): Boolean = postJson(
+        "/accounts/$accountId/workers/scripts/" +
+            enc(name) + "/subdomain",
+        JSONObject().put("enabled", enabled),
+    ).resultObject().optBoolean("enabled", enabled)
+
+    /** Custom-domain hostnames attached to Worker [name]. */
+    suspend fun scriptCustomDomains(
+        accountId: String,
+        name: String,
+    ): List<String> {
+        val arr = get("/accounts/$accountId/workers/domains")
+            .resultArray()
+        return List(arr.length()) { arr.optJSONObject(it) }
+            .filterNotNull()
+            .filter { it.optString("service") == name }
+            .map { it.optString("hostname") }
+            .filter { it.isNotBlank() }
+    }
+
+    /** Pure request shape, so body/content-type can be checked
+     *  without Android or network (unit-testable). */
+    data class RequestShape(
+        val method: String,
+        val path: String,
+        val contentType: String,
+        val body: ByteArray,
+    )
 
     companion object {
         const val BASE = "https://api.cloudflare.com/client/v4"
 
         fun enc(segment: String): String =
             URLEncoder.encode(segment, "UTF-8").replace("+", "%20")
+
+        /** Shape of a KV value write (see [putKvValue]). */
+        fun kvValuePutShape(
+            accountId: String,
+            namespaceId: String,
+            key: String,
+            value: String,
+        ): RequestShape = RequestShape(
+            method = "PUT",
+            path = "/accounts/$accountId/storage/kv/namespaces/" +
+                enc(namespaceId) + "/values/" + enc(key),
+            contentType = "application/octet-stream",
+            body = value.toByteArray(Charsets.UTF_8),
+        )
 
         fun errorMessage(envelope: JSONObject, status: Int): String {
             val errors = envelope.optJSONArray("errors")

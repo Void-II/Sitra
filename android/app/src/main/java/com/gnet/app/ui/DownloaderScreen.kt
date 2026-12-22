@@ -82,7 +82,7 @@ fun DownloaderScreen(settings: GNetSettings) {
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader(
+        UtilityPageHeader(
             "Downloader",
             "Two ways to fetch large files.\n\n" +
                 "Relay ranges: the app requests the file in byte " +

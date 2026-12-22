@@ -1,5 +1,6 @@
 package com.gnet.app.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
@@ -17,8 +18,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
@@ -31,6 +32,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -43,7 +45,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -96,6 +100,16 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
         }
     }
 
+    // System back steps one internal level (Editor -> Worker ->
+    // Home); on Home this handler is disabled and App's handler
+    // returns to the Utilities list (the onBack destination).
+    BackHandler(enabled = page !is CfPage.Home) {
+        page = when (val p = page) {
+            is CfPage.Editor -> CfPage.Worker(p.name)
+            else -> CfPage.Home
+        }
+    }
+
     fun run(label: String, block: suspend () -> String?) {
         if (busy) return
         busy = true
@@ -117,12 +131,6 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = {
-                if (page is CfPage.Home) onBack()
-                else page = CfPage.Home
-            }) {
-                Icon(Icons.Outlined.ArrowBack, "Back")
-            }
             Text(
                 when (val p = page) {
                     CfPage.Home -> "Cloudflare"
@@ -165,8 +173,9 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
             )
         }
 
-        // Account selector (multi-account).
-        RelayCard {
+        // Account selector (multi-account): first page only,
+        // never on Worker/KV/D1/Editor subpages.
+        if (page is CfPage.Home) RelayCard {
             Column(
                 Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -326,6 +335,7 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
                 busy = busy,
                 run = ::run,
                 open = { page = it },
+                notify = { notice = it },
             )
             is CfPage.Worker -> CfWorkerDetail(
                 api = api,
@@ -334,6 +344,7 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
                 busy = busy,
                 run = ::run,
                 open = { page = it },
+                notify = { notice = it },
             )
             is CfPage.Editor -> CfEditor(
                 api = api,
@@ -347,10 +358,12 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
             is CfPage.Kv -> CfKvDetail(
                 api = api, accountId = account.accountId,
                 namespaceId = p.id, busy = busy, run = ::run,
+                notify = { notice = it },
             )
             is CfPage.D1 -> CfD1Detail(
                 api = api, accountId = account.accountId,
                 databaseId = p.id, busy = busy, run = ::run,
+                notify = { notice = it },
             )
         }
         Spacer(Modifier.height(16.dp))
@@ -417,6 +430,25 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
     }
 }
 
+/** Copy-to-clipboard icon with brief confirmation via [notify]. */
+@Composable
+private fun CopyIconButton(
+    label: String,
+    value: String,
+    notify: (String) -> Unit,
+) {
+    val clipboard = LocalClipboardManager.current
+    IconButton(onClick = {
+        clipboard.setText(AnnotatedString(value))
+        notify("Copied $label.")
+    }) {
+        Icon(
+            Icons.Outlined.ContentCopy, "Copy $label",
+            Modifier.size(18.dp),
+        )
+    }
+}
+
 @Composable
 private fun CfHome(
     api: CloudflareApi,
@@ -424,6 +456,7 @@ private fun CfHome(
     busy: Boolean,
     run: (String, suspend () -> String?) -> Unit,
     open: (CfPage) -> Unit,
+    notify: (String) -> Unit,
 ) {
     var workers by remember { mutableStateOf<List<String>>(emptyList()) }
     var kvNamespaces by remember {
@@ -602,6 +635,7 @@ private fun CfHome(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    CopyIconButton("namespace ID", id, notify)
                     SmallChip("kv")
                 }
             }
@@ -632,12 +666,24 @@ private fun CfHome(
                         .padding(vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
-                        name.ifBlank { id }, Modifier.weight(1f),
-                        style = MaterialTheme.typography.bodyLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            name.ifBlank { id },
+                            style = MaterialTheme.typography.bodyLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            id,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    CopyIconButton("database ID", id, notify)
                     SmallChip("d1")
                 }
             }
@@ -792,6 +838,24 @@ private fun CfEditor(
 ) {
     var workerName by remember { mutableStateOf(name) }
     var code by remember { mutableStateOf(initial) }
+    var uploadError by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val uploadLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            val text = runCatching {
+                context.contentResolver.openInputStream(uri)
+                    ?.use { it.readBytes().toString(Charsets.UTF_8) }
+            }.getOrNull()
+            if (text == null) {
+                uploadError = "Could not read the picked file."
+            } else {
+                uploadError = null
+                code = text
+            }
+        }
+    }
     RelayCard {
         Column(
             Modifier.padding(18.dp),
@@ -811,21 +875,37 @@ private fun CfEditor(
                 modifier = Modifier.fillMaxWidth()
                     .heightIn(min = 320.dp),
             )
-            Button(
-                onClick = {
-                    run("deploy worker") {
-                        api.putWorkerScript(
-                            accountId, workerName, code,
-                        ).resultObject()
-                        done()
-                        "Deployed $workerName."
-                    }
-                },
-                enabled = !busy && workerName.isNotBlank() &&
-                    code.isNotBlank(),
-                shape = PillShape,
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-            ) { Text("Deploy", fontWeight = FontWeight.SemiBold) }
+            uploadError?.let {
+                Text(
+                    it, color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        uploadLauncher.launch(arrayOf("*/*"))
+                    },
+                    enabled = !busy,
+                    shape = PillShape,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                ) { Text("Upload file", maxLines = 1) }
+                Button(
+                    onClick = {
+                        run("deploy worker") {
+                            api.putWorkerScript(
+                                accountId, workerName, code,
+                            ).resultObject()
+                            done()
+                            "Deployed $workerName."
+                        }
+                    },
+                    enabled = !busy && workerName.isNotBlank() &&
+                        code.isNotBlank(),
+                    shape = PillShape,
+                    modifier = Modifier.weight(1f).height(48.dp),
+                ) { Text("Deploy", fontWeight = FontWeight.SemiBold) }
+            }
         }
     }
 }
@@ -838,6 +918,7 @@ private fun CfWorkerDetail(
     busy: Boolean,
     run: (String, suspend () -> String?) -> Unit,
     open: (CfPage) -> Unit,
+    notify: (String) -> Unit,
 ) {
     var bindings by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var secretNames by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -846,6 +927,11 @@ private fun CfWorkerDetail(
     var addKind by remember { mutableStateOf<String?>(null) }
     var fieldName by remember { mutableStateOf("") }
     var fieldValue by remember { mutableStateOf("") }
+    var accountSubdomain by remember { mutableStateOf("") }
+    var subdomainEnabled by remember { mutableStateOf<Boolean?>(null) }
+    var customDomains by remember {
+        mutableStateOf<List<String>>(emptyList())
+    }
 
     fun settingsPath() =
         "/accounts/$accountId/workers/scripts/" +
@@ -866,6 +952,17 @@ private fun CfWorkerDetail(
                         a.optJSONObject(it)?.optString("name").orEmpty()
                     }.filter { it.isNotBlank() }
                 }
+            }.getOrDefault(emptyList())
+            // Address info is best-effort: a token without the
+            // subdomain/domain permissions must not break the page.
+            accountSubdomain = runCatching {
+                api.accountSubdomain(accountId)
+            }.getOrDefault("")
+            subdomainEnabled = runCatching {
+                api.scriptSubdomainEnabled(accountId, name)
+            }.getOrNull()
+            customDomains = runCatching {
+                api.scriptCustomDomains(accountId, name)
             }.getOrDefault(emptyList())
             loaded = true
             null
@@ -926,6 +1023,85 @@ private fun CfWorkerDetail(
                     "Delete worker",
                     color = MaterialTheme.colorScheme.error,
                 )
+            }
+        }
+    }
+
+    SectionLabel("Address")
+    RelayCard {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            val address = accountSubdomain.takeIf { it.isNotBlank() }
+                ?.let { "https://$name.$it.workers.dev" }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    address ?: "workers.dev address unavailable " +
+                        "(account subdomain not readable)",
+                    Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (address != null) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (address != null) {
+                    CopyIconButton("worker address", address, notify)
+                }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "workers.dev domain",
+                        style = MaterialTheme.typography.bodyLarge,
+                    )
+                    Text(
+                        when (subdomainEnabled) {
+                            true -> "Enabled"
+                            false -> "Disabled"
+                            null -> "State unknown"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                }
+                Switch(
+                    checked = subdomainEnabled == true,
+                    onCheckedChange = { enabled ->
+                        run("workers.dev subdomain") {
+                            subdomainEnabled = api.setScriptSubdomain(
+                                accountId, name, enabled,
+                            )
+                            if (enabled) {
+                                "workers.dev domain enabled."
+                            } else {
+                                "workers.dev domain disabled."
+                            }
+                        }
+                    },
+                    enabled = !busy,
+                )
+            }
+            customDomains.forEach { host ->
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "https://$host", Modifier.weight(1f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    CopyIconButton(
+                        "worker address", "https://$host", notify,
+                    )
+                    SmallChip("domain")
+                }
             }
         }
     }
@@ -1210,6 +1386,7 @@ private fun CfKvDetail(
     namespaceId: String,
     busy: Boolean,
     run: (String, suspend () -> String?) -> Unit,
+    notify: (String) -> Unit,
 ) {
     var keys by remember { mutableStateOf<List<String>>(emptyList()) }
     var loaded by remember { mutableStateOf(false) }
@@ -1241,6 +1418,17 @@ private fun CfKvDetail(
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    namespaceId, Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                CopyIconButton("namespace ID", namespaceId, notify)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     "Keys", Modifier.weight(1f),
@@ -1316,11 +1504,9 @@ private fun CfKvDetail(
             Button(
                 onClick = {
                     run("put kv value") {
-                        api.request(
-                            "PUT",
-                            base() + CloudflareApi.enc(newKey.trim()),
-                            newValue.toByteArray(),
-                            "text/plain",
+                        api.putKvValue(
+                            accountId, namespaceId,
+                            newKey.trim(), newValue,
                         ).resultObject()
                         refresh()
                         "Saved ${newKey.trim()}."
@@ -1351,11 +1537,8 @@ private fun CfKvDetail(
                         val value = editValue
                         editKey = null
                         run("put kv value") {
-                            api.request(
-                                "PUT",
-                                base() + CloudflareApi.enc(key),
-                                value.toByteArray(),
-                                "text/plain",
+                            api.putKvValue(
+                                accountId, namespaceId, key, value,
                             ).resultObject()
                             "Saved $key."
                         }
@@ -1379,6 +1562,7 @@ private fun CfD1Detail(
     databaseId: String,
     busy: Boolean,
     run: (String, suspend () -> String?) -> Unit,
+    notify: (String) -> Unit,
 ) {
     var tables by remember { mutableStateOf<List<String>>(emptyList()) }
     var sql by remember {
@@ -1424,6 +1608,17 @@ private fun CfD1Detail(
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    databaseId, Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                CopyIconButton("database ID", databaseId, notify)
+            }
             Text(
                 "Tables",
                 style = MaterialTheme.typography.titleMedium,

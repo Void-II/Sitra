@@ -107,6 +107,8 @@ import com.gnet.app.data.Stats
 import com.gnet.app.data.StatsStore
 import com.gnet.app.data.TrafficTotalsStore
 import com.gnet.app.service.ProxyService
+import com.gnet.app.telegram.TelegramManager
+import com.gnet.app.telegram.TgAuth
 import kotlinx.coroutines.delay
 
 enum class Tab(val label: String, val icon: ImageVector) {
@@ -154,14 +156,30 @@ fun GNetRoot(vm: GNetViewModel) {
     var utilityPage by remember {
         mutableStateOf(UtilityPage.LIST)
     }
-    // Back: close logs, then utility sub-page, then go home (VPN)
-    // before ever exiting the app.
+    // Telegram chat is one level below the dialogs list; its open
+    // state lives in TelegramManager, so the single stack handler
+    // here can step chat -> dialogs before anything else. (A
+    // BackHandler inside TelegramScreen would be registered later
+    // and would wrongly win over the logs overlay.)
+    val tgAuth by TelegramManager.auth.collectAsState()
+    val tgOpenChatId by TelegramManager.openChatId.collectAsState()
+    val chatOpen = tab == Tab.UTILITIES &&
+        utilityPage == UtilityPage.TELEGRAM &&
+        tgAuth == TgAuth.READY && tgOpenChatId != null
+    // System back steps exactly one level up, never skips and
+    // never exits from a sub-page:
+    // logs overlay -> close; Telegram chat -> dialogs; utility
+    // sub-page -> utilities list; any other tab -> VPN home;
+    // VPN home -> handler disabled, system exits.
+    // (Cloudflare's internal pages sit between its home and the
+    // utilities list; its own BackHandler, composed inside this
+    // one, takes precedence while such a page is open.)
     BackHandler(
-        enabled = showLogs || tab != Tab.VPN ||
-            utilityPage != UtilityPage.LIST,
+        enabled = showLogs || chatOpen || tab != Tab.VPN,
     ) {
         when {
             showLogs -> showLogs = false
+            chatOpen -> TelegramManager.closeChat()
             tab == Tab.UTILITIES &&
                 utilityPage != UtilityPage.LIST ->
                 utilityPage = UtilityPage.LIST
@@ -172,6 +190,7 @@ fun GNetRoot(vm: GNetViewModel) {
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             GNetTopBar(
+                tab = tab,
                 vpnMode = settings.vpnMode,
                 onOpenLogs = { showLogs = true },
             )
@@ -263,9 +282,13 @@ fun GNetRoot(vm: GNetViewModel) {
     }
 }
 
-/** Logo + "G-net" + mode chip + logs icon, shown on every tab. */
+/** Bold "G-net \u25CF <Tab>" + mode chip + logs icon, every tab. */
 @Composable
-private fun GNetTopBar(vpnMode: Boolean, onOpenLogs: () -> Unit) {
+private fun GNetTopBar(
+    tab: Tab,
+    vpnMode: Boolean,
+    onOpenLogs: () -> Unit,
+) {
     Surface(color = MaterialTheme.colorScheme.background) {
       Column {
         Row(
@@ -274,8 +297,11 @@ private fun GNetTopBar(vpnMode: Boolean, onOpenLogs: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "G-net",
+                "G-net \u25CF ${tab.label}",
                 style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.weight(1f))
             Surface(

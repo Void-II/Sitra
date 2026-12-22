@@ -50,8 +50,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -92,7 +90,6 @@ fun OutboundsScreen(
     var duplicating by remember { mutableStateOf<RemoteOutbound?>(null) }
     var showAdd by remember { mutableStateOf(false) }
     var autoFastest by remember { mutableStateOf(false) }
-    val clipboard = LocalClipboardManager.current
     var confirmDelete by remember { mutableStateOf<RemoteOutbound?>(null) }
 
     LaunchedEffect(Unit) {
@@ -452,19 +449,13 @@ fun OutboundsScreen(
                                         onDismissRequest = { menu = false },
                                     ) {
                                         DropdownMenuItem(
-                                            text = { Text("Use") },
-                                            onClick = {
-                                                vm.update {
-                                                    it.copy(
-                                                        selectedOutboundId =
-                                                            outbound.id,
-                                                    )
-                                                }
-                                                menu = false
-                                            },
-                                        )
-                                        DropdownMenuItem(
                                             text = { Text("Test") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Outlined.PlayArrow,
+                                                    null, Modifier.size(18.dp),
+                                                )
+                                            },
                                             onClick = {
                                                 vm.testOutbound(outbound.id)
                                                 menu = false
@@ -472,23 +463,14 @@ fun OutboundsScreen(
                                         )
                                         DropdownMenuItem(
                                             text = { Text("Edit") },
-                                            onClick = {
-                                                editing = outbound
-                                                menu = false
-                                            },
-                                        )
-                                        DropdownMenuItem(
-                                            text = { Text("Copy ID") },
                                             leadingIcon = {
                                                 Icon(
-                                                    Icons.Outlined.ContentCopy,
+                                                    Icons.Outlined.Edit,
                                                     null, Modifier.size(18.dp),
                                                 )
                                             },
                                             onClick = {
-                                                clipboard.setText(
-                                                    AnnotatedString(outbound.id),
-                                                )
+                                                editing = outbound
                                                 menu = false
                                             },
                                         )
@@ -496,7 +478,7 @@ fun OutboundsScreen(
                                             text = { Text("Duplicate") },
                                             leadingIcon = {
                                                 Icon(
-                                                    Icons.Outlined.Edit,
+                                                    Icons.Outlined.ContentCopy,
                                                     null, Modifier.size(18.dp),
                                                 )
                                             },
@@ -600,19 +582,13 @@ fun OutboundsScreen(
                                         onDismissRequest = { menu = false },
                                     ) {
                                         DropdownMenuItem(
-                                            text = { Text("Use") },
-                                            onClick = {
-                                                vm.update {
-                                                    it.copy(
-                                                        selectedOutboundId =
-                                                            outbound.id,
-                                                    )
-                                                }
-                                                menu = false
-                                            },
-                                        )
-                                        DropdownMenuItem(
                                             text = { Text("Delete") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Outlined.Delete,
+                                                    null, Modifier.size(18.dp),
+                                                )
+                                            },
                                             onClick = {
                                                 vm.update {
                                                     it.copy(
@@ -753,16 +729,13 @@ private fun DirectRow(
                         onDismissRequest = { menu = false },
                     ) {
                         DropdownMenuItem(
-                            text = { Text("Use") },
-                            onClick = {
-                                vm.update {
-                                    it.copy(selectedOutboundId = "direct")
-                                }
-                                menu = false
-                            },
-                        )
-                        DropdownMenuItem(
                             text = { Text("Test") },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Outlined.PlayArrow,
+                                    null, Modifier.size(18.dp),
+                                )
+                            },
                             onClick = {
                                 vm.testOutbound("direct")
                                 menu = false
@@ -827,19 +800,13 @@ private fun ScriptDirectRow(
                         onDismissRequest = { menu = false },
                     ) {
                         DropdownMenuItem(
-                            text = { Text("Use") },
-                            onClick = {
-                                vm.update {
-                                    it.copy(
-                                        selectedOutboundId =
-                                            SCRIPT_DIRECT_ID,
-                                    )
-                                }
-                                menu = false
-                            },
-                        )
-                        DropdownMenuItem(
                             text = { Text("Test") },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Outlined.PlayArrow,
+                                    null, Modifier.size(18.dp),
+                                )
+                            },
                             onClick = {
                                 vm.testOutbound(SCRIPT_DIRECT_ID)
                                 menu = false

@@ -991,3 +991,24 @@ Honest caveats:
   text centered; About version centered (and updated); lifetime
   upload/download totals get a reset button on the VPN card.
 - App only; no backend redeploy needed for this version.
+
+## v0.12.1
+
+- Outbound options trimmed to Test/Edit/Duplicate/Delete with icons.
+- Back navigation steps exactly one level everywhere (chat ->
+  dialogs -> utility page -> utilities list -> VPN home -> exit);
+  nested in-page back buttons removed.
+- Cloudflare: worker editor gains Upload file; KV/D1 copy-ID
+  buttons; account card only on the Cloudflare home page; worker
+  detail shows its workers.dev address + custom domains with a
+  workers.dev domain on/off switch.
+- KV value write fixed: body now sent as application/octet-stream
+  (text/plain was rejected by the CF API).
+- "Use G-net" switches persist in their own DataStore key with
+  immediate atomic writes, so stale whole-settings snapshots can
+  no longer flip them back on.
+- Telegram: Export/Logout in the account box, Refresh in header.
+  Downloader/Telegram headers unified with Cloudflare style.
+- Top bar shows bold "G-net ● <Tab>"; in-page About/Settings/
+  Utilities headers removed.
+- No backend redeploy needed.

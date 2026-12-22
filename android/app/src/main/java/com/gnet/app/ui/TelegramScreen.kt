@@ -17,7 +17,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Send
 import android.content.Intent
 import androidx.compose.material3.AlertDialog
@@ -168,13 +168,12 @@ fun TelegramScreen(vm: GNetViewModel) {
     val openChat = chats.firstOrNull { it.id == openChatId }
     if (auth == TgAuth.READY && openChat != null) {
         Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+            // No in-page back button: system back returns to the
+            // dialogs list (stack handler in App.kt).
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.padding(vertical = 8.dp),
             ) {
-                IconButton(onClick = { TelegramManager.closeChat() }) {
-                    Icon(Icons.Outlined.ArrowBack, "Back to chats")
-                }
                 Text(
                     openChat.title,
                     style = MaterialTheme.typography.titleMedium,
@@ -249,14 +248,22 @@ fun TelegramScreen(vm: GNetViewModel) {
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader(
+        UtilityPageHeader(
             "Telegram",
             if (settings.useGnetFor("telegram")) {
                 "Chats through the G-net relay."
             } else {
                 "Chats direct from the app (Use G-net off)."
             },
-        )
+        ) {
+            if (auth == TgAuth.READY) {
+                IconButton(
+                    onClick = { TelegramManager.loadChats() },
+                ) {
+                    Icon(Icons.Outlined.Refresh, "Refresh chats")
+                }
+            }
+        }
         // Multi-account: switch/add/remove; each account keeps its
         // own session + api pair, encrypted.
         var tgAccounts by remember {
@@ -265,10 +272,11 @@ fun TelegramScreen(vm: GNetViewModel) {
         var accountMenu by remember { mutableStateOf(false) }
         var showAddAccount by remember { mutableStateOf(false) }
         RelayCard {
-            Row(
-                Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+          Column(
+            Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+          ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(
                         "Account",
@@ -335,6 +343,46 @@ fun TelegramScreen(vm: GNetViewModel) {
                     }) { Text("Remove") }
                 }
             }
+            // Export session + Log out live in the account box,
+            // next to Add account, not down by the chat list.
+            if (auth == TgAuth.READY || hasSession) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = { confirmExport = true },
+                        shape = PillShape,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text(
+                            "Export session", maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    InfoButton(
+                        "Export session",
+                        "Exports the current Telethon session " +
+                            "string so you can log in elsewhere " +
+                            "without a code. It gives full access " +
+                            "to your Telegram account: treat it " +
+                            "like a password and never share it.",
+                    )
+                    if (auth == TgAuth.READY) {
+                        OutlinedButton(
+                            onClick = { TelegramManager.logOut() },
+                            shape = PillShape,
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                "Log out", maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+          }
         }
         if (showAddAccount) {
             var newName by remember { mutableStateOf("") }
@@ -397,37 +445,9 @@ fun TelegramScreen(vm: GNetViewModel) {
         }
         SmallChip(status)
         if (auth == TgAuth.READY) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                SmallChip("Logged in")
-                Spacer(Modifier.weight(1f))
-                OutlinedButton(
-                    onClick = { TelegramManager.loadChats() },
-                    shape = PillShape,
-                ) { Text("Refresh") }
-                OutlinedButton(
-                    onClick = { TelegramManager.logOut() },
-                    shape = PillShape,
-                ) { Text("Log out") }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    "Session",
-                    style = MaterialTheme.typography.titleSmall,
-                    modifier = Modifier.weight(1f),
-                )
-                InfoButton(
-                    "Export session",
-                    "Exports the current Telethon session " +
-                        "string so you can log in elsewhere " +
-                        "without a code. It gives full access " +
-                        "to your Telegram account: treat it " +
-                        "like a password and never share it.",
-                )
-                OutlinedButton(
-                    onClick = { confirmExport = true },
-                    shape = PillShape,
-                ) { Text("Export session") }
-            }
+            // Refresh is the header icon; Export/Log out are in
+            // the account box above.
+            SmallChip("Logged in")
             if (chats.isEmpty()) {
                 Text(
                     "No chats loaded yet.",
@@ -705,33 +725,6 @@ fun TelegramScreen(vm: GNetViewModel) {
                             modifier = Modifier.fillMaxWidth()
                                 .height(48.dp),
                         ) { Text("Import session") }
-                    }
-                    if (hasSession) {
-                        Row(
-                            verticalAlignment =
-                                Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                "Stored session",
-                                style = MaterialTheme.typography
-                                    .titleSmall,
-                                modifier = Modifier.weight(1f),
-                            )
-                            InfoButton(
-                                "Export session",
-                                "Exports the stored Telethon " +
-                                    "session string so you can " +
-                                    "log in elsewhere without a " +
-                                    "code. It gives full access " +
-                                    "to your Telegram account: " +
-                                    "treat it like a password " +
-                                    "and never share it.",
-                            )
-                            OutlinedButton(
-                                onClick = { confirmExport = true },
-                                shape = PillShape,
-                            ) { Text("Export session") }
-                        }
                     }
                     if (auth != TgAuth.IDLE) {
                         OutlinedButton(

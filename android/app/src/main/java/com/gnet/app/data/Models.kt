@@ -185,7 +185,11 @@ data class GNetSettings(
     val cfQuotaPerDay: Int = 100_000,
     /** Per-utility "Use G-net" switch (Utilities tab): true routes
      *  the utility's network calls through the relay envelope,
-     *  false connects directly from the app. Missing = true. */
+     *  false connects directly from the app. Missing = true (first
+     *  run). Persisted authoritatively in its own DataStore key by
+     *  SettingsStore.setUtilityUseGnet; the copy in this JSON is
+     *  legacy/export only, so stale whole-settings saves can never
+     *  flip a switch back on. */
     val utilityUseGnet: Map<String, Boolean> = emptyMap(),
 ) {
     fun useGnetFor(utility: String): Boolean =

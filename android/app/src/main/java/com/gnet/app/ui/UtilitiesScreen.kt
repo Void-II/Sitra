@@ -9,11 +9,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Download
@@ -21,19 +19,23 @@ import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gnet.app.data.SettingsStore
+import kotlinx.coroutines.launch
 
 /** Utilities sub-pages. Browser/GitHub/Email are inactive
  *  placeholders for now (listed, not openable). */
@@ -98,6 +100,9 @@ fun UtilitiesScreen(
     onPage: (UtilityPage) -> Unit,
 ) {
     val settings by vm.settings.collectAsState()
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val store = remember(context) { SettingsStore(context) }
     when (page) {
         UtilityPage.LIST -> Column(
             Modifier.fillMaxSize()
@@ -105,13 +110,9 @@ fun UtilitiesScreen(
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            PageHeader(
-                "Utilities",
-                "Tools that can ride the G-net relay. Each has a " +
-                    "Use G-net switch: on sends its traffic " +
-                    "through the relay and selected outbound, " +
-                    "off connects directly from the app.",
-            )
+            // No in-page header: the top bar already shows
+            // "G-net \u25CF Utilities".
+            Spacer(Modifier.height(4.dp))
             UTILITIES.forEach { entry ->
                 RelayCard {
                     Row(
@@ -159,12 +160,25 @@ fun UtilitiesScreen(
                                 checked = settings
                                     .useGnetFor(entry.id),
                                 onCheckedChange = { value ->
+                                    // Optimistic UI state, plus an
+                                    // immediate atomic write of just
+                                    // this switch: the debounced
+                                    // whole-settings save alone let
+                                    // stale snapshots flip it back
+                                    // on (see SettingsStore).
                                     vm.update {
                                         it.copy(
                                             utilityUseGnet =
                                                 it.utilityUseGnet +
                                                     (entry.id to value),
                                         )
+                                    }
+                                    scope.launch {
+                                        runCatching {
+                                            store.setUtilityUseGnet(
+                                                entry.id, value,
+                                            )
+                                        }
                                     }
                                 },
                                 enabled = entry.page != null,
@@ -182,45 +196,13 @@ fun UtilitiesScreen(
             }
             Spacer(Modifier.height(16.dp))
         }
-        UtilityPage.DOWNLOADER -> UtilitySubPage(
-            title = "Downloader",
-            onBack = { onPage(UtilityPage.LIST) },
-        ) { DownloaderScreen(settings) }
-        UtilityPage.TELEGRAM -> UtilitySubPage(
-            title = "Telegram",
-            onBack = { onPage(UtilityPage.LIST) },
-        ) { TelegramScreen(vm) }
+        // No wrapper header/back button here: each utility page
+        // renders one Cloudflare-style header itself, and system
+        // back steps one level up via App.kt's stack handler.
+        UtilityPage.DOWNLOADER -> DownloaderScreen(settings)
+        UtilityPage.TELEGRAM -> TelegramScreen(vm)
         UtilityPage.CLOUDFLARE -> CloudflareScreen(vm) {
             onPage(UtilityPage.LIST)
         }
-    }
-}
-
-/** Back header wrapper for utility pages that have their own
- *  internal header (Downloader/Telegram). */
-@Composable
-private fun UtilitySubPage(
-    title: String,
-    onBack: () -> Unit,
-    content: @Composable () -> Unit,
-) {
-    Column(Modifier.fillMaxSize()) {
-        Row(
-            Modifier.fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Outlined.ArrowBack, "Back to Utilities")
-            }
-            Text(
-                title,
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Column(Modifier.weight(1f)) { content() }
     }
 }

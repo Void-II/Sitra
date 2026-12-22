@@ -384,6 +384,34 @@ fun PageHeader(title: String, subtitle: String) {
     }
 }
 
+/**
+ * Utility sub-page header, same pattern as the Cloudflare page:
+ * headline title on the left, optional action icons, then the info
+ * button. No in-page back button: system back steps one level up
+ * (handled by the navigation stack in App.kt).
+ */
+@Composable
+fun UtilityPageHeader(
+    title: String,
+    info: String,
+    actions: @Composable () -> Unit = {},
+) {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title,
+            style = MaterialTheme.typography.headlineSmall,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        actions()
+        if (info.isNotBlank()) InfoButton(title, info)
+    }
+}
+
 /** Primary-colored semibold section label ("Routing", "Appearance", …). */
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {

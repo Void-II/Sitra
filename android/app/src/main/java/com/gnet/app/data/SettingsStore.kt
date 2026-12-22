@@ -10,7 +10,10 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import java.security.KeyStore
 import javax.crypto.Cipher
@@ -37,23 +40,91 @@ class SettingsStore(private val context: Context) {
     // never reset or clobber the cumulative counters.
     private val totalBytesUpKey = longPreferencesKey("total_bytes_up")
     private val totalBytesDownKey = longPreferencesKey("total_bytes_down")
+    // Per-utility "Use G-net" switches live in their own key, NOT in
+    // the settings JSON: whole-settings saves are debounced snapshots
+    // taken from UI state, so a stale snapshot (or a stale flow
+    // emission landing after the UI's edit-guard window) could
+    // silently flip a switch back on. save() never writes this key;
+    // only setUtilityUseGnet() does, atomically. The copy inside the
+    // settings JSON is legacy/export only and is ignored once this
+    // key exists.
+    private val utilityUseGnetKey =
+        stringPreferencesKey("utility_use_gnet_json")
 
     // distinct on the raw stored strings: unrelated DataStore writes
     // (traffic totals flush every ~2s while connected) must not
     // re-parse JSON, re-decrypt the admin key, or recompose the UI.
     val settings: Flow<GNetSettings> = context.dataStore.data
-        .map { prefs -> prefs[key] to prefs[adminKeyKey] }
+        .map { prefs ->
+            Triple(prefs[key], prefs[adminKeyKey], prefs[utilityUseGnetKey])
+        }
         .distinctUntilChanged()
-        .map { (raw, adminEnc) ->
+        .map { (raw, adminEnc, utilityRaw) ->
             val base = if (raw.isNullOrBlank()) GNetSettings()
             else runCatching { GNetSettings.fromJson(JSONObject(raw)) }
                 .getOrDefault(GNetSettings())
             val admin = adminEnc?.let { decrypt(it) } ?: base.adminKey
-            base.copy(adminKey = admin)
+            // A switch toggled this session is authoritative over
+            // every snapshot, including one generated before the
+            // toggle but delivered after it; otherwise the stored
+            // key wins over the legacy JSON copy.
+            val utility = lastUtilityUseGnet
+                ?: parseUtilityUseGnet(utilityRaw)
+                ?: base.utilityUseGnet
+            base.copy(adminKey = admin, utilityUseGnet = utility)
         }
         .distinctUntilChanged()
 
+    private fun parseUtilityUseGnet(
+        raw: String?,
+    ): Map<String, Boolean>? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            obj.keys().asSequence()
+                .map { it to obj.optBoolean(it, true) }
+                .toMap()
+        }.getOrNull()
+    }
+
+    /**
+     * Persist one utility's "Use G-net" switch immediately and
+     * atomically (read-modify-write of just its own key), instead of
+     * waiting for the debounced whole-settings save. The in-process
+     * copy is updated first so no in-flight settings snapshot can
+     * flip the switch back before the write lands.
+     */
+    suspend fun setUtilityUseGnet(utility: String, value: Boolean) {
+        utilityMutex.withLock {
+            val current = lastUtilityUseGnet ?: run {
+                val prefs = context.dataStore.data.first()
+                parseUtilityUseGnet(prefs[utilityUseGnetKey])
+                    ?: prefs[key]?.takeIf { it.isNotBlank() }
+                        ?.let {
+                            runCatching {
+                                GNetSettings.fromJson(JSONObject(it))
+                                    .utilityUseGnet
+                            }.getOrNull()
+                        }
+                    ?: emptyMap()
+            }
+            val updated = current + (utility to value)
+            lastUtilityUseGnet = updated
+            runCatching {
+                context.dataStore.edit { prefs ->
+                    prefs[utilityUseGnetKey] =
+                        JSONObject(updated).toString()
+                }
+            }.onFailure {
+                lastUtilityUseGnet = current
+                throw it
+            }
+        }
+    }
+
     suspend fun save(settings: GNetSettings) {
+        // Deliberately does not touch utilityUseGnetKey: a debounced
+        // snapshot must never revert a switch (see above).
         context.dataStore.edit { prefs ->
             prefs[key] = settings.toJson().toString()
             if (settings.adminKey.isBlank()) prefs.remove(adminKeyKey)
@@ -103,6 +174,15 @@ class SettingsStore(private val context: Context) {
     suspend fun importJson(raw: String): GNetSettings {
         val parsed = GNetSettings.fromJson(JSONObject(raw))
         save(parsed)
+        // An explicit import is the one whole-settings write that
+        // also replaces the switches.
+        utilityMutex.withLock {
+            lastUtilityUseGnet = parsed.utilityUseGnet
+            context.dataStore.edit { prefs ->
+                prefs[utilityUseGnetKey] =
+                    JSONObject(parsed.utilityUseGnet).toString()
+            }
+        }
         return parsed
     }
 
@@ -153,5 +233,13 @@ class SettingsStore(private val context: Context) {
 
     companion object {
         private const val KEY_ALIAS = "gnet_admin_key"
+
+        // Shared by every SettingsStore in this process (UI,
+        // services): the switch map as last explicitly toggled or
+        // imported this session; null until the first toggle, when
+        // the stored key / legacy JSON is authoritative.
+        @Volatile
+        private var lastUtilityUseGnet: Map<String, Boolean>? = null
+        private val utilityMutex = Mutex()
     }
 }
