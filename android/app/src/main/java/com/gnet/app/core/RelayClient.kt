@@ -17,6 +17,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
+import com.gnet.app.data.SCRIPT_DIRECT_ID
 import java.net.URI
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -42,7 +43,10 @@ data class RelayItem(
             contentType?.let { put("ct", it) }
         }
         put("r", followRedirects)
-        if (outboundIsInline) {
+        if (!outboundIsInline && outbound == SCRIPT_DIRECT_ID) {
+            // Apps Script direct: script fetches itself, no Worker/outbound.
+            put("d", 1)
+        } else if (outboundIsInline) {
             put("o", runCatching { JSONObject(outbound) }.getOrElse { outbound })
         } else {
             put("o", outbound)

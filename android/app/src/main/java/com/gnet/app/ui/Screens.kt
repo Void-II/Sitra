@@ -5,7 +5,13 @@ import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,7 +24,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -71,12 +77,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -119,6 +125,8 @@ fun SwitchRow(
             Text(
                 title, style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             Text(
                 subtitle, style = MaterialTheme.typography.bodySmall,
@@ -176,10 +184,12 @@ fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     IconCircle(Icons.Outlined.Code)
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text(
                             "Add deployment",
                             style = MaterialTheme.typography.titleMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             "Saved IDs appear in the VPN account selector.",
@@ -265,6 +275,7 @@ fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
         }
         settings.scriptIds.forEachIndexed { index, id ->
             val status = stats.scripts.firstOrNull { it.id == id }
+            AnimatedAppear(delayMillis = (index * 40).coerceAtMost(240)) {
             RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
                 Row(
                     Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
@@ -277,6 +288,8 @@ fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
                             settings.scriptLabel(id, index),
                             style = MaterialTheme.typography.bodyLarge,
                             fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             if (id.length > 22) {
@@ -286,6 +299,7 @@ fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             fontFamily = FontFamily.Monospace,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             when {
@@ -315,6 +329,7 @@ fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
                                     color = MaterialTheme.colorScheme
                                         .onSurfaceVariant,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -397,6 +412,7 @@ fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
                         }
                     }
                 }
+            }
             }
         }
 
@@ -566,6 +582,13 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             "Start the VPN/proxy as soon as Relay opens.",
             settings.autoConnect,
         ) { v -> vm.update { it.copy(autoConnect = v) } }
+        SwitchCard(
+            "Google domains: direct pipe (no MITM)",
+            "Android apps don't trust user CAs, so intercepting Google " +
+                "domains only breaks them. Their SNI passes directly, " +
+                "so pipe them untouched to the pinned Google IP.",
+            settings.googlePipe,
+        ) { v -> vm.update { it.copy(googlePipe = v) } }
 
         // Diagnostics and cache.
         SectionLabel("Diagnostics and cache")
@@ -709,7 +732,13 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             "Listen on 0.0.0.0 so hotspot/LAN devices can use the proxy.",
             settings.listenAll,
         ) { v -> vm.update { it.copy(listenAll = v) } }
-        if (settings.listenAll) {
+        AnimatedVisibility(
+            visible = settings.listenAll,
+            enter = fadeIn(tween(durationMillis = 250)) +
+                expandVertically(tween(durationMillis = 250)),
+            exit = fadeOut(tween(durationMillis = 180)) +
+                shrinkVertically(tween(durationMillis = 180)),
+        ) {
             val lanIp = remember { localLanIp() }
             InfoBanner(
                 "On the other device set HTTP proxy " +
@@ -779,13 +808,27 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         modifier = Modifier.weight(1f),
                     ) { Text("Test SNI pool") }
                 }
-                if (busy != null) {
+                AnimatedVisibility(
+                    visible = busy != null,
+                    enter = fadeIn(tween(durationMillis = 250)) +
+                        expandVertically(tween(durationMillis = 250)),
+                    exit = fadeOut(tween(durationMillis = 180)) +
+                        shrinkVertically(tween(durationMillis = 180)),
+                ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(18.dp))
-                        Spacer(Modifier.size(8.dp)); Text(busy!!)
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            busy ?: "",
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
-                probeResults.take(10).forEach { r ->
+                probeResults.take(10).forEachIndexed { index, r ->
+                    AnimatedAppear(
+                        delayMillis = (index * 40).coerceAtMost(240),
+                    ) {
                     Row(
                         Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -799,6 +842,8 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                             } else {
                                 MaterialTheme.colorScheme.error
                             },
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         if (r.ok && r.target.matches(Regex("""\d+\.\d+\.\d+\.\d+"""))) {
@@ -807,6 +852,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 vm.update { it.copy(googleIp = r.target) }
                             }) { Text("Use") }
                         }
+                    }
                     }
                 }
             }
@@ -867,9 +913,13 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 Text(
                     "No Worker? Leave WORKER_URL empty in Code.gs — Apps " +
                         "Script then fetches directly (Google egress, no " +
-                        "outbounds/proxy/VLESS). Outbound management " +
-                        "needs the Worker. Direct fronting mode (VPN tab) " +
-                        "also works without a Worker for Google domains.",
+                        "outbounds/proxy/VLESS). The built-in Apps Script " +
+                        "direct outbound (VPN Routing / Outbounds tab) " +
+                        "does the same per route even with a Worker " +
+                        "configured: no Worker hop, Google egress. " +
+                        "Outbound management still needs the Worker. " +
+                        "Direct fronting mode (VPN tab) also works " +
+                        "without a Worker for Google domains.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -905,7 +955,13 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         Text("Check again")
                     }
                 }
-                if (caInstalled == false) {
+                AnimatedVisibility(
+                    visible = caInstalled == false,
+                    enter = fadeIn(tween(durationMillis = 250)) +
+                        expandVertically(tween(durationMillis = 250)),
+                    exit = fadeOut(tween(durationMillis = 180)) +
+                        shrinkVertically(tween(durationMillis = 180)),
+                ) {
                     Text(
                         "Until the CA is installed, HTTPS fails in Chrome " +
                             "and only plain HTTP works.",
@@ -918,6 +974,8 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         "SHA-256: $it",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 Text(
@@ -929,13 +987,24 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         "relay-ca.crt file.\n" +
                         "On Samsung: Biometrics and security → Other " +
                         "security settings → Install from device storage → " +
-                        "CA certificate.",
+                        "CA certificate.\n" +
+                        "Important: choose \"CA certificate\" when " +
+                        "installing — not Wi-Fi or VPN/app certificate. " +
+                        "Chrome trusts user CAs, but most apps don't; " +
+                        "Google domains now pipe directly, so they work " +
+                        "either way.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                caSaveError?.let {
+                AnimatedVisibility(
+                    visible = caSaveError != null,
+                    enter = fadeIn(tween(durationMillis = 250)) +
+                        expandVertically(tween(durationMillis = 250)),
+                    exit = fadeOut(tween(durationMillis = 180)) +
+                        shrinkVertically(tween(durationMillis = 180)),
+                ) {
                     Text(
-                        it,
+                        caSaveError ?: "",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error,
                     )
@@ -988,7 +1057,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    "Relay 0.4.0",
+                    "Relay 0.5.0",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -998,6 +1067,8 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         "${settings.sniPool.size} SNI domains",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     "App → Apps Script → Cloudflare Worker → outbound.",
@@ -1187,6 +1258,9 @@ private fun SniEditorDialog(
                     val cleaned = cleanSniDomain(row)
                     val valid = row.isBlank() || isValidSniDomain(row)
                     val result = sniResults[cleaned]
+                    AnimatedAppear(
+                        delayMillis = (index * 20).coerceAtMost(200),
+                    ) {
                     Column {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -1244,6 +1318,7 @@ private fun SniEditorDialog(
                                     color = MaterialTheme.colorScheme
                                         .onSurfaceVariant,
                                     maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             } else if (sniTesting && row.isNotBlank()) {
                                 CircularProgressIndicator(
@@ -1257,6 +1332,7 @@ private fun SniEditorDialog(
                                 )
                             }
                         }
+                    }
                     }
                 }
                 OutlinedButton(
@@ -1341,7 +1417,13 @@ private fun SniEditorDialog(
                     onClick = { rows = GNetSettings.DEFAULT_SNI_POOL },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Reset defaults") }
-                if (invalidCount > 0) {
+                AnimatedVisibility(
+                    visible = invalidCount > 0,
+                    enter = fadeIn(tween(durationMillis = 250)) +
+                        expandVertically(tween(durationMillis = 250)),
+                    exit = fadeOut(tween(durationMillis = 180)) +
+                        shrinkVertically(tween(durationMillis = 180)),
+                ) {
                     Text(
                         "$invalidCount invalid row(s) will be dropped.",
                         style = MaterialTheme.typography.bodySmall,
@@ -1390,9 +1472,18 @@ private fun isWarning(line: String): Boolean {
     return WarningWords.any { it in lower }
 }
 
-/** LogStore lines look like "HH:mm:ss [tag] message". */
-private val LogLineRegex = Regex("""^(\d{2}:\d{2}:\d{2}) \[([^\]]*)] (.*)$""")
+/**
+ * LogStore lines look like "HH:mm:ss [tag] message". DOT_MATCHES_ALL so
+ * multi-line messages (e.g. TLS errors) still parse — otherwise the raw
+ * line, timestamp prefix included, was shown as the message.
+ */
+private val LogLineRegex =
+    Regex("""^(\d{2}:\d{2}:\d{2}) \[([^\]]*)] (.*)$""", RegexOption.DOT_MATCHES_ALL)
 
+/** Leading "HH:mm:ss [tag] " prefix, stripped from displayed messages. */
+private val LogPrefixRegex = Regex("""^\d{2}:\d{2}:\d{2} \[[^\]]*] """)
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun LogsScreen() {
     val lines by LogStore.lines.collectAsState()
@@ -1431,7 +1522,7 @@ fun LogsScreen() {
                 FilterChip(
                     selected = filter == item,
                     onClick = { filter = item },
-                    label = { Text(item.label) },
+                    label = { Text(item.label, maxLines = 1) },
                     leadingIcon = if (filter == item) {
                         { Icon(Icons.Outlined.Check, null, Modifier.size(16.dp)) }
                     } else {
@@ -1480,13 +1571,21 @@ fun LogsScreen() {
                 containerColor = MaterialTheme.colorScheme.surface,
             ) {
                 LazyColumn {
-                    items(visible) { line ->
-                        LogRow(line)
-                        if (line != visible.last()) {
-                            HorizontalDivider(
-                                Modifier.padding(start = 70.dp, end = 16.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                            )
+                    itemsIndexed(
+                        visible,
+                        key = { index, line -> "$index-$line" },
+                    ) { index, line ->
+                        Column(Modifier.animateItem()) {
+                            LogRow(line)
+                            if (index != visible.lastIndex) {
+                                HorizontalDivider(
+                                    Modifier.padding(
+                                        start = 70.dp, end = 16.dp,
+                                    ),
+                                    color = MaterialTheme.colorScheme
+                                        .outlineVariant,
+                                )
+                            }
                         }
                     }
                 }
@@ -1516,15 +1615,16 @@ private fun LogRow(line: String) {
     val match = LogLineRegex.matchEntire(line)
     val time = match?.groupValues?.get(1)
     val tag = match?.groupValues?.get(2)
-    val message = match?.groupValues?.get(3) ?: line
+    val message = (match?.groupValues?.get(3) ?: line)
+        .replace(LogPrefixRegex, "")
     val lower = line.lowercase()
     val warning = isWarning(line)
 
     val (icon, container, tint) = when {
         warning -> Triple(
             Icons.Outlined.WarningAmber,
-            Color(0xFFFDEBC8),
-            Color(0xFF8A5A00),
+            WarningContainer,
+            WarningContent,
         )
         "sync" in lower -> Triple(
             Icons.Outlined.Sync,
@@ -1560,12 +1660,16 @@ private fun LogRow(line: String) {
                 message,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             if (!tag.isNullOrBlank()) {
                 Text(
                     tag,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
@@ -1575,6 +1679,7 @@ private fun LogRow(line: String) {
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 fontFamily = FontFamily.Monospace,
+                maxLines = 1,
             )
         }
     }

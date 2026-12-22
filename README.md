@@ -325,6 +325,29 @@ here.
    Telegram/WhatsApp, UDP via SOCKS5 UDP ASSOCIATE.
 3. **Desktop client** — same core, CLI + tray UI (after Android).
 
+## v0.4.1 notes
+
+- **Google domains direct pipe (no MITM), on by default:** Android apps
+  don't trust user CAs, so MITMing Google domains only produced
+  `CERTIFICATE_UNKNOWN` alerts. Google-owned hosts (google.com,
+  googleapis.com, gstatic.com, googleusercontent.com, youtube.com,
+  ytimg.com, googlevideo.com, ggpht.com, google.dev, withgoogle.com,
+  android.com) now raw-pipe to the pinned Google IP (fallback:
+  resolved host), upstream SOCKS5 if configured. Toggle in
+  Settings → "Google domains: direct pipe (no MITM)". Chrome still
+  uses the CA for non-Google HTTPS; install it as **CA certificate**
+  (not Wi-Fi).
+- **mtalk / DoT connect fallbacks:** push tries googleIp:5228 →
+  googleIp:443 → host:5228 (6s each). If all fail, push needs an
+  upstream SOCKS5/VLESS tunnel (phase 2). DoT (853) to a private TUN
+  gateway IP redirects to googleIp:853 → 8.8.8.8:853; other
+  private-IP targets fail fast.
+- **Worker fixes (redeploy worker.js):** http-proxy absolute-URI
+  requests now send `Proxy-Authorization` (was 407 on http targets);
+  socks5/vless errors name the failing stage (greeting/auth/connect/
+  target TLS/HTTP response, WS close code) instead of
+  "socket closed early" / "empty response".
+
 ## v0.4.0 notes
 
 - **Script-only mode (no Worker):** leave `WORKER_URL` empty (or as the
@@ -361,3 +384,15 @@ here.
 
 Relay concept and Apps Script pattern: masterking32 (MasterHttpRelayVPN),
 therealaleph (mhrv-rs, MIT). G-net is an independent implementation.
+
+## v0.5.0 notes
+
+- **Apps Script direct outbound** (`script-direct`): built-in pseudo-outbound,
+  always in the VPN tab Routing selector and pinned in the Outbounds tab.
+  Items carry envelope flag `d:1`; Code.gs fetches them itself via
+  UrlFetchApp, bypassing the Worker even when WORKER_URL is configured
+  (Google egress, no proxy/VLESS). Per-domain rules can target it too.
+  Requires redeploying Code.gs as a new Apps Script version; Worker unchanged.
+- UI perfection pass against the Figma design: full Material 3 type/shape
+  scales, color roles, AnimatedContent tab transitions, hero pulse/crossfade,
+  list/chip appear animations, theme crossfade.

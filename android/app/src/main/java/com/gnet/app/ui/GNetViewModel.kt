@@ -13,6 +13,7 @@ import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.Outbound
 import com.gnet.app.data.RemoteOutbound
+import com.gnet.app.data.SCRIPT_DIRECT_ID
 import com.gnet.app.data.SettingsStore
 import org.json.JSONObject
 import com.gnet.app.service.ProxyService
@@ -234,7 +235,8 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
             s.copy(
                 outbounds = merged.ifEmpty { s.outbounds },
                 selectedOutboundId =
-                    if (merged.any { it.id == s.selectedOutboundId })
+                    if (s.selectedOutboundId == SCRIPT_DIRECT_ID ||
+                        merged.any { it.id == s.selectedOutboundId })
                         s.selectedOutboundId else "direct",
             )
         }
@@ -275,7 +277,20 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
 
     fun testOutbound(id: String) {
         viewModelScope.launch {
-            val result = runCatching { outboundApi().test(id) }
+            // Built-in pseudo-outbound: probe through the relay pinned to it.
+            val result = if (id == SCRIPT_DIRECT_ID) {
+                runCatching {
+                    val relay = ProxyService.core?.relay
+                        ?: RelayClient(settings.value)
+                    val probe = Probes.testRelay(
+                        settings.value.copy(selectedOutboundId = id), relay,
+                    )
+                    OutboundTestResult(
+                        probe.ok, if (probe.ok) 200 else null,
+                        probe.latencyMs, if (probe.ok) null else probe.detail,
+                    )
+                }.getOrElse { OutboundTestResult(false, null, null, it.message) }
+            } else runCatching { outboundApi().test(id) }
                 .getOrElse {
                     OutboundTestResult(false, null, null, it.message)
                 }

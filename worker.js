@@ -690,6 +690,13 @@ async function viaDirect(norm, ctx) {
 
 // ── http-proxy / socks5 via cloudflare:sockets ───────────────────────────────
 
+/** "Basic ..." Proxy-Authorization value, or null when no username. */
+function proxyAuthValue(outbound) {
+  if (!outbound.username) return null;
+  return 'Basic ' + bytesToBase64(new TextEncoder().encode(
+    `${outbound.username}:${outbound.password || ''}`));
+}
+
 async function viaSocketProxy(norm, outbound, ctx, redirectDepth) {
   const isHttps = norm.url.protocol === 'https:';
   const targetPort = Number(norm.url.port) || (isHttps ? 443 : 80);
@@ -704,6 +711,9 @@ async function viaSocketProxy(norm, outbound, ctx, redirectDepth) {
     { hostname: outbound.host, port: Number(outbound.port) },
     { allowHalfOpen: false, secureTransport: isHttps ? 'starttls' : 'off' },
   );
+  // Stage label so a bare "socket closed early" becomes actionable.
+  let stage = outbound.type === 'socks5' ? 'socks5 handshake'
+    : isHttps ? 'http-proxy CONNECT' : 'connect';
   try {
     let reader = new SocketReader(socket.readable);
     const writer = socket.writable.getWriter();
@@ -723,18 +733,32 @@ async function viaSocketProxy(norm, outbound, ctx, redirectDepth) {
       // so the target may reject the handshake / present a mismatched
       // cert. If https-via-proxy fails while http-via-proxy works, this
       // is why — use direct for https, or phase-2 tunnel mode.
+      stage = 'target TLS';
       socket = socket.startTls({ expectedServerHostname: norm.url.hostname });
       reader = new SocketReader(socket.readable);
     }
 
+    stage = 'HTTP response';
     const w2 = socket.writable.getWriter();
     const absoluteUri = outbound.type === 'http-proxy' && !isHttps;
-    await w2.write(buildHttpRequest(norm, absoluteUri));
+    await w2.write(buildHttpRequest(
+      norm, absoluteUri, absoluteUri ? proxyAuthValue(outbound) : null));
     w2.releaseLock();
 
     const resp = await readHttpResponse(reader, norm.method);
     return await maybeRedirect(resp, norm, outbound, ctx, redirectDepth,
       (next) => viaSocketProxy(next, outbound, ctx, redirectDepth + 1));
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    // Already-labeled protocol errors pass through; transport failures
+    // get the stage they died in.
+    if (/^(socks5|http-proxy):/.test(msg)) throw err;
+    if (/socket closed|socket read timeout/.test(msg)) {
+      throw new Error(
+        `${outbound.type}: server closed connection during ${stage} ` +
+        '(wrong type? http-proxy vs socks5, or bad credentials)');
+    }
+    throw new Error(`${outbound.type}: failed during ${stage}: ${msg}`);
   } finally {
     try { await socket.close(); } catch { /* already closed */ }
   }
@@ -742,40 +766,58 @@ async function viaSocketProxy(norm, outbound, ctx, redirectDepth) {
 
 async function socks5Handshake(reader, writer, outbound, targetHost, targetPort) {
   const hasAuth = Boolean(outbound.username);
+  let stage = 'greeting';
+  const read = async (n) => {
+    try {
+      return await reader.readExact(n);
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      if (/socket closed|socket read timeout/.test(msg)) {
+        throw new Error(
+          `socks5: server closed connection during ${stage} ` +
+          '(wrong type? http-proxy vs socks5, or bad credentials)');
+      }
+      throw err;
+    }
+  };
   await writer.write(buildSocks5Greeting(hasAuth));
-  const greeting = await reader.readExact(2);
+  const greeting = await read(2);
+  if (greeting[0] === 0x48) { // 'H' of "HTTP/1.1 ..."
+    throw new Error(
+      'socks5: server replied with HTTP — this looks like an HTTP ' +
+      'proxy, not SOCKS5 (change the outbound type)');
+  }
   if (greeting[0] !== 0x05) throw new Error('socks5: bad version in greeting reply');
   if (greeting[1] === 0xff) throw new Error('socks5: no acceptable auth method');
   if (greeting[1] === 0x02) {
     if (!hasAuth) throw new Error('socks5: server demands auth, none configured');
+    stage = 'auth';
     await writer.write(buildSocks5Auth(outbound.username, outbound.password || ''));
-    const auth = await reader.readExact(2);
+    const auth = await read(2);
     if (auth[1] !== 0x00) throw new Error('socks5: username/password rejected');
   } else if (greeting[1] !== 0x00) {
     throw new Error(`socks5: unsupported auth method ${greeting[1]}`);
   }
+  stage = 'connect';
   await writer.write(buildSocks5Connect(targetHost, targetPort));
   // Reply: VER REP RSV ATYP BND.ADDR BND.PORT — address length varies.
-  const head = await reader.readExact(4);
+  const head = await read(4);
   if (head[0] !== 0x05) throw new Error('socks5: bad version in connect reply');
   if (head[1] !== 0x00) throw new Error(`socks5: connect failed, REP=${head[1]}`);
   const atyp = head[3];
-  if (atyp === 0x01) await reader.readExact(4 + 2);
+  if (atyp === 0x01) await read(4 + 2);
   else if (atyp === 0x03) {
-    const len = (await reader.readExact(1))[0];
-    await reader.readExact(len + 2);
-  } else if (atyp === 0x04) await reader.readExact(16 + 2);
+    const len = (await read(1))[0];
+    await read(len + 2);
+  } else if (atyp === 0x04) await read(16 + 2);
   else throw new Error(`socks5: unknown ATYP ${atyp} in reply`);
 }
 
 async function httpConnectHandshake(reader, writer, outbound, targetHost, targetPort) {
   const authority = `${targetHost}:${targetPort}`;
   let req = `CONNECT ${authority} HTTP/1.1\r\nHost: ${authority}\r\n`;
-  if (outbound.username) {
-    const creds = bytesToBase64(new TextEncoder().encode(
-      `${outbound.username}:${outbound.password || ''}`));
-    req += `Proxy-Authorization: Basic ${creds}\r\n`;
-  }
+  const proxyAuth = proxyAuthValue(outbound);
+  if (proxyAuth) req += `Proxy-Authorization: ${proxyAuth}\r\n`;
   req += 'Proxy-Connection: keep-alive\r\n\r\n';
   await writer.write(new TextEncoder().encode(req));
   const head = await reader.readUntilHeaderEnd();
@@ -795,18 +837,25 @@ async function httpConnectHandshake(reader, writer, outbound, targetHost, target
 
 // ── Manual HTTP/1.1 client (shared by socket + vless paths) ─────────────────
 
-/** Build request bytes. absoluteUri=true for http-proxy http targets. */
-function buildHttpRequest(norm, absoluteUri) {
+/**
+ * Build request bytes. absoluteUri=true for http-proxy http targets.
+ * proxyAuth (optional) is a full "Basic ..." value sent as
+ * Proxy-Authorization — required on absolute-URI requests too, not
+ * just CONNECT, or authenticated proxies answer 407.
+ */
+function buildHttpRequest(norm, absoluteUri, proxyAuth) {
   const { url, method, headers, bodyBytes } = norm;
   const target = absoluteUri
     ? url.toString()
     : (url.pathname || '/') + url.search;
   const lines = [`${method} ${target} HTTP/1.1`];
   lines.push(`Host: ${url.host}`);
+  if (proxyAuth) lines.push(`Proxy-Authorization: ${proxyAuth}`);
   let hasAcceptEncoding = false;
   for (const [name, value] of Object.entries(headers)) {
     const lower = name.toLowerCase();
     if (lower === 'host' || lower === 'content-length' || lower === 'connection') continue;
+    if (proxyAuth && lower === 'proxy-authorization') continue;
     if (lower === 'accept-encoding') hasAcceptEncoding = true;
     lines.push(`${name}: ${value}`);
   }
@@ -1076,7 +1125,7 @@ async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
   // Collect the byte stream until we have a complete HTTP response or the
   // socket closes. VLESS response header is 2 bytes (version + addons len,
   // then that many addon bytes) and must be skipped once.
-  const bytes = await collectWsBytes(ws, (buf) => {
+  const collected = await collectWsBytes(ws, (buf) => {
     const skipped = vlessResponseHeaderLength(buf);
     if (skipped === -1) return false;
     try {
@@ -1093,10 +1142,18 @@ async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
     }
   });
   try { ws.close(); } catch { /* ignore */ }
+  const bytes = collected.bytes;
 
   const skipped = vlessResponseHeaderLength(bytes);
   if (skipped === -1 || bytes.length <= skipped) {
-    return { e: 'vless-ws: empty response from server (bad uuid/path?)' };
+    const closeInfo = collected.closeCode !== null
+      ? `, ws closed code=${collected.closeCode}` +
+        (collected.closeReason ? ` (${collected.closeReason})` : '')
+      : collected.timedOut ? ', timed out waiting for response' : '';
+    return {
+      e: `vless-ws: empty response from server (${bytes.length} bytes` +
+         `${closeInfo}) — check uuid/path/host of the outbound`,
+    };
   }
   const parsed = parseHttpResponse(bytes.slice(skipped));
   const respHeaders = { ...parsed.headers };
@@ -1124,14 +1181,24 @@ function chunkedComplete(bytes) {
   }
 }
 
+/**
+ * Collect WS messages until isComplete, close, or timeout.
+ * Resolves {bytes, closeCode, closeReason, timedOut} so callers can
+ * report WHY the stream ended (e.g. server rejecting the uuid usually
+ * closes immediately with no bytes).
+ */
 function collectWsBytes(ws, isComplete) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
-    const timer = setTimeout(() => finish(), SOCKET_TIMEOUT_MS);
+    let closeCode = null;
+    let closeReason = '';
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; finish(); },
+      SOCKET_TIMEOUT_MS);
     function finish() {
       clearTimeout(timer);
-      resolve(concatBytes(chunks));
+      resolve({ bytes: concatBytes(chunks), closeCode, closeReason, timedOut });
     }
     ws.addEventListener('message', (event) => {
       const data = event.data instanceof ArrayBuffer
@@ -1146,7 +1213,11 @@ function collectWsBytes(ws, isComplete) {
       }
       if (isComplete(concatBytes(chunks))) finish();
     });
-    ws.addEventListener('close', finish);
+    ws.addEventListener('close', (event) => {
+      if (event && typeof event.code === 'number') closeCode = event.code;
+      if (event && event.reason) closeReason = String(event.reason);
+      finish();
+    });
     ws.addEventListener('error', () => {
       clearTimeout(timer);
       reject(new Error('vless-ws: websocket error'));
@@ -1326,6 +1397,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     buildVlessHeader, buildSocks5Greeting, buildSocks5Auth,
     buildSocks5Connect, buildHttpRequest, parseHttpResponse, parseHttpHead,
+    proxyAuthValue, collectWsBytes,
     decodeChunked, bytesToBase64, base64ToBytes, uuidToBytes, isValidUuid,
     encodeAddress, resolveOutbound, normalizeItem, vlessResponseHeaderLength,
     loadOutbounds, loadOutboundsWithSources, readKvOutbounds,

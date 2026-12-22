@@ -54,18 +54,24 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.gnet.app.core.OutboundApi
+import com.gnet.app.core.OutboundTestResult
 import com.gnet.app.data.DomainRule
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.Outbound
 import com.gnet.app.data.RemoteOutbound
+import com.gnet.app.data.SCRIPT_DIRECT_ID
 import org.json.JSONObject
 import java.net.URI
 import java.net.URLDecoder
+
+private val FieldShape = RoundedCornerShape(14.dp)
 
 /**
  * Outbound management: definitions live in Cloudflare KV, managed via the
@@ -161,6 +167,9 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         Text("Add outbound", fontWeight = FontWeight.SemiBold)
                     }
                 }
+                // Remote (KV) ids only: the built-in Apps Script direct
+                // route is deliberately excluded from Test all and
+                // Use fastest (it has no Worker route to compare).
                 val remoteIds = remote.orEmpty().map { it.id }
                 val fastestId = tests.entries
                     .filter { it.value.ok && it.key in remoteIds }
@@ -190,7 +199,7 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         },
                         enabled = busy == null && remoteIds.isNotEmpty(),
                         shape = PillShape,
-                        modifier = Modifier.weight(1f).height(44.dp),
+                        modifier = Modifier.weight(1f).height(48.dp),
                     ) {
                         Icon(
                             Icons.Outlined.PlayArrow, null,
@@ -209,7 +218,7 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         },
                         enabled = fastestId != null,
                         shape = PillShape,
-                        modifier = Modifier.weight(1f).height(44.dp),
+                        modifier = Modifier.weight(1f).height(48.dp),
                     ) {
                         Text(
                             if (fastestId != null) {
@@ -219,6 +228,7 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                             },
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
@@ -247,19 +257,27 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
-        // Saved outbounds (Cloudflare KV).
+        // Saved outbounds: built-in Apps Script direct pinned on top,
+        // then the Cloudflare KV routes.
         SectionLabel("Saved outbounds")
         val remoteList = remote.orEmpty()
-        if (remote == null) {
-            EmptyState("Not synced yet — tap Sync to load outbounds from KV.")
-        } else if (remoteList.isEmpty()) {
-            EmptyState("No outbounds in KV yet — add your first proxy above.")
-        } else {
-            RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
-                Column {
-                    remoteList.forEachIndexed { index, outbound ->
+        RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
+            Column {
+                ScriptDirectRow(
+                    vm = vm,
+                    settings = settings,
+                    test = tests[SCRIPT_DIRECT_ID],
+                )
+                remoteList.forEachIndexed { index, outbound ->
                         val isCurrent =
                             settings.selectedOutboundId == outbound.id
+                        HorizontalDivider(
+                            Modifier.padding(start = 70.dp, end = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant,
+                        )
+                        AnimatedAppear(
+                            delayMillis = (index * 40).coerceAtMost(240),
+                        ) {
                         Column(
                             Modifier.clickable {
                                 vm.update {
@@ -277,6 +295,8 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                         outbound.id,
                                         style = MaterialTheme.typography.bodyLarge,
                                         fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
                                         "${outbound.type} · ${outbound.summary}",
@@ -285,6 +305,7 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                             .onSurfaceVariant,
                                         fontFamily = FontFamily.Monospace,
                                         maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                     val masked = listOfNotNull(
                                         outbound.passwordMasked
@@ -297,6 +318,8 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme
                                                 .onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
@@ -428,27 +451,34 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 )
                             }
                         }
-                        if (index != remoteList.lastIndex) {
-                            HorizontalDivider(
-                                Modifier.padding(start = 70.dp, end = 16.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                            )
                         }
                     }
-                }
             }
         }
-        InfoBanner("Choose an outbound on the VPN tab.")
+        if (remote == null) {
+            EmptyState("Not synced yet — tap Sync to load outbounds from KV.")
+        } else if (remoteList.isEmpty()) {
+            EmptyState("No outbounds in KV yet — add your first proxy above.")
+        }
+        InfoBanner(
+            "Choose an outbound on the VPN tab. Apps Script direct " +
+                "needs no Worker — Google fetches the target itself.",
+        )
 
         // Local-only entries.
+        // script-direct is pinned under Saved outbounds, never local.
         val localOnly = settings.outbounds.filter { local ->
-            remoteList.none { it.id == local.id }
+            local.id != SCRIPT_DIRECT_ID &&
+                remoteList.none { it.id == local.id }
         }
         if (localOnly.isNotEmpty()) {
             SectionLabel("Local")
             RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
                 Column {
                     localOnly.forEachIndexed { index, outbound ->
+                        AnimatedAppear(
+                            delayMillis = (index * 40).coerceAtMost(240),
+                        ) {
                         Row(
                             Modifier.clickable {
                                 vm.update {
@@ -464,6 +494,8 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                     outbound.label,
                                     style = MaterialTheme.typography.bodyLarge,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     outbound.id +
@@ -474,6 +506,8 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                     color = MaterialTheme.colorScheme
                                         .onSurfaceVariant,
                                     fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             if (settings.selectedOutboundId == outbound.id) {
@@ -530,6 +564,7 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 }
                             }
                         }
+                        }
                         if (index != localOnly.lastIndex) {
                             HorizontalDivider(
                                 Modifier.padding(start = 70.dp, end = 16.dp),
@@ -555,6 +590,9 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
             RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
                 Column {
                     settings.domainRules.forEachIndexed { index, rule ->
+                        AnimatedAppear(
+                            delayMillis = (index * 40).coerceAtMost(240),
+                        ) {
                         Row(
                             Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -566,12 +604,26 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                     rule.pattern,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
-                                    "→ ${rule.outboundId}",
+                                    "→ " +
+                                        settings.outboundLabel(
+                                            rule.outboundId,
+                                        ) +
+                                        if (rule.outboundId ==
+                                            SCRIPT_DIRECT_ID
+                                        ) {
+                                            " · No Worker · Google egress"
+                                        } else {
+                                            " (${rule.outboundId})"
+                                        },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme
                                         .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                             var menu by remember(rule.pattern) {
@@ -599,6 +651,7 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                     )
                                 }
                             }
+                        }
                         }
                         if (index != settings.domainRules.lastIndex) {
                             HorizontalDivider(
@@ -685,13 +738,66 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                             onClick = { menu = true },
                             shape = PillShape,
                         ) {
-                            Text("Outbound: $outboundId")
+                            Text(
+                                "Outbound: " +
+                                    settings.outboundLabel(outboundId),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                            settings.outbounds.forEach { o ->
+                            settings.selectorOutbounds().forEach { o ->
+                                val selected = o.id == outboundId
                                 DropdownMenuItem(
-                                    text = { Text("${o.label} (${o.id})") },
-                                    onClick = { outboundId = o.id; menu = false },
+                                    text = {
+                                        Column {
+                                            Text(
+                                                settings.outboundLabel(o.id),
+                                                maxLines = 1,
+                                                overflow =
+                                                    TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                if (o.id ==
+                                                    SCRIPT_DIRECT_ID
+                                                ) {
+                                                    "No Worker · " +
+                                                        "Google egress"
+                                                } else {
+                                                    o.id
+                                                },
+                                                style = MaterialTheme
+                                                    .typography.bodySmall,
+                                                color = MaterialTheme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow =
+                                                    TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Outlined.Check,
+                                            contentDescription =
+                                                if (selected) {
+                                                    "Selected"
+                                                } else {
+                                                    null
+                                                },
+                                            modifier = Modifier.size(18.dp)
+                                                .alpha(
+                                                    if (selected) 1f else 0f,
+                                                ),
+                                            tint = MaterialTheme.colorScheme
+                                                .primary,
+                                        )
+                                    },
+                                    onClick = {
+                                        outboundId = o.id
+                                        menu = false
+                                    },
                                 )
                             }
                         }
@@ -720,12 +826,131 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
     }
 }
 
+/** Pinned built-in route: Apps Script fetches the target itself
+ *  (UrlFetchApp), bypassing the Worker. Selectable and testable, but
+ *  not editable/deletable, and excluded from Test all / Use fastest. */
+@Composable
+private fun ScriptDirectRow(
+    vm: GNetViewModel,
+    settings: GNetSettings,
+    test: OutboundTestResult?,
+) {
+    val isCurrent = settings.selectedOutboundId == SCRIPT_DIRECT_ID
+    AnimatedAppear {
+        Column(
+            Modifier.clickable {
+                vm.update { it.copy(selectedOutboundId = SCRIPT_DIRECT_ID) }
+            }.padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                IconCircle(Icons.Outlined.Public)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Apps Script direct",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "No Worker · Google egress · built-in",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                test?.let { result -> LatencyChip(result.ok, result.ms) }
+                if (isCurrent) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.Check, null,
+                            Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        SmallChip("Selected")
+                    }
+                }
+                var menu by remember { mutableStateOf(false) }
+                Box {
+                    IconButton(onClick = { menu = true }) {
+                        Icon(
+                            Icons.Outlined.MoreVert,
+                            "Apps Script direct options",
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menu,
+                        onDismissRequest = { menu = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Use") },
+                            onClick = {
+                                vm.update {
+                                    it.copy(
+                                        selectedOutboundId =
+                                            SCRIPT_DIRECT_ID,
+                                    )
+                                }
+                                menu = false
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Test") },
+                            onClick = {
+                                vm.testOutbound(SCRIPT_DIRECT_ID)
+                                menu = false
+                            },
+                        )
+                    }
+                }
+            }
+            test?.let { result ->
+                Text(
+                    if (result.ok) {
+                        "✓ reachable" +
+                            (result.status?.let { " · HTTP $it" } ?: "") +
+                            (result.ms?.let { " · $it ms" } ?: "")
+                    } else {
+                        "✗ ${result.error ?: "test failed"}" +
+                            (result.ms?.let { " · $it ms" } ?: "")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (result.ok) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 54.dp),
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun AddLocalOutbound(vm: GNetViewModel) {
     var show by remember { mutableStateOf(false) }
-    OutlinedButton(onClick = { show = true }, shape = PillShape, modifier = Modifier.fillMaxWidth()) {
-        Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.size(6.dp))
-        Text("Add local inline outbound (advanced)")
+    OutlinedButton(
+        onClick = { show = true },
+        shape = PillShape,
+        modifier = Modifier.fillMaxWidth().height(48.dp),
+    ) {
+        Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
+        Spacer(Modifier.size(6.dp))
+        Text(
+            "Add local inline outbound (advanced)",
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
     if (show) {
         var id by remember { mutableStateOf("") }
@@ -737,7 +962,8 @@ private fun AddLocalOutbound(vm: GNetViewModel) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         id, { id = it }, label = { Text("ID") },
-                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        singleLine = true, shape = FieldShape,
+                    modifier = Modifier.fillMaxWidth(),
                     )
                     OutlinedTextField(
                         inline, { inline = it },
@@ -745,6 +971,7 @@ private fun AddLocalOutbound(vm: GNetViewModel) {
                         supportingText = {
                             Text("Sent through Google — KV outbounds are preferred.")
                         },
+                        shape = FieldShape,
                         modifier = Modifier.fillMaxWidth(), minLines = 2,
                     )
                 }
@@ -829,6 +1056,7 @@ private fun OutboundFormDialog(
                             selected = type == t,
                             onClick = { type = t },
                             label = { Text(label, maxLines = 1) },
+                            shape = PillShape,
                         )
                     }
                 }
@@ -836,13 +1064,15 @@ private fun OutboundFormDialog(
                     id, { id = it },
                     label = { Text("ID") },
                     supportingText = { Text("Sent as `o` in relay envelopes.") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    singleLine = true, shape = FieldShape,
+                    modifier = Modifier.fillMaxWidth(),
                     enabled = existing == null || isDuplicate,
                 )
                 OutlinedTextField(
                     pasteLink, { pasteLink = it },
                     label = { Text("Paste link (vless://, socks5://, http://)") },
-                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                    singleLine = true, shape = FieldShape,
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedButton(
                     onClick = {
@@ -880,7 +1110,8 @@ private fun OutboundFormDialog(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedTextField(
                                 host, { host = it }, label = { Text("Host") },
-                                singleLine = true, modifier = Modifier.weight(2f),
+                                singleLine = true, shape = FieldShape,
+                                modifier = Modifier.weight(2f),
                             )
                             OutlinedTextField(
                                 port, { port = it.filter(Char::isDigit) },
@@ -888,13 +1119,15 @@ private fun OutboundFormDialog(
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Number,
                                 ),
+                                shape = FieldShape,
                                 modifier = Modifier.weight(1f),
                             )
                         }
                         OutlinedTextField(
                             username, { username = it },
                             label = { Text("Username (optional)") },
-                            singleLine = true, modifier = Modifier.fillMaxWidth(),
+                            singleLine = true, shape = FieldShape,
+                    modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             password, { password = it },
@@ -914,7 +1147,8 @@ private fun OutboundFormDialog(
                         OutlinedTextField(
                             url, { url = it },
                             label = { Text("WebSocket URL (wss://host/path)") },
-                            singleLine = true, modifier = Modifier.fillMaxWidth(),
+                            singleLine = true, shape = FieldShape,
+                    modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
                             uuid, { uuid = it },
@@ -925,7 +1159,8 @@ private fun OutboundFormDialog(
                                     else "UUID",
                                 )
                             },
-                            singleLine = true, modifier = Modifier.fillMaxWidth(),
+                            singleLine = true, shape = FieldShape,
+                    modifier = Modifier.fillMaxWidth(),
                         )
                     }
                     else -> Text(

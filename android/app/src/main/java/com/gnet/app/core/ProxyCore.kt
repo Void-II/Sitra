@@ -228,7 +228,14 @@ class ProxyCore(
         // 5228) is a long-lived binary protocol — terminating it with a
         // leaf cert and parsing HTTP breaks it. Same for any TLS on a
         // non-443 port. Raw-pipe the client's own TLS instead.
-        if (port != 443 || isGooglePushHost(host)) {
+        // Google-owned hosts also bypass MITM (googlePipe setting):
+        // Android apps don't trust user CAs, so terminating Google
+        // domains only produces CERTIFICATE_UNKNOWN alerts — and their
+        // SNI passes DPI directly, so piping to the pinned Google IP
+        // just works.
+        if (port != 443 || isGooglePushHost(host) ||
+            (settings.googlePipe && isGoogleHost(host))
+        ) {
             pipeRawTls(client, input, host, port)
             return
         }
@@ -268,7 +275,17 @@ class ProxyCore(
                 startHandshake()
             }
         } catch (e: Exception) {
-            LogStore.log("mitm", "TLS terminate failed for $host (${e.message}); raw pipe")
+            val msg = e.message ?: e.javaClass.simpleName
+            if ("CERTIFICATE_UNKNOWN" in msg || "certificate_unknown" in msg) {
+                LogStore.log(
+                    "mitm",
+                    "client rejected CA for $host (CA not trusted by " +
+                        "this app/browser — check Settings CA status)",
+                )
+            } else {
+                val short = msg.replace(Regex("\\s+"), " ").take(160)
+                LogStore.log("mitm", "TLS terminate failed for $host: $short")
+            }
             // Bytes may already be consumed by the failed handshake; a clean
             // fallback isn't possible on this connection. Close it — apps
             // that pin certs should bypass G-net or use upstream raw mode
@@ -320,42 +337,115 @@ class ProxyCore(
             h == "talk.google.com" || h.endsWith(".talk.google.com")
     }
 
+    /** Google-owned host (suffix match on a dot boundary). */
+    private fun isGoogleHost(host: String): Boolean {
+        val h = host.lowercase()
+        return GOOGLE_SUFFIXES.any { h == it || h.endsWith(".$it") }
+    }
+
+    /** RFC1918 / link-local IPv4 literal (e.g. TUN gateway 10.8.0.1). */
+    private fun isPrivateIp(host: String): Boolean {
+        val parts = host.split('.')
+        if (parts.size != 4) return false
+        val o = parts.map { it.toIntOrNull() ?: return false }
+        if (o.any { it !in 0..255 }) return false
+        return o[0] == 10 ||
+            (o[0] == 172 && o[1] in 16..31) ||
+            (o[0] == 192 && o[1] == 168) ||
+            (o[0] == 169 && o[1] == 254)
+    }
+
     /**
-     * Raw-pipe a TLS stream we must not terminate (mtalk / non-443).
-     * The ClientHello SNI is already the real host (e.g. mtalk.google.com,
-     * a Google domain DPI usually passes), so no SNI rewrite is possible
-     * or needed: connect to the pinned Google IP for Google hosts (DNS
-     * may be poisoned), else resolve the host; upstream SOCKS if set.
+     * Raw-pipe a TLS stream we must not terminate (Google hosts, mtalk,
+     * non-443). The ClientHello SNI is already the real host (a Google
+     * domain DPI usually passes), so no SNI rewrite is possible or
+     * needed: connect to the pinned Google IP for Google hosts (DNS may
+     * be poisoned), else resolve the host; upstream SOCKS if set.
+     *
+     * Connect candidates are tried in order, 6s each when there is more
+     * than one, first success wins:
+     *  - push (mtalk): googleIp:5228, googleIp:443 (many networks block
+     *    5228 but Google also serves push on 443), resolved host:5228.
+     *    If all fail, push needs an upstream SOCKS5/VLESS tunnel
+     *    (phase 2) — logged as such.
+     *  - DoT (port 853) to a private IP (TUN gateway leak): redirect to
+     *    googleIp:853, then 8.8.8.8:853.
+     *  - Google hosts: googleIp:port, then resolved host:port.
+     *  - other private-IP targets: fail fast instead of hanging.
      */
     private fun pipeRawTls(
         client: Socket, input: BufferedInputStream, host: String, port: Int,
     ) {
-        val upstreamSpec = settings.upstreamSocks.trim()
-        val remote: Socket = try {
-            if (upstreamSpec.isNotEmpty()) {
-                val (uh, up) = parseHostPort(upstreamSpec, 1080)
-                socks5Connect(uh, up, host, port)
-            } else {
-                val h = host.lowercase()
-                val dest = if (
-                    isGooglePushHost(h) || h.endsWith(".google.com") ||
-                    h.endsWith(".googleapis.com") || h.endsWith(".gstatic.com")
-                ) settings.googleIp else host
-                Socket().apply {
-                    connect(InetSocketAddress(dest, port), 15_000)
-                    tcpNoDelay = true
-                }
-            }
-        } catch (e: Exception) {
-            LogStore.log("raw", "TLS pipe $host:$port failed: ${e.message}")
-            StatsStore.onError("TLS pipe $host:$port: ${e.message}")
+        // Private-IP targets are almost always TUN-gateway leaks; there
+        // is nothing reachable there. Fail fast (DoT is redirected).
+        if (isPrivateIp(host) && port != 853) {
+            LogStore.log(
+                "raw",
+                "TLS pipe $host:$port refused: private IP target " +
+                    "(TUN gateway leak?)",
+            )
+            StatsStore.onError("TLS pipe $host:$port: private IP")
             return
         }
-        LogStore.log(
-            "raw", "TLS pipe (no MITM) $host:$port via " +
-                if (upstreamSpec.isNotEmpty()) "upstream $upstreamSpec"
-                else "direct/IP-pinned",
-        )
+        val upstreamSpec = settings.upstreamSocks.trim()
+        var via = ""
+        val remote: Socket? = if (upstreamSpec.isNotEmpty()) {
+            val (uh, up) = parseHostPort(upstreamSpec, 1080)
+            via = "upstream $upstreamSpec"
+            runCatching { socks5Connect(uh, up, host, port) }
+                .onFailure {
+                    LogStore.log(
+                        "raw", "TLS pipe $host:$port via $via failed: ${it.message}",
+                    )
+                }
+                .getOrNull()
+        } else {
+            val candidates: List<Pair<String, Int>> = when {
+                isGooglePushHost(host) -> listOf(
+                    settings.googleIp to 5228,
+                    settings.googleIp to 443,
+                    host to 5228,
+                )
+                port == 853 && isPrivateIp(host) -> listOf(
+                    settings.googleIp to 853,
+                    "8.8.8.8" to 853,
+                )
+                isGoogleHost(host) -> listOf(
+                    settings.googleIp to port,
+                    host to port,
+                )
+                else -> listOf(host to port)
+            }.distinct()
+            val timeoutMs = if (candidates.size > 1) 6_000 else 15_000
+            var connected: Socket? = null
+            for ((dest, destPort) in candidates) {
+                try {
+                    connected = Socket().apply {
+                        connect(InetSocketAddress(dest, destPort), timeoutMs)
+                        tcpNoDelay = true
+                    }
+                    via = "$dest:$destPort"
+                    break
+                } catch (e: Exception) {
+                    LogStore.log(
+                        "raw",
+                        "TLS pipe $host:$port: connect $dest:$destPort " +
+                            "failed (${e.message})",
+                    )
+                }
+            }
+            connected
+        }
+        if (remote == null) {
+            val hint = if (isGooglePushHost(host)) {
+                " — push unreachable directly; it needs an upstream " +
+                    "SOCKS5/VLESS tunnel (phase 2)"
+            } else ""
+            LogStore.log("raw", "TLS pipe $host:$port failed: all candidates$hint")
+            StatsStore.onError("TLS pipe $host:$port failed")
+            return
+        }
+        LogStore.log("raw", "TLS pipe (no MITM) $host:$port via $via")
         pipeBothWays(client, remote, clientInput = input)
     }
 
@@ -611,6 +701,14 @@ class ProxyCore(
     }
 
     companion object {
+        /** Google-owned suffixes piped without MITM (googlePipe). */
+        private val GOOGLE_SUFFIXES = listOf(
+            "google.com", "googleapis.com", "gstatic.com",
+            "googleusercontent.com", "youtube.com", "ytimg.com",
+            "googlevideo.com", "ggpht.com", "google.dev",
+            "withgoogle.com", "android.com",
+        )
+
         fun readFully(input: InputStream, buf: ByteArray): Boolean {
             var off = 0
             while (off < buf.size) {

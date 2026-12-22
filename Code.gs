@@ -23,7 +23,9 @@
  *   3. Deploy this script as a Web App: Execute as "Me", access "Anyone".
  *   4. Put the Deployment ID + AUTH_KEY into the G-net client.
  *
- * SCRIPT-ONLY MODE (no Worker): leave WORKER_URL empty (or as the
+ * DIRECT ITEMS: an item with d:1 is fetched by this script directly
+ * ("Apps Script direct" outbound), bypassing the Worker even when
+ * WORKER_URL is set. SCRIPT-ONLY MODE (no Worker): leave WORKER_URL empty (or as the
  * CHANGE_ME placeholder) and this script fetches targets directly with
  * UrlFetchApp. Egress is Google's datacenter IPs, there is NO outbound
  * selection (o is ignored — no proxy/VLESS), outbound management ops
@@ -193,6 +195,23 @@ function handleBatch_(items) {
  *  mode); always returns an array of chunk.length. */
 function forwardChunk_(chunk) {
   if (!hasWorker_()) return chunk.map(fetchDirect_);
+  // Items flagged d:1 ("Apps Script direct" outbound) are fetched by the
+  // script itself even when a Worker is configured; the rest go to the
+  // Worker. Mixed batches keep their order.
+  if (chunk.some(function (it) { return it.d; })) {
+    var directIdx = [], workerIdx = [], workerItems = [];
+    chunk.forEach(function (it, i) {
+      if (it.d) directIdx.push(i);
+      else { workerIdx.push(i); workerItems.push(it); }
+    });
+    var out = new Array(chunk.length);
+    directIdx.forEach(function (i) { out[i] = fetchDirect_(chunk[i]); });
+    if (workerItems.length) {
+      var wres = forwardChunk_(workerItems);
+      workerIdx.forEach(function (idx, j) { out[idx] = wres[j]; });
+    }
+    return out;
+  }
   try {
     var resp = UrlFetchApp.fetch(WORKER_URL, {
       method: 'post',
@@ -324,6 +343,7 @@ function sanitizeItem_(item) {
   if (typeof item.b === 'string' && item.b) clean.b = item.b;
   // Outbound selection passes through untouched: an id string resolved by
   // the Worker, or an inline object (see the warning in worker.js).
+  if (item.d === 1 || item.d === true) clean.d = 1;
   if (typeof item.o === 'string' && item.o) clean.o = item.o;
   else if (item.o && typeof item.o === 'object') clean.o = item.o;
   return clean;

@@ -126,6 +126,39 @@ test('HTTP request builder: absolute-URI for http-proxy', () => {
     new URL('http://example.com/x'));
   const req = new TextDecoder().decode(h.buildHttpRequest(norm, true));
   assert.match(req, /^GET http:\/\/example\.com\/x HTTP\/1\.1\r\n/);
+  assert.doesNotMatch(req, /Proxy-Authorization/);
+});
+
+test('HTTP request builder: Proxy-Authorization on absolute-URI (407 fix)', () => {
+  // Authenticated http-proxy + http:// target (the probe URL shape):
+  // without this header the proxy answers 407.
+  const norm = h.normalizeItem({ u: 'http://example.com/x' },
+    new URL('http://example.com/x'));
+  const auth = h.proxyAuthValue(
+    { type: 'http-proxy', username: 'user', password: 'pass' });
+  assert.equal(auth, 'Basic ' + Buffer.from('user:pass').toString('base64'));
+  const req = new TextDecoder().decode(h.buildHttpRequest(norm, true, auth));
+  assert.match(req, /^GET http:\/\/example\.com\/x HTTP\/1\.1\r\n/);
+  assert.match(req, new RegExp(
+    '\\r\\nProxy-Authorization: Basic ' +
+    Buffer.from('user:pass').toString('base64') + '\\r\\n'));
+  // No username -> no header value.
+  assert.equal(h.proxyAuthValue({ type: 'http-proxy' }), null);
+});
+
+test('collectWsBytes: captures close code/reason', async () => {
+  const listeners = {};
+  const ws = {
+    addEventListener: (name, fn) => { listeners[name] = fn; },
+  };
+  const promise = h.collectWsBytes(ws, () => false);
+  listeners.message({ data: new Uint8Array([1, 2]).buffer });
+  listeners.close({ code: 1008, reason: 'bad uuid' });
+  const r = await promise;
+  assert.deepEqual([...r.bytes], [1, 2]);
+  assert.equal(r.closeCode, 1008);
+  assert.equal(r.closeReason, 'bad uuid');
+  assert.equal(r.timedOut, false);
 });
 
 test('base64 roundtrip incl. binary + large', () => {

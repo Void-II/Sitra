@@ -5,6 +5,11 @@ import org.json.JSONObject
 
 enum class Mode { APPS_SCRIPT, DIRECT }
 
+/** Built-in pseudo-outbound: Apps Script fetches the target itself
+ *  (UrlFetchApp), bypassing the Worker. Envelope flag `d:1`. */
+const val SCRIPT_DIRECT_ID = "script-direct"
+val SCRIPT_DIRECT_OUTBOUND = Outbound(SCRIPT_DIRECT_ID, "Apps Script direct")
+
 /** An outbound as known by the app. Definitions (proxy/VLESS credentials)
  *  live in the Cloudflare Worker; the app normally stores only id + label
  *  and sends the id as envelope field `o`. [inlineJson] is the advanced
@@ -102,7 +107,10 @@ data class GNetSettings(
     val parallelRelay: Boolean = false,
     val cacheEnabled: Boolean = true,
     val vpnMode: Boolean = true,
-    val outbounds: List<Outbound> = listOf(Outbound("direct", "Direct (Worker fetch)")),
+    val outbounds: List<Outbound> = listOf(
+        Outbound("direct", "Direct (Worker fetch)"),
+        Outbound(SCRIPT_DIRECT_ID, "Apps Script direct"),
+    ),
     val selectedOutboundId: String = "direct",
     val domainRules: List<DomainRule> = emptyList(),
     val frontingGroups: List<FrontingGroup> = DEFAULT_FRONTING_GROUPS,
@@ -120,6 +128,10 @@ data class GNetSettings(
     val scriptLabels: Map<String, String> = emptyMap(),
     /** Start the proxy/VPN automatically when the app opens. */
     val autoConnect: Boolean = false,
+    /** Google-owned hosts bypass MITM and raw-pipe to the pinned Google
+     *  IP. Android apps don't trust user CAs, so MITMing Google domains
+     *  only breaks them; their SNI passes DPI directly anyway. */
+    val googlePipe: Boolean = true,
 ) {
     /** Display name for a deployment: custom label or "Account NN". */
     fun scriptLabel(id: String, index: Int): String =
@@ -129,8 +141,24 @@ data class GNetSettings(
     fun outboundFor(host: String): Outbound {
         val rule = domainRules.firstOrNull { it.matches(host) }
         val id = rule?.outboundId ?: selectedOutboundId
+        if (id == SCRIPT_DIRECT_ID) return SCRIPT_DIRECT_OUTBOUND
         return outbounds.firstOrNull { it.id == id }
             ?: Outbound(id, id)
+    }
+
+    /** Display label for any outbound id, incl. the built-in pseudo one. */
+    fun outboundLabel(id: String): String =
+        if (id == SCRIPT_DIRECT_ID) "Apps Script direct"
+        else outbounds.firstOrNull { it.id == id }?.label ?: id
+
+    /** Selector list: synced outbounds with script-direct always present. */
+    fun selectorOutbounds(): List<Outbound> {
+        val base = outbounds.filter { it.id != SCRIPT_DIRECT_ID }
+        val directIdx = base.indexOfFirst { it.id == "direct" }
+        val insertAt = if (directIdx >= 0) directIdx + 1 else 0
+        return base.toMutableList().apply {
+            add(insertAt, SCRIPT_DIRECT_OUTBOUND)
+        }
     }
 
     fun frontingGroupFor(host: String): FrontingGroup? =
@@ -155,6 +183,7 @@ data class GNetSettings(
         put("manageViaScript", manageViaScript)
         darkMode?.let { put("darkMode", it) }
         put("autoConnect", autoConnect)
+        put("googlePipe", googlePipe)
         put("scriptLabels", JSONObject().apply {
             scriptLabels.forEach { (k, v) -> put(k, v) }
         })
@@ -242,6 +271,7 @@ data class GNetSettings(
                 darkMode = if (json.has("darkMode") && !json.isNull("darkMode"))
                     json.optBoolean("darkMode") else null,
                 autoConnect = json.optBoolean("autoConnect", false),
+                googlePipe = json.optBoolean("googlePipe", true),
                 scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
                     obj.keys().asSequence()
                         .map { it to obj.optString(it) }

@@ -5,7 +5,20 @@ import android.net.Uri
 import android.net.VpnService
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -20,7 +33,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -50,6 +65,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -70,6 +86,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -81,10 +98,11 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.Mode
+import com.gnet.app.data.SCRIPT_DIRECT_ID
 import com.gnet.app.data.Stats
 import com.gnet.app.data.StatsStore
 import com.gnet.app.service.ProxyService
@@ -155,12 +173,33 @@ fun GNetRoot(vm: GNetViewModel) {
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
-            when (tab) {
-                Tab.VPN -> VpnScreen(vm, settings, stats) { tab = Tab.SETTINGS }
-                Tab.SCRIPT -> ScriptsScreen(vm, settings, stats)
-                Tab.OUTBOUNDS -> OutboundsScreen(vm, settings)
-                Tab.LOGS -> LogsScreen()
-                Tab.SETTINGS -> SettingsScreen(vm, settings)
+            // Directional fade+slide between tabs (slide direction
+            // follows the bottom-nav order).
+            AnimatedContent(
+                targetState = tab,
+                transitionSpec = {
+                    val forward = targetState.ordinal > initialState.ordinal
+                    val direction = if (forward) 1 else -1
+                    (fadeIn(tween(durationMillis = 260)) +
+                        slideInHorizontally(tween(durationMillis = 260)) {
+                            direction * it / 6
+                        }) togetherWith
+                        (fadeOut(tween(durationMillis = 200)) +
+                            slideOutHorizontally(tween(durationMillis = 200)) {
+                                -direction * it / 6
+                            })
+                },
+                label = "tabTransition",
+            ) { current ->
+                when (current) {
+                    Tab.VPN -> VpnScreen(vm, settings, stats) {
+                        tab = Tab.SETTINGS
+                    }
+                    Tab.SCRIPT -> ScriptsScreen(vm, settings, stats)
+                    Tab.OUTBOUNDS -> OutboundsScreen(vm, settings)
+                    Tab.LOGS -> LogsScreen()
+                    Tab.SETTINGS -> SettingsScreen(vm, settings)
+                }
             }
         }
     }
@@ -196,13 +235,21 @@ private fun RelayTopBar(vpnMode: Boolean) {
                 shape = PillShape,
                 color = MaterialTheme.colorScheme.surfaceVariant,
             ) {
-                Text(
-                    if (vpnMode) "VPN mode" else "Proxy mode",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                )
+                Crossfade(
+                    targetState = vpnMode,
+                    animationSpec = tween(durationMillis = 250),
+                    label = "modeChip",
+                ) { vpn ->
+                    Text(
+                        if (vpn) "VPN mode" else "Proxy mode",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp, vertical = 6.dp,
+                        ),
+                    )
+                }
             }
         }
     }
@@ -263,18 +310,6 @@ private fun VpnScreen(
         null
     }
 
-    // Subtle pulse on the shield badge while connected.
-    val pulse = rememberInfiniteTransition(label = "heroPulse")
-    val pulseScale by pulse.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.12f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 1100),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "heroPulseScale",
-    )
-
     val vpnPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -308,7 +343,7 @@ private fun VpnScreen(
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         PageHeader("VPN", "Manage and test your connection.")
 
@@ -323,7 +358,7 @@ private fun VpnScreen(
         ) {
             // Decorative concentric rings, top-right.
             Canvas(Modifier.fillMaxWidth().height(210.dp)) {
-                val center = Offset(size.width - 52.dp.toPx(), 62.dp.toPx())
+                val center = Offset(size.width - 52.dp.toPx(), 52.dp.toPx())
                 listOf(44.dp, 72.dp, 100.dp).forEach { radius ->
                     drawCircle(
                         color = Color.White.copy(alpha = 0.14f),
@@ -343,29 +378,25 @@ private fun VpnScreen(
                         connected = stats.running,
                     )
                     Spacer(Modifier.weight(1f))
-                    Box(
-                        Modifier.size(52.dp)
-                            .scale(if (stats.running) pulseScale else 1f)
-                            .clip(CircleShape)
-                            .background(Color.White.copy(alpha = 0.14f)),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Icon(
-                            Icons.Outlined.Shield, null, Modifier.size(28.dp),
-                            tint = HeroButtonContainer,
-                        )
-                    }
+                    HeroShield(running = stats.running)
                 }
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    if (stats.running) "Connected" else "Not connected",
-                    color = Color.White,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Spacer(Modifier.height(12.dp))
+                Crossfade(
+                    targetState = stats.running,
+                    animationSpec = tween(durationMillis = 300),
+                    label = "heroStatus",
+                ) { running ->
+                    Text(
+                        if (running) "Connected" else "Not connected",
+                        color = Color.White,
+                        style = MaterialTheme.typography.headlineMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    when {
+                Crossfade(
+                    targetState = when {
                         stats.running && stats.vpnActive ->
                             "VPN active · all apps routed"
                         stats.running ->
@@ -375,13 +406,28 @@ private fun VpnScreen(
                             "Connect to start your VPN session."
                         else -> "Connect to start the local proxy."
                     },
-                    color = Color.White.copy(alpha = 0.75f),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                    animationSpec = tween(durationMillis = 300),
+                    label = "heroSubtitle",
+                ) { subtitle ->
+                    Text(
+                        subtitle,
+                        color = Color.White.copy(alpha = 0.75f),
+                        style = MaterialTheme.typography.bodyMedium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 val relayLatency = probeResults
                     .firstOrNull { it.target == "relay" && it.ok }
-                if (sessionText != null || relayLatency != null) {
-                    Spacer(Modifier.height(10.dp))
+                AnimatedVisibility(
+                    visible = sessionText != null || relayLatency != null,
+                    enter = fadeIn(tween(durationMillis = 250)) +
+                        expandVertically(tween(durationMillis = 250)),
+                    exit = fadeOut(tween(durationMillis = 180)) +
+                        shrinkVertically(tween(durationMillis = 180)),
+                ) {
+                    Column {
+                    Spacer(Modifier.height(12.dp))
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -395,8 +441,8 @@ private fun VpnScreen(
                                     "⏱ $sessionText · ↓ ${formatBytes(downRate)}/s" +
                                         " ↑ ${formatBytes(upRate)}/s",
                                     color = Color.White,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
                                     modifier = Modifier.padding(
                                         horizontal = 10.dp, vertical = 4.dp,
                                     ),
@@ -411,8 +457,8 @@ private fun VpnScreen(
                                 Text(
                                     "Relay ${relayLatency.latencyMs} ms",
                                     color = HeroButtonContainer,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    fontWeight = FontWeight.SemiBold,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    maxLines = 1,
                                     modifier = Modifier.padding(
                                         horizontal = 10.dp, vertical = 4.dp,
                                     ),
@@ -420,10 +466,13 @@ private fun VpnScreen(
                             }
                         }
                     }
+                    }
                 }
-                Spacer(Modifier.height(18.dp))
+                Spacer(Modifier.height(16.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    val (connectSource, connectScale) = rememberPressScale()
                     Button(
+                        interactionSource = connectSource,
                         onClick = {
                             haptics.performHapticFeedback(
                                 HapticFeedbackType.LongPress,
@@ -443,7 +492,7 @@ private fun VpnScreen(
                             containerColor = HeroButtonContainer,
                             contentColor = HeroButtonContent,
                         ),
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).height(48.dp).then(connectScale),
                     ) {
                         Icon(
                             Icons.Outlined.PowerSettingsNew, null,
@@ -455,7 +504,9 @@ private fun VpnScreen(
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
+                    val (testSource, testScale) = rememberPressScale()
                     OutlinedButton(
+                        interactionSource = testSource,
                         onClick = { vm.testRelay() },
                         enabled = busy == null,
                         shape = PillShape,
@@ -464,7 +515,8 @@ private fun VpnScreen(
                             contentColor = Color.White,
                             disabledContentColor = Color.White.copy(alpha = 0.5f),
                         ),
-                        modifier = Modifier.weight(1f).height(48.dp),
+                        modifier = Modifier.weight(1f).height(48.dp)
+                            .then(testScale),
                     ) {
                         if (busy != null) {
                             CircularProgressIndicator(
@@ -483,36 +535,53 @@ private fun VpnScreen(
             }
         }
 
-        stats.lastError?.let {
+        AnimatedVisibility(
+            visible = stats.lastError != null,
+            enter = fadeIn(tween(durationMillis = 250)) +
+                expandVertically(tween(durationMillis = 250)),
+            exit = fadeOut(tween(durationMillis = 180)) +
+                shrinkVertically(tween(durationMillis = 180)),
+        ) {
             Text(
-                it, style = MaterialTheme.typography.bodySmall,
+                stats.lastError ?: "",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
         }
-        if (busy != null) {
+        AnimatedVisibility(
+            visible = busy != null,
+            enter = fadeIn(tween(durationMillis = 250)) +
+                expandVertically(tween(durationMillis = 250)),
+            exit = fadeOut(tween(durationMillis = 180)) +
+                shrinkVertically(tween(durationMillis = 180)),
+        ) {
             Text(
-                busy!!, style = MaterialTheme.typography.bodySmall,
+                busy ?: "",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
         // SNI test.
-        Button(
+        val (sniSource, sniScale) = rememberPressScale()
+        FilledTonalButton(
+            interactionSource = sniSource,
             onClick = { showSniTest = true },
             shape = PillShape,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-            ),
-            modifier = Modifier.fillMaxWidth().height(48.dp),
+            modifier = Modifier.fillMaxWidth().height(48.dp).then(sniScale),
         ) {
             Icon(Icons.Outlined.Timeline, null, Modifier.size(18.dp))
             Spacer(Modifier.size(8.dp))
             Text("SNI test", fontWeight = FontWeight.SemiBold)
         }
 
-        if (settings.mode == Mode.APPS_SCRIPT &&
-            (settings.scriptIds.isEmpty() || settings.authKey.isBlank())
+        AnimatedVisibility(
+            visible = settings.mode == Mode.APPS_SCRIPT &&
+                (settings.scriptIds.isEmpty() || settings.authKey.isBlank()),
+            enter = fadeIn(tween(durationMillis = 250)) +
+                expandVertically(tween(durationMillis = 250)),
+            exit = fadeOut(tween(durationMillis = 180)) +
+                shrinkVertically(tween(durationMillis = 180)),
         ) {
             Card(
                 colors = CardDefaults.cardColors(
@@ -532,7 +601,13 @@ private fun VpnScreen(
 
         // CA trust warning: without it Chrome rejects every MITM cert
         // and only plain HTTP works.
-        if (caInstalled == false) {
+        AnimatedVisibility(
+            visible = caInstalled == false,
+            enter = fadeIn(tween(durationMillis = 250)) +
+                expandVertically(tween(durationMillis = 250)),
+            exit = fadeOut(tween(durationMillis = 180)) +
+                shrinkVertically(tween(durationMillis = 180)),
+        ) {
             Card(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.errorContainer,
@@ -563,14 +638,28 @@ private fun VpnScreen(
             FilterChip(
                 selected = settings.mode == Mode.APPS_SCRIPT,
                 onClick = { vm.update { it.copy(mode = Mode.APPS_SCRIPT) } },
-                label = { Text("Apps Script relay") },
-                leadingIcon = { Icon(Icons.Outlined.Cloud, null, Modifier.size(18.dp)) },
+                label = { Text("Apps Script relay", maxLines = 1) },
+                leadingIcon = {
+                    Icon(
+                        if (settings.mode == Mode.APPS_SCRIPT) {
+                            Icons.Outlined.Check
+                        } else {
+                            Icons.Outlined.Cloud
+                        },
+                        null, Modifier.size(18.dp),
+                    )
+                },
                 shape = PillShape,
             )
             FilterChip(
                 selected = settings.mode == Mode.DIRECT,
                 onClick = { vm.update { it.copy(mode = Mode.DIRECT) } },
-                label = { Text("Direct fronting") },
+                label = { Text("Direct fronting", maxLines = 1) },
+                leadingIcon = if (settings.mode == Mode.DIRECT) {
+                    { Icon(Icons.Outlined.Check, null, Modifier.size(18.dp)) }
+                } else {
+                    null
+                },
                 shape = PillShape,
             )
         }
@@ -579,23 +668,61 @@ private fun VpnScreen(
         SectionLabel("Routing")
         var outboundMenu by remember { mutableStateOf(false) }
         Box {
-            val current = settings.outbounds
-                .firstOrNull { it.id == settings.selectedOutboundId }
             SelectorField(
                 icon = Icons.Outlined.SwapHoriz,
                 label = "Outbound",
-                value = current?.label ?: settings.selectedOutboundId,
+                value = settings.outboundLabel(settings.selectedOutboundId),
                 onClick = { outboundMenu = true },
             )
             DropdownMenu(
                 expanded = outboundMenu,
                 onDismissRequest = { outboundMenu = false },
             ) {
-                settings.outbounds.forEach { outbound ->
+                // selectorOutbounds() pins the built-in Apps Script
+                // direct route right after "direct".
+                settings.selectorOutbounds().forEach { outbound ->
+                    val selected =
+                        outbound.id == settings.selectedOutboundId
                     DropdownMenuItem(
-                        text = { Text("${outbound.label}  (${outbound.id})") },
+                        text = {
+                            Column {
+                                Text(
+                                    settings.outboundLabel(outbound.id),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                Text(
+                                    if (outbound.id == SCRIPT_DIRECT_ID) {
+                                        "No Worker · Google egress"
+                                    } else {
+                                        outbound.id
+                                    },
+                                    style = MaterialTheme.typography
+                                        .bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Outlined.Check,
+                                contentDescription = if (selected) {
+                                    "Selected"
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier.size(18.dp)
+                                    .alpha(if (selected) 1f else 0f),
+                                tint = MaterialTheme.colorScheme.primary,
+                            )
+                        },
                         onClick = {
-                            vm.update { it.copy(selectedOutboundId = outbound.id) }
+                            vm.update {
+                                it.copy(selectedOutboundId = outbound.id)
+                            }
                             outboundMenu = false
                         },
                     )
@@ -629,6 +756,21 @@ private fun VpnScreen(
                                     if (id.length > 18) {
                                         id.take(10) + "…" + id.takeLast(6)
                                     } else id,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Outlined.Check,
+                                contentDescription = if (index == 0) {
+                                    "Selected"
+                                } else {
+                                    null
+                                },
+                                modifier = Modifier.size(18.dp)
+                                    .alpha(if (index == 0) 1f else 0f),
+                                tint = MaterialTheme.colorScheme.primary,
                             )
                         },
                         onClick = {
@@ -660,10 +802,20 @@ private fun VpnScreen(
                 onDismissRequest = { sniMenu = false },
             ) {
                 DropdownMenuItem(
-                    text = {
-                        Text(
-                            (if (settings.selectedSni.isBlank()) "✓ " else "") +
-                                "Rotate all (auto)",
+                    text = { Text("Rotate all (auto)", maxLines = 1) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Outlined.Check,
+                            contentDescription =
+                                if (settings.selectedSni.isBlank()) {
+                                    "Selected"
+                                } else {
+                                    null
+                                },
+                            modifier = Modifier.size(18.dp).alpha(
+                                if (settings.selectedSni.isBlank()) 1f else 0f,
+                            ),
+                            tint = MaterialTheme.colorScheme.primary,
                         )
                     },
                     onClick = {
@@ -676,13 +828,33 @@ private fun VpnScreen(
                     DropdownMenuItem(
                         text = {
                             Text(
-                                (if (settings.selectedSni == domain) "✓ "
-                                 else "") + domain +
+                                domain +
                                     if (result != null) {
                                         if (result.ok) {
                                             "  ·  ${result.latencyMs} ms"
                                         } else "  ·  failed"
                                     } else "",
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Outlined.Check,
+                                contentDescription =
+                                    if (settings.selectedSni == domain) {
+                                        "Selected"
+                                    } else {
+                                        null
+                                    },
+                                modifier = Modifier.size(18.dp).alpha(
+                                    if (settings.selectedSni == domain) {
+                                        1f
+                                    } else {
+                                        0f
+                                    },
+                                ),
+                                tint = MaterialTheme.colorScheme.primary,
                             )
                         },
                         onClick = {
@@ -766,10 +938,14 @@ private fun VpnScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    settings.sniPool.forEach { domain ->
+                    settings.sniPool.forEachIndexed { index, domain ->
                         val result = sniResults[cleanSniDomain(domain)]
+                        AnimatedAppear(
+                            delayMillis = (index * 25).coerceAtMost(200),
+                        ) {
                         Row(
                             Modifier.fillMaxWidth()
+                                .heightIn(min = 48.dp)
                                 .clickable {
                                     vm.update {
                                         it.copy(selectedSni = domain)
@@ -791,6 +967,8 @@ private fun VpnScreen(
                                     domain,
                                     style = MaterialTheme.typography.bodyMedium,
                                     fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 if (result != null) {
                                     Text(
@@ -798,6 +976,8 @@ private fun VpnScreen(
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme
                                             .onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
@@ -813,6 +993,7 @@ private fun VpnScreen(
                                     Modifier.size(16.dp),
                                 )
                             }
+                        }
                         }
                     }
                     Button(
@@ -844,16 +1025,81 @@ private fun VpnScreen(
     }
 }
 
+/** Shield badge on the navy hero. Springs larger on connect; while
+ *  connected, two rings expand and fade out from it. The infinite
+ *  transition only exists while running, so idle/disconnected costs
+ *  no animation frames. */
+@Composable
+private fun HeroShield(running: Boolean) {
+    val badgeScale by animateFloatAsState(
+        targetValue = if (running) 1.08f else 1f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = Spring.StiffnessLow,
+        ),
+        label = "heroShieldScale",
+    )
+    Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
+        if (running) {
+            val rings = rememberInfiniteTransition(label = "heroRings")
+            val progress by rings.animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(durationMillis = 1800),
+                    repeatMode = RepeatMode.Restart,
+                ),
+                label = "heroRingProgress",
+            )
+            listOf(progress, (progress + 0.5f) % 1f).forEach { phase ->
+                Box(
+                    Modifier.size(52.dp)
+                        .scale(1f + phase * 0.42f)
+                        .border(
+                            width = 1.dp,
+                            color = Color.White.copy(
+                                alpha = (1f - phase) * 0.35f,
+                            ),
+                            shape = CircleShape,
+                        ),
+                )
+            }
+        }
+        Box(
+            Modifier.size(52.dp)
+                .scale(badgeScale)
+                .clip(CircleShape)
+                .background(Color.White.copy(alpha = 0.14f)),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                Icons.Outlined.Shield,
+                contentDescription = if (running) {
+                    "Connected"
+                } else {
+                    "Not connected"
+                },
+                modifier = Modifier.size(28.dp),
+                tint = HeroButtonContainer,
+            )
+        }
+    }
+}
+
 @Composable
 private fun StatCell(label: String, value: String, modifier: Modifier = Modifier) {
     Column(modifier) {
         Text(
             value, style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         Text(
             label, style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
