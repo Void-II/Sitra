@@ -1,10 +1,17 @@
 package com.gnet.app.ui
 
 import android.app.Activity
+import android.net.Uri
 import android.net.VpnService
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,34 +22,45 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Cloud
-import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.List
-import androidx.compose.material.icons.filled.PowerSettingsNew
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.outlined.Article
+import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Shield
+import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.outlined.Timeline
+import androidx.compose.material.icons.outlined.Upload
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -50,128 +68,203 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.Mode
 import com.gnet.app.data.Stats
 import com.gnet.app.data.StatsStore
 import com.gnet.app.service.ProxyService
+import kotlinx.coroutines.delay
 
-enum class Tab(val label: String) {
-    HOME("Home"), OUTBOUNDS("Outbounds"), SCRIPTS("Scripts"),
-    SETTINGS("Settings"), LOGS("Logs"),
+enum class Tab(val label: String, val icon: ImageVector) {
+    VPN("VPN", Icons.Outlined.Shield),
+    SCRIPT("Script", Icons.Outlined.Code),
+    OUTBOUNDS("Outbounds", Icons.Outlined.SwapHoriz),
+    LOGS("Logs", Icons.Outlined.Article),
+    SETTINGS("Settings", Icons.Outlined.Settings),
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun GNetRoot(vm: GNetViewModel) {
-    var tab by remember { mutableStateOf(Tab.HOME) }
+    var tab by remember { mutableStateOf(Tab.VPN) }
     val settings by vm.settings.collectAsState()
     val stats by StatsStore.stats.collectAsState()
+    val context = LocalContext.current
+
+    val autoVpnPermission = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            ProxyService.start(context)
+        }
+    }
+    // Auto-connect once per app start (settings load asynchronously, so
+    // key on autoConnect flipping true; the flag prevents loops).
+    var autoConnectTried by remember { mutableStateOf(false) }
+    LaunchedEffect(settings.autoConnect, stats.running) {
+        if (settings.autoConnect && !autoConnectTried && !stats.running) {
+            autoConnectTried = true
+            if (settings.vpnMode) {
+                val intent = VpnService.prepare(context)
+                if (intent != null) autoVpnPermission.launch(intent)
+                else ProxyService.start(context)
+            } else {
+                ProxyService.start(context)
+            }
+        }
+    }
 
     Scaffold(
-        topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CloudLogo(Modifier.size(28.dp))
-                        Spacer(Modifier.size(8.dp))
-                        Text("G-net", fontWeight = FontWeight.Bold)
-                    }
-                },
-            )
-        },
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = { RelayTopBar(vpnMode = settings.vpnMode) },
         bottomBar = {
-            NavigationBar {
-                NavigationBarItem(
-                    selected = tab == Tab.HOME,
-                    onClick = { tab = Tab.HOME },
-                    icon = { Icon(Icons.Filled.Home, null) },
-                    label = { Text("Home") },
-                )
-                NavigationBarItem(
-                    selected = tab == Tab.OUTBOUNDS,
-                    onClick = { tab = Tab.OUTBOUNDS },
-                    icon = { Icon(Icons.Filled.SwapHoriz, null) },
-                    label = { Text("Outbounds") },
-                )
-                NavigationBarItem(
-                    selected = tab == Tab.SCRIPTS,
-                    onClick = { tab = Tab.SCRIPTS },
-                    icon = { Icon(Icons.Filled.Description, null) },
-                    label = { Text("Scripts") },
-                )
-                NavigationBarItem(
-                    selected = tab == Tab.SETTINGS,
-                    onClick = { tab = Tab.SETTINGS },
-                    icon = { Icon(Icons.Filled.Settings, null) },
-                    label = { Text("Settings") },
-                )
-                NavigationBarItem(
-                    selected = tab == Tab.LOGS,
-                    onClick = { tab = Tab.LOGS },
-                    icon = { Icon(Icons.Filled.List, null) },
-                    label = { Text("Logs") },
-                )
+            NavigationBar(
+                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                tonalElevation = 0.dp,
+            ) {
+                Tab.values().forEach { item ->
+                    NavigationBarItem(
+                        selected = tab == item,
+                        onClick = { tab = item },
+                        icon = { Icon(item.icon, null) },
+                        label = { Text(item.label) },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = MaterialTheme.colorScheme.onSurface,
+                            selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                        ),
+                    )
+                }
             }
         },
     ) { padding ->
         Box(Modifier.padding(padding).fillMaxSize()) {
             when (tab) {
-                Tab.HOME -> HomeScreen(vm, settings, stats)
+                Tab.VPN -> VpnScreen(vm, settings, stats)
+                Tab.SCRIPT -> ScriptsScreen(vm, settings, stats)
                 Tab.OUTBOUNDS -> OutboundsScreen(vm, settings)
-                Tab.SCRIPTS -> ScriptsScreen(vm, settings, stats)
-                Tab.SETTINGS -> SettingsScreen(vm, settings)
                 Tab.LOGS -> LogsScreen()
+                Tab.SETTINGS -> SettingsScreen(vm, settings)
             }
         }
     }
 }
 
-/** Orange cloud + G arc, drawn to match the launcher icon / logo.svg. */
+/** Shield tile + "Relay" + mode chip, shown on every tab. */
 @Composable
-fun CloudLogo(modifier: Modifier = Modifier) {
-    val orange = GNetOrange
-    val dark = MaterialTheme.colorScheme.background
-    Canvas(modifier) {
-        val w = size.width; val h = size.height
-        // Cloud: three overlapping circles + base bar.
-        drawCircle(orange, radius = w * 0.26f, center = Offset(w * 0.36f, h * 0.62f))
-        drawCircle(orange, radius = w * 0.32f, center = Offset(w * 0.58f, h * 0.46f))
-        drawCircle(orange, radius = w * 0.24f, center = Offset(w * 0.76f, h * 0.64f))
-        drawRect(
-            orange,
-            topLeft = Offset(w * 0.14f, h * 0.60f),
-            size = androidx.compose.ui.geometry.Size(w * 0.82f, h * 0.28f),
-        )
-        // G arc.
-        drawArc(
-            color = dark,
-            startAngle = -50f, sweepAngle = 300f, useCenter = false,
-            topLeft = Offset(w * 0.36f, h * 0.40f),
-            size = androidx.compose.ui.geometry.Size(w * 0.36f, h * 0.36f),
-            style = Stroke(width = w * 0.09f, cap = StrokeCap.Round),
-        )
-        drawLine(
-            dark,
-            start = Offset(w * 0.54f, h * 0.58f),
-            end = Offset(w * 0.72f, h * 0.58f),
-            strokeWidth = w * 0.09f, cap = StrokeCap.Round,
-        )
+private fun RelayTopBar(vpnMode: Boolean) {
+    Surface(color = MaterialTheme.colorScheme.background) {
+        Row(
+            Modifier.fillMaxWidth().statusBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(36.dp).clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.secondaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Outlined.Shield, null, Modifier.size(20.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Spacer(Modifier.size(10.dp))
+            Text(
+                "Relay",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+            )
+            Spacer(Modifier.weight(1f))
+            Surface(
+                shape = PillShape,
+                color = MaterialTheme.colorScheme.surfaceVariant,
+            ) {
+                Text(
+                    if (vpnMode) "VPN mode" else "Proxy mode",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                )
+            }
+        }
     }
 }
 
+// ── VPN tab ──────────────────────────────────────────────────────────────
+
 @Composable
-private fun HomeScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
+private fun VpnScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
     val context = LocalContext.current
+    val haptics = LocalHapticFeedback.current
     val busy by vm.busy.collectAsState()
     val probeResults by vm.probeResults.collectAsState()
+    val sniResults by vm.sniResults.collectAsState()
+    val sniTesting by vm.sniTesting.collectAsState()
+    var showSniTest by remember { mutableStateOf(false) }
+
+    // Session timer + live speed, sampled once a second while running.
+    var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    var downRate by remember { mutableStateOf(0L) }
+    var upRate by remember { mutableStateOf(0L) }
+    LaunchedEffect(stats.running) {
+        if (!stats.running) {
+            downRate = 0L
+            upRate = 0L
+            return@LaunchedEffect
+        }
+        var prev = StatsStore.stats.value
+        var prevAt = System.currentTimeMillis()
+        while (true) {
+            delay(1000)
+            nowMs = System.currentTimeMillis()
+            val cur = StatsStore.stats.value
+            val dt = (nowMs - prevAt).coerceAtLeast(1)
+            downRate = ((cur.bytesDown - prev.bytesDown).coerceAtLeast(0) *
+                1000 / dt)
+            upRate = ((cur.bytesUp - prev.bytesUp).coerceAtLeast(0) *
+                1000 / dt)
+            prev = cur
+            prevAt = nowMs
+        }
+    }
+    val sessionText = if (stats.running && stats.startedAtMs > 0) {
+        val secs = ((nowMs - stats.startedAtMs) / 1000).coerceAtLeast(0)
+        if (secs >= 3600) {
+            "%d:%02d:%02d".format(secs / 3600, (secs % 3600) / 60, secs % 60)
+        } else {
+            "%02d:%02d".format(secs / 60, secs % 60)
+        }
+    } else {
+        null
+    }
+
+    // Subtle pulse on the shield badge while connected.
+    val pulse = rememberInfiniteTransition(label = "heroPulse")
+    val pulseScale by pulse.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.12f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1100),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "heroPulseScale",
+    )
 
     val vpnPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
@@ -180,88 +273,283 @@ private fun HomeScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) 
             ProxyService.start(context)
         }
     }
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json"),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openOutputStream(uri)?.use {
+                    it.write(vm.exportConfig().toByteArray())
+                }
+            }
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use {
+                    vm.importConfig(it.readBytes().decodeToString())
+                }
+            }
+        }
+    }
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(20.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(16.dp),
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Spacer(Modifier.height(8.dp))
+        PageHeader("VPN", "Manage and test your connection.")
 
-        // Big connect button.
-        Button(
-            onClick = {
-                if (stats.running) {
-                    ProxyService.stop(context)
-                } else if (settings.vpnMode) {
-                    val intent = VpnService.prepare(context)
-                    if (intent != null) vpnPermission.launch(intent)
-                    else ProxyService.start(context)
-                } else {
-                    ProxyService.start(context)
-                }
-            },
-            shape = CircleShape,
-            modifier = Modifier.size(148.dp),
-            colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                containerColor = if (stats.running) MaterialTheme.colorScheme.tertiary
-                else GNetOrange,
-            ),
+        // Navy hero card.
+        Box(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
+                .background(
+                    Brush.linearGradient(
+                        listOf(HeroNavyStart, HeroNavyMid, HeroNavyEnd),
+                    ),
+                ),
         ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    Icons.Filled.PowerSettingsNew, null,
-                    Modifier.size(44.dp), tint = Color.White,
-                )
+            // Decorative concentric rings, top-right.
+            Canvas(Modifier.fillMaxWidth().height(210.dp)) {
+                val center = Offset(size.width - 52.dp.toPx(), 62.dp.toPx())
+                listOf(44.dp, 72.dp, 100.dp).forEach { radius ->
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.14f),
+                        radius = radius.toPx(),
+                        center = center,
+                        style = Stroke(width = 1.2.dp.toPx()),
+                    )
+                }
+            }
+            Column(Modifier.padding(20.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    StatusPill(
+                        if (stats.running) "CONNECTED" else "DISCONNECTED",
+                        connected = stats.running,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Box(
+                        Modifier.size(52.dp)
+                            .scale(if (stats.running) pulseScale else 1f)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            Icons.Outlined.Shield, null, Modifier.size(28.dp),
+                            tint = HeroButtonContainer,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 Text(
-                    if (stats.running) "Connected" else "Connect",
-                    color = Color.White, fontWeight = FontWeight.Bold,
+                    if (stats.running) "Connected" else "Not connected",
+                    color = Color.White,
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.SemiBold,
                 )
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    when {
+                        stats.running && stats.vpnActive ->
+                            "VPN active · all apps routed"
+                        stats.running ->
+                            "Proxy only · HTTP ${settings.httpPort} / " +
+                                "SOCKS5 ${settings.socksPort}"
+                        settings.vpnMode ->
+                            "Connect to start your VPN session."
+                        else -> "Connect to start the local proxy."
+                    },
+                    color = Color.White.copy(alpha = 0.75f),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                val relayLatency = probeResults
+                    .firstOrNull { it.target == "relay" && it.ok }
+                if (sessionText != null || relayLatency != null) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (sessionText != null) {
+                            Surface(
+                                shape = PillShape,
+                                color = Color.White.copy(alpha = 0.16f),
+                            ) {
+                                Text(
+                                    "⏱ $sessionText · ↓ ${formatBytes(downRate)}/s" +
+                                        " ↑ ${formatBytes(upRate)}/s",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(
+                                        horizontal = 10.dp, vertical = 4.dp,
+                                    ),
+                                )
+                            }
+                        }
+                        if (relayLatency != null) {
+                            Surface(
+                                shape = PillShape,
+                                color = Color.White.copy(alpha = 0.16f),
+                            ) {
+                                Text(
+                                    "Relay ${relayLatency.latencyMs} ms",
+                                    color = HeroButtonContainer,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(
+                                        horizontal = 10.dp, vertical = 4.dp,
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(Modifier.height(18.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(
+                        onClick = {
+                            haptics.performHapticFeedback(
+                                HapticFeedbackType.LongPress,
+                            )
+                            if (stats.running) {
+                                ProxyService.stop(context)
+                            } else if (settings.vpnMode) {
+                                val intent = VpnService.prepare(context)
+                                if (intent != null) vpnPermission.launch(intent)
+                                else ProxyService.start(context)
+                            } else {
+                                ProxyService.start(context)
+                            }
+                        },
+                        shape = PillShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = HeroButtonContainer,
+                            contentColor = HeroButtonContent,
+                        ),
+                        modifier = Modifier.weight(1f).height(48.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.PowerSettingsNew, null,
+                            Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            if (stats.running) "Disconnect" else "Connect",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { vm.testRelay() },
+                        enabled = busy == null,
+                        shape = PillShape,
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            contentColor = Color.White,
+                            disabledContentColor = Color.White.copy(alpha = 0.5f),
+                        ),
+                        modifier = Modifier.weight(1f).height(48.dp),
+                    ) {
+                        if (busy != null) {
+                            CircularProgressIndicator(
+                                Modifier.size(16.dp), color = Color.White,
+                            )
+                        } else {
+                            Icon(
+                                Icons.Outlined.Timeline, null,
+                                Modifier.size(18.dp),
+                            )
+                        }
+                        Spacer(Modifier.size(8.dp))
+                        Text("Test", fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
 
-        Text(
-            when {
-                stats.running && stats.vpnActive -> "VPN active · all apps routed"
-                stats.running -> "Proxy only · HTTP ${settings.httpPort} / SOCKS5 ${settings.socksPort}"
-                else -> "Disconnected"
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
         stats.lastError?.let {
             Text(
                 it, style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
             )
         }
+        if (busy != null) {
+            Text(
+                busy!!, style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
 
-        // Mode selector.
+        // SNI test.
+        Button(
+            onClick = { showSniTest = true },
+            shape = PillShape,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+            ),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) {
+            Icon(Icons.Outlined.Timeline, null, Modifier.size(18.dp))
+            Spacer(Modifier.size(8.dp))
+            Text("SNI test", fontWeight = FontWeight.SemiBold)
+        }
+
+        if (settings.mode == Mode.APPS_SCRIPT &&
+            (settings.scriptIds.isEmpty() || settings.authKey.isBlank())
+        ) {
+            Card(
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                ),
+                shape = CardShape,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    "Add your Apps Script deployment ID and auth key in the " +
+                        "Script tab before connecting.",
+                    Modifier.padding(16.dp),
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+        }
+
+        // Relay mode chips.
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
                 selected = settings.mode == Mode.APPS_SCRIPT,
                 onClick = { vm.update { it.copy(mode = Mode.APPS_SCRIPT) } },
                 label = { Text("Apps Script relay") },
-                leadingIcon = { Icon(Icons.Filled.Cloud, null, Modifier.size(18.dp)) },
+                leadingIcon = { Icon(Icons.Outlined.Cloud, null, Modifier.size(18.dp)) },
+                shape = PillShape,
             )
             FilterChip(
                 selected = settings.mode == Mode.DIRECT,
                 onClick = { vm.update { it.copy(mode = Mode.DIRECT) } },
                 label = { Text("Direct fronting") },
+                shape = PillShape,
             )
         }
 
-        // Outbound selector.
+        // Routing selectors.
+        SectionLabel("Routing")
         var outboundMenu by remember { mutableStateOf(false) }
         Box {
-            OutlinedButton(onClick = { outboundMenu = true }) {
-                Icon(Icons.Filled.SwapHoriz, null, Modifier.size(18.dp))
-                Spacer(Modifier.size(6.dp))
-                val current = settings.outbounds
-                    .firstOrNull { it.id == settings.selectedOutboundId }
-                Text("Current outbound: ${current?.label ?: settings.selectedOutboundId}")
-            }
+            val current = settings.outbounds
+                .firstOrNull { it.id == settings.selectedOutboundId }
+            SelectorField(
+                icon = Icons.Outlined.SwapHoriz,
+                label = "Outbound",
+                value = current?.label ?: settings.selectedOutboundId,
+                onClick = { outboundMenu = true },
+            )
             DropdownMenu(
                 expanded = outboundMenu,
                 onDismissRequest = { outboundMenu = false },
@@ -277,56 +565,101 @@ private fun HomeScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) 
                 }
             }
         }
-
-        if (settings.mode == Mode.APPS_SCRIPT &&
-            (settings.scriptIds.isEmpty() || settings.authKey.isBlank())
-        ) {
-            Card(
-                colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Text(
-                    "Add your Apps Script deployment ID and auth key in the " +
-                        "Scripts tab before connecting.",
-                    Modifier.padding(16.dp),
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                )
-            }
-        }
-
-        // Stats cards.
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            StatCard("Requests", stats.requests.toString(), Modifier.weight(1f))
-            StatCard("Errors", stats.errors.toString(), Modifier.weight(1f))
-            StatCard(
-                "Cache",
-                "${stats.cacheHits}/${stats.cacheHits + stats.cacheMisses}",
-                Modifier.weight(1f),
+        var accountMenu by remember { mutableStateOf(false) }
+        Box {
+            SelectorField(
+                icon = Icons.Outlined.Person,
+                label = "Account",
+                value = if (settings.scriptIds.isEmpty()) "No account yet"
+                else settings.scriptLabel(settings.scriptIds.first(), 0),
+                onClick = { accountMenu = true },
             )
-        }
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            StatCard("Uploaded", formatBytes(stats.bytesUp), Modifier.weight(1f))
-            StatCard("Downloaded", formatBytes(stats.bytesDown), Modifier.weight(1f))
+            DropdownMenu(
+                expanded = accountMenu,
+                onDismissRequest = { accountMenu = false },
+            ) {
+                if (settings.scriptIds.isEmpty()) {
+                    DropdownMenuItem(
+                        text = { Text("Add one in the Script tab") },
+                        onClick = { accountMenu = false },
+                    )
+                }
+                settings.scriptIds.forEachIndexed { index, id ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                settings.scriptLabel(id, index) + "  ·  " +
+                                    if (id.length > 18) {
+                                        id.take(10) + "…" + id.takeLast(6)
+                                    } else id,
+                            )
+                        },
+                        onClick = {
+                            // Move the chosen account to the front; the
+                            // round-robin pool order follows from there.
+                            vm.update {
+                                it.copy(
+                                    scriptIds = listOf(id) +
+                                        (it.scriptIds - id),
+                                )
+                            }
+                            accountMenu = false
+                        },
+                    )
+                }
+            }
         }
 
-        OutlinedButton(
-            onClick = { vm.testRelay() },
-            enabled = busy == null,
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            if (busy != null) {
-                CircularProgressIndicator(Modifier.size(18.dp))
+        // Configuration import/export.
+        SectionLabel("Configuration")
+        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(
+                onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                shape = PillShape,
+                modifier = Modifier.weight(1f).height(48.dp),
+            ) {
+                Icon(Icons.Outlined.Upload, null, Modifier.size(18.dp))
                 Spacer(Modifier.size(8.dp))
+                Text("Upload", fontWeight = FontWeight.SemiBold)
             }
-            Text(busy ?: "Test connection")
+            OutlinedButton(
+                onClick = { exportLauncher.launch("gnet-config.json") },
+                shape = PillShape,
+                modifier = Modifier.weight(1f).height(48.dp),
+            ) {
+                Icon(Icons.Outlined.Download, null, Modifier.size(18.dp))
+                Spacer(Modifier.size(8.dp))
+                Text("Download", fontWeight = FontWeight.SemiBold)
+            }
+        }
+        Text(
+            "Import or export your configuration.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+
+        // Stats.
+        SectionLabel("Session")
+        RelayCard {
+            Column(
+                Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(Modifier.fillMaxWidth()) {
+                    StatCell("Requests", stats.requests.toString(), Modifier.weight(1f))
+                    StatCell("Errors", stats.errors.toString(), Modifier.weight(1f))
+                    StatCell(
+                        "Cache",
+                        "${stats.cacheHits}/${stats.cacheHits + stats.cacheMisses}",
+                        Modifier.weight(1f),
+                    )
+                }
+                Row(Modifier.fillMaxWidth()) {
+                    StatCell("Uploaded", formatBytes(stats.bytesUp), Modifier.weight(1f))
+                    StatCell("Downloaded", formatBytes(stats.bytesDown), Modifier.weight(1f))
+                    Spacer(Modifier.weight(1f))
+                }
+            }
         }
 
         probeResults.forEach { result ->
@@ -338,22 +671,101 @@ private fun HomeScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) 
                 else MaterialTheme.colorScheme.error,
             )
         }
+        Spacer(Modifier.height(16.dp))
+    }
+
+    if (showSniTest) {
+        val fastest = sniResults.values.filter { it.ok }
+            .minByOrNull { it.latencyMs }
+        AlertDialog(
+            onDismissRequest = { showSniTest = false },
+            title = { Text("SNI test") },
+            text = {
+                Column(
+                    Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "TLS handshake to ${settings.googleIp} per domain.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    settings.sniPool.forEach { domain ->
+                        val result = sniResults[cleanSniDomain(domain)]
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    domain,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                if (result != null) {
+                                    Text(
+                                        result.detail,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant,
+                                    )
+                                }
+                            }
+                            if (fastest != null &&
+                                result?.target == fastest.target
+                            ) {
+                                SmallChip("Fastest")
+                            }
+                            if (result != null) {
+                                LatencyChip(result.ok, result.latencyMs)
+                            } else if (sniTesting) {
+                                CircularProgressIndicator(
+                                    Modifier.size(16.dp),
+                                )
+                            }
+                        }
+                    }
+                    Button(
+                        onClick = { vm.testSniList(settings.sniPool) },
+                        enabled = !sniTesting,
+                        shape = PillShape,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        if (sniTesting) {
+                            CircularProgressIndicator(
+                                Modifier.size(16.dp),
+                                color = MaterialTheme.colorScheme.onPrimary,
+                            )
+                            Spacer(Modifier.size(8.dp))
+                        }
+                        Text(
+                            if (sniTesting) "Testing…" else "Test all",
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showSniTest = false }) {
+                    Text("Close")
+                }
+            },
+        )
     }
 }
 
 @Composable
-fun StatCard(label: String, value: String, modifier: Modifier = Modifier) {
-    Card(modifier) {
-        Column(Modifier.padding(14.dp)) {
-            Text(
-                value, style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                label, style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+private fun StatCell(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(
+            value, style = MaterialTheme.typography.titleLarge,
+            fontWeight = FontWeight.Bold,
+        )
+        Text(
+            label, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

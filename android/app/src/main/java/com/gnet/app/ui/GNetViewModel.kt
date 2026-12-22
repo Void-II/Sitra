@@ -17,6 +17,9 @@ import com.gnet.app.data.SettingsStore
 import org.json.JSONObject
 import com.gnet.app.service.ProxyService
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -78,8 +81,76 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         listOf(Probes.testRelay(settings.value, relay))
     }
 
-    fun testSniPool() = runProbe("Testing SNI pool…") {
-        Probes.testSniPool(settings.value)
+    fun testSniPool() {
+        testSniList(settings.value.sniPool)
+    }
+
+    // ── SNI testing (editor + VPN dialog) ────────────────────────────────
+
+    private val _sniResults =
+        MutableStateFlow<Map<String, ProbeResult>>(emptyMap())
+    val sniResults: StateFlow<Map<String, ProbeResult>> = _sniResults
+
+    private val _sniTesting = MutableStateFlow(false)
+    val sniTesting: StateFlow<Boolean> = _sniTesting
+
+    /** Probe an arbitrary SNI list (e.g. unsaved editor rows) in parallel. */
+    fun testSniList(list: List<String>) {
+        val targets = list.map { it.trim().lowercase() }
+            .filter { it.isNotEmpty() }.distinct()
+        if (targets.isEmpty() || _sniTesting.value) return
+        _sniTesting.value = true
+        viewModelScope.launch {
+            val results = withContext(Dispatchers.IO) {
+                coroutineScope {
+                    targets.map { sni ->
+                        async { Probes.probeSni(settings.value.googleIp, sni) }
+                    }.awaitAll()
+                }
+            }
+            _sniResults.value = results.associateBy { it.target }
+            _probeResults.value = results
+            results.forEach {
+                LogStore.log(
+                    "test-sni",
+                    "${it.target}: " +
+                        if (it.ok) "OK ${it.latencyMs}ms" else "FAIL (${it.detail})",
+                )
+            }
+            _sniTesting.value = false
+        }
+    }
+
+    // ── Per-account (script) testing ─────────────────────────────────────
+
+    private val _scriptTests =
+        MutableStateFlow<Map<String, ProbeResult>>(emptyMap())
+    val scriptTests: StateFlow<Map<String, ProbeResult>> = _scriptTests
+
+    private val _scriptTesting = MutableStateFlow<Set<String>>(emptySet())
+    val scriptTesting: StateFlow<Set<String>> = _scriptTesting
+
+    /** Relay probe pinned to a single deployment ID. */
+    fun testScript(id: String) {
+        if (id in _scriptTesting.value) return
+        _scriptTesting.value = _scriptTesting.value + id
+        viewModelScope.launch {
+            val pinned = settings.value.copy(scriptIds = listOf(id))
+            val result = withContext(Dispatchers.IO) {
+                runCatching { Probes.testRelay(pinned, RelayClient(pinned)) }
+                    .getOrElse {
+                        ProbeResult("relay", false, 0, it.message ?: "failed")
+                    }
+            }
+            _scriptTests.value = _scriptTests.value + (id to result)
+            _scriptTesting.value = _scriptTesting.value - id
+            LogStore.log(
+                "test-script",
+                "${id.take(8)}…: " +
+                    if (result.ok) "OK ${result.latencyMs}ms"
+                    else "FAIL (${result.detail})",
+            )
+        }
     }
 
     fun scanGoogleIps() = runProbe("Scanning Google IPs…") {
@@ -201,6 +272,28 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
                 "test '$id': ok=${result.ok} status=${result.status} " +
                     "ms=${result.ms} error=${result.error}",
             )
+        }
+    }
+
+    /** Test every given outbound; results land in [outboundTests]. */
+    fun testAllOutbounds(ids: List<String>, onDone: () -> Unit = {}) {
+        if (ids.isEmpty() || _busy.value != null) return
+        viewModelScope.launch {
+            ids.forEachIndexed { index, id ->
+                _busy.value = "Testing $id (${index + 1}/${ids.size})…"
+                val result = runCatching { outboundApi().test(id) }
+                    .getOrElse {
+                        OutboundTestResult(false, null, null, it.message)
+                    }
+                _outboundTests.value = _outboundTests.value + (id to result)
+                LogStore.log(
+                    "admin",
+                    "test '$id': ok=${result.ok} ms=${result.ms} " +
+                        "error=${result.error}",
+                )
+            }
+            _busy.value = null
+            onDone()
         }
     }
 

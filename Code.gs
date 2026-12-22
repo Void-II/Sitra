@@ -130,9 +130,9 @@ function handleOp_(req) {
       muteHttpExceptions: true,
       followRedirects: true
     });
-    var parsed = JSON.parse(resp.getContentText());
-    if (parsed && typeof parsed === 'object') return parsed;
-    return { e: 'unexpected worker response (HTTP ' + resp.getResponseCode() + ')' };
+    var parsed = parseWorkerJson_(resp);
+    if (parsed && typeof parsed === 'object' && !parsed.__parseError) return parsed;
+    return { e: parsed.__parseError };
   } catch (err) {
     return { e: 'relay to worker failed: ' +
       (err && err.message ? err.message : err) };
@@ -186,16 +186,33 @@ function forwardChunk_(chunk) {
       muteHttpExceptions: true,
       followRedirects: true
     });
-    var parsed = JSON.parse(resp.getContentText());
+    var parsed = parseWorkerJson_(resp);
     if (parsed && Array.isArray(parsed.q) && parsed.q.length === chunk.length) {
       return parsed.q.map(normalizeResult_);
     }
     var msg = (parsed && parsed.e) ? String(parsed.e)
+      : (parsed && parsed.__parseError) ? parsed.__parseError
       : 'unexpected worker response (HTTP ' + resp.getResponseCode() + ')';
     return chunk.map(function () { return { e: msg }; });
   } catch (err) {
     var m = 'relay to worker failed: ' + (err && err.message ? err.message : err);
     return chunk.map(function () { return { e: m }; });
+  }
+}
+
+/** Parse a Worker response; on non-JSON (e.g. Cloudflare's plain-text
+ *  "error code: 1101" crash page) return {__parseError} describing the
+ *  HTTP status + body snippet instead of throwing a JSON parse error. */
+function parseWorkerJson_(resp) {
+  var text = resp.getContentText() || '';
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    var snippet = text.replace(/\s+/g, ' ').slice(0, 120);
+    return { __parseError: 'worker returned HTTP ' + resp.getResponseCode() +
+      ' (not JSON): ' + snippet +
+      ' — if this is "error code: 1101" the Worker crashed; ' +
+      'check Cloudflare dashboard > Worker > Logs' };
   }
 }
 

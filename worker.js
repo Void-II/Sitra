@@ -124,9 +124,26 @@ const BLOCKED_HOSTS = new Set([
 
 export default {
   async fetch(request, env) {
-    const authKey = (env && env.AUTH_KEY) || AUTH_KEY;
+    // Top-level guard: an uncaught throw here makes Cloudflare return
+    // its plain-text "error code: 1101" page, which Apps Script then
+    // fails to JSON-parse — the client sees a cryptic relay error and
+    // the real exception is buried in the CF dashboard logs. Always
+    // answer JSON with the actual message instead.
+    try {
+      return await handleRequest(request, env);
+    } catch (err) {
+      return jsonResponse(
+        { e: 'worker exception: ' + (err && err.message ? err.message : err) },
+        500);
+    }
+  },
+};
+
+async function handleRequest(request, env) {
+    const authKey = stringEnv(env, 'AUTH_KEY') || AUTH_KEY;
     if (!authKey || authKey.startsWith('CHANGE_ME')) {
-      return jsonResponse({ e: 'worker not configured: set AUTH_KEY' }, 503);
+      return jsonResponse(
+        { e: 'worker not configured: set AUTH_KEY as a text secret' }, 503);
     }
     const pathname = new URL(request.url).pathname;
     if (pathname === '/api' || pathname.startsWith('/api/')) {
@@ -168,8 +185,15 @@ export default {
       return jsonResponse({ q: results });
     }
     return jsonResponse(await processOne(req, ctx));
-  },
-};
+}
+
+// Env vars/secrets must be text. A binding accidentally created under
+// the AUTH_KEY/ADMIN_KEY name (KV, D1, JSON var...) would otherwise
+// crash .startsWith() and surface as error 1101.
+function stringEnv(env, name) {
+  const v = env && env[name];
+  return typeof v === 'string' && v ? v : '';
+}
 
 // ── Outbound storage: defaults <- const <- env JSON <- KV (KV wins) ─────────
 
@@ -244,7 +268,7 @@ async function loadOutbounds(env) {
 // missing key -> 401, no KV binding on writes -> 503.
 
 function adminKeyFor(env) {
-  return (env && env.ADMIN_KEY) || (env && env.AUTH_KEY) || AUTH_KEY;
+  return stringEnv(env, 'ADMIN_KEY') || stringEnv(env, 'AUTH_KEY') || AUTH_KEY;
 }
 
 function isAdmin(given, env) {
@@ -256,7 +280,7 @@ function isAdmin(given, env) {
 async function handleApiRequest(request, env) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/api';
-  const authKey = (env && env.AUTH_KEY) || AUTH_KEY;
+  const authKey = stringEnv(env, 'AUTH_KEY') || AUTH_KEY;
   if (!authKey || authKey.startsWith('CHANGE_ME') ||
       adminKeyFor(env).startsWith('CHANGE_ME')) {
     return jsonResponse({ e: 'worker not configured: set AUTH_KEY/ADMIN_KEY' }, 503);
@@ -1294,6 +1318,6 @@ if (typeof module !== 'undefined' && module.exports) {
     encodeAddress, resolveOutbound, normalizeItem, vlessResponseHeaderLength,
     loadOutbounds, loadOutboundsWithSources, readKvOutbounds,
     clearOutboundsCache, validateOutboundDef, maskOutbound, maskSecret,
-    handleApiRequest, dispatchOp, isAdmin, adminKeyFor,
+    handleApiRequest, dispatchOp, isAdmin, adminKeyFor, handleRequest,
   };
 }

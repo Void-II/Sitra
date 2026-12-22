@@ -112,7 +112,18 @@ data class GNetSettings(
     /** true = manage outbounds via Apps Script envelope (preferred,
      *  workers.dev may be filtered); false = direct HTTPS to Worker. */
     val manageViaScript: Boolean = true,
+    /** null = follow system theme; true/false = forced dark/light. */
+    val darkMode: Boolean? = null,
+    /** Custom display names for deployment IDs (id -> label). */
+    val scriptLabels: Map<String, String> = emptyMap(),
+    /** Start the proxy/VPN automatically when the app opens. */
+    val autoConnect: Boolean = false,
 ) {
+    /** Display name for a deployment: custom label or "Account NN". */
+    fun scriptLabel(id: String, index: Int): String =
+        scriptLabels[id]?.takeIf { it.isNotBlank() }
+            ?: "Account %02d".format(index + 1)
+
     fun outboundFor(host: String): Outbound {
         val rule = domainRules.firstOrNull { it.matches(host) }
         val id = rule?.outboundId ?: selectedOutboundId
@@ -139,6 +150,11 @@ data class GNetSettings(
         put("selectedOutboundId", selectedOutboundId)
         put("workerUrl", workerUrl)
         put("manageViaScript", manageViaScript)
+        darkMode?.let { put("darkMode", it) }
+        put("autoConnect", autoConnect)
+        put("scriptLabels", JSONObject().apply {
+            scriptLabels.forEach { (k, v) -> put(k, v) }
+        })
         // adminKey intentionally NOT exported; SettingsStore persists it
         // separately, encrypted with an AndroidKeyStore key.
         put("outbounds", JSONArray().apply {
@@ -209,6 +225,15 @@ data class GNetSettings(
                 workerUrl = json.optString("workerUrl"),
                 adminKey = json.optString("adminKey"),
                 manageViaScript = json.optBoolean("manageViaScript", true),
+                darkMode = if (json.has("darkMode") && !json.isNull("darkMode"))
+                    json.optBoolean("darkMode") else null,
+                autoConnect = json.optBoolean("autoConnect", false),
+                scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
+                    obj.keys().asSequence()
+                        .map { it to obj.optString(it) }
+                        .filter { it.second.isNotBlank() }
+                        .toMap()
+                } ?: emptyMap(),
                 outbounds = json.optJSONArray("outbounds")?.let { arr ->
                     List(arr.length()) { i ->
                         val o = arr.getJSONObject(i)

@@ -1,5 +1,6 @@
 package com.gnet.app.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -7,33 +8,37 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.RadioButtonUnchecked
-import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.MoreVert
+import androidx.compose.material.icons.outlined.PlayArrow
+import androidx.compose.material.icons.outlined.Public
+import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.Switch
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -44,6 +49,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -55,12 +62,14 @@ import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.Outbound
 import com.gnet.app.data.RemoteOutbound
 import org.json.JSONObject
+import java.net.URI
+import java.net.URLDecoder
 
 /**
  * Outbound management: definitions live in Cloudflare KV, managed via the
  * Worker API (through Apps Script by default). Secrets return masked.
- * The "current outbound" selected here (and on Home) is the `o` id sent
- * in relay envelopes; per-domain rules override it.
+ * The "current outbound" selected here (and on the VPN tab) is the `o` id
+ * sent in relay envelopes; per-domain rules override it.
  */
 @Composable
 fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
@@ -70,7 +79,10 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
     val tests by vm.outboundTests.collectAsState()
 
     var editing by remember { mutableStateOf<RemoteOutbound?>(null) }
+    var duplicating by remember { mutableStateOf<RemoteOutbound?>(null) }
     var showAdd by remember { mutableStateOf(false) }
+    var autoFastest by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
     var showRule by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<RemoteOutbound?>(null) }
 
@@ -79,212 +91,448 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
     }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // ── Current outbound ─────────────────────────────────────────────
-        SectionTitle("Current outbound")
-        Text(
-            "Live traffic exits through this outbound (per-domain rules below override it).",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        var selectorMenu by remember { mutableStateOf(false) }
-        Box {
-            Button(onClick = { selectorMenu = true }, Modifier.fillMaxWidth()) {
-                val current = settings.outbounds
-                    .firstOrNull { it.id == settings.selectedOutboundId }
-                Text(current?.label ?: settings.selectedOutboundId)
-            }
-            DropdownMenu(selectorMenu, onDismissRequest = { selectorMenu = false }) {
-                settings.outbounds.forEach { outbound ->
-                    DropdownMenuItem(
-                        text = { Text("${outbound.label}  (${outbound.id})") },
-                        leadingIcon = {
-                            Icon(
-                                if (settings.selectedOutboundId == outbound.id)
-                                    Icons.Filled.CheckCircle
-                                else Icons.Filled.RadioButtonUnchecked,
-                                null,
+        PageHeader("Outbounds", "Manage the routes available to Relay.")
+
+        // Sync card.
+        RelayCard(containerColor = MaterialTheme.colorScheme.secondaryContainer) {
+            Column(
+                Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    IconCircle(
+                        Icons.Outlined.Sync,
+                        containerColor = MaterialTheme.colorScheme.surface
+                            .copy(alpha = 0.55f),
+                    )
+                    Column {
+                        Text(
+                            "Outbound sync",
+                            style = MaterialTheme.typography.titleMedium,
+                        )
+                        Text(
+                            when {
+                                settings.adminKey.isBlank() ->
+                                    "Set the admin key in Settings to manage outbounds."
+                                syncState != null -> syncState!!
+                                remote == null -> "Not synced yet"
+                                else -> "${remote!!.size} outbound(s) in Cloudflare KV"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Button(
+                        onClick = { vm.refreshOutbounds() },
+                        enabled = busy == null,
+                        shape = PillShape,
+                        modifier = Modifier.weight(1f).height(48.dp),
+                    ) {
+                        if (busy != null) {
+                            CircularProgressIndicator(
+                                Modifier.size(16.dp),
+                                color = MaterialTheme.colorScheme.onPrimary,
                             )
-                        },
+                        } else {
+                            Icon(Icons.Outlined.Sync, null, Modifier.size(18.dp))
+                        }
+                        Spacer(Modifier.size(8.dp))
+                        Text("Sync", fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = { showAdd = true },
+                        enabled = settings.adminKey.isNotBlank(),
+                        shape = PillShape,
+                        modifier = Modifier.weight(1f).height(48.dp),
+                    ) {
+                        Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("Add outbound", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                val remoteIds = remote.orEmpty().map { it.id }
+                val fastestId = tests.entries
+                    .filter { it.value.ok && it.key in remoteIds }
+                    .minByOrNull { it.value.ms ?: Long.MAX_VALUE }?.key
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
                         onClick = {
-                            vm.update { it.copy(selectedOutboundId = outbound.id) }
-                            selectorMenu = false
+                            vm.testAllOutbounds(remoteIds) {
+                                if (autoFastest) {
+                                    val best = vm.outboundTests.value.entries
+                                        .filter {
+                                            it.value.ok && it.key in remoteIds
+                                        }
+                                        .minByOrNull {
+                                            it.value.ms ?: Long.MAX_VALUE
+                                        }?.key
+                                    if (best != null) {
+                                        vm.update {
+                                            it.copy(selectedOutboundId = best)
+                                        }
+                                    }
+                                }
+                            }
                         },
+                        enabled = busy == null && remoteIds.isNotEmpty(),
+                        shape = PillShape,
+                        modifier = Modifier.weight(1f).height(44.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.PlayArrow, null,
+                            Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.size(6.dp))
+                        Text("Test all", fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            if (fastestId != null) {
+                                vm.update {
+                                    it.copy(selectedOutboundId = fastestId)
+                                }
+                            }
+                        },
+                        enabled = fastestId != null,
+                        shape = PillShape,
+                        modifier = Modifier.weight(1f).height(44.dp),
+                    ) {
+                        Text(
+                            if (fastestId != null) {
+                                "Use fastest ($fastestId)"
+                            } else {
+                                "Use fastest"
+                            },
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Auto-select fastest after Test all",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = autoFastest,
+                        onCheckedChange = { autoFastest = it },
                     )
                 }
             }
         }
-
-        // ── KV sync ──────────────────────────────────────────────────────
-        SectionTitle("Outbounds in Cloudflare KV")
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            OutlinedButton(
-                onClick = { vm.refreshOutbounds() },
-                enabled = busy == null,
-            ) {
-                if (busy != null) {
-                    CircularProgressIndicator(Modifier.size(16.dp))
-                } else {
-                    Icon(Icons.Filled.Refresh, null, Modifier.size(18.dp))
-                }
-                Spacer(Modifier.size(6.dp))
-                Text("Sync")
-            }
-            Text(
-                when {
-                    settings.adminKey.isBlank() ->
-                        "Set the admin key in Settings to manage outbounds."
-                    syncState != null -> syncState!!
-                    remote == null -> "Not synced yet."
-                    else -> "${remote!!.size} outbound(s)"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.weight(1f),
-            )
-        }
         Text(
             "Managed via ${if (settings.manageViaScript) "Apps Script relay" else "direct Worker API"}. " +
-                "KV is eventually consistent — changes may take ~a minute to apply everywhere.",
+                "KV is eventually consistent — changes may take ~a minute " +
+                "to apply everywhere.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
 
+        // Saved outbounds (Cloudflare KV).
+        SectionLabel("Saved outbounds")
         val remoteList = remote.orEmpty()
-        if (remote != null && remoteList.isEmpty()) {
-            EmptyState("No outbounds in KV yet — add your first proxy below.")
-        }
-        remoteList.forEach { outbound ->
-            val isCurrent = settings.selectedOutboundId == outbound.id
-            Card(
-                Modifier.fillMaxWidth(),
-                colors = if (isCurrent) CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                ) else CardDefaults.cardColors(),
-            ) {
-                Column(Modifier.padding(14.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = {
-                            vm.update { it.copy(selectedOutboundId = outbound.id) }
-                        }) {
-                            Icon(
-                                if (isCurrent) Icons.Filled.CheckCircle
-                                else Icons.Filled.RadioButtonUnchecked,
-                                contentDescription = "Use as current outbound",
-                                tint = if (isCurrent) GNetOrange
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                "${outbound.id} · ${outbound.type}",
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                outbound.summary,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                            val masked = listOfNotNull(
-                                outbound.passwordMasked?.let { "password $it" },
-                                outbound.uuidMasked?.let { "uuid $it" },
-                            ).joinToString(" · ")
-                            if (masked.isNotEmpty()) {
+        if (remote == null) {
+            EmptyState("Not synced yet — tap Sync to load outbounds from KV.")
+        } else if (remoteList.isEmpty()) {
+            EmptyState("No outbounds in KV yet — add your first proxy above.")
+        } else {
+            RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
+                Column {
+                    remoteList.forEachIndexed { index, outbound ->
+                        val isCurrent =
+                            settings.selectedOutboundId == outbound.id
+                        Column(
+                            Modifier.clickable {
+                                vm.update {
+                                    it.copy(selectedOutboundId = outbound.id)
+                                }
+                            }.padding(horizontal = 16.dp, vertical = 12.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                IconCircle(Icons.Outlined.Public)
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        outbound.id,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Text(
+                                        "${outbound.type} · ${outbound.summary}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                    )
+                                    val masked = listOfNotNull(
+                                        outbound.passwordMasked
+                                            ?.let { "password $it" },
+                                        outbound.uuidMasked?.let { "uuid $it" },
+                                    ).joinToString(" · ")
+                                    if (masked.isNotEmpty()) {
+                                        Text(
+                                            masked,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme
+                                                .onSurfaceVariant,
+                                        )
+                                    }
+                                }
+                                tests[outbound.id]?.let { result ->
+                                    LatencyChip(result.ok, result.ms)
+                                }
+                                if (isCurrent) {
+                                    Row(
+                                        verticalAlignment =
+                                            Alignment.CenterVertically,
+                                        horizontalArrangement =
+                                            Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined.Check, null,
+                                            Modifier.size(14.dp),
+                                            tint = MaterialTheme.colorScheme
+                                                .primary,
+                                        )
+                                        SmallChip("Selected")
+                                    }
+                                }
+                                var menu by remember(outbound.id) {
+                                    mutableStateOf(false)
+                                }
+                                Box {
+                                    IconButton(onClick = { menu = true }) {
+                                        Icon(
+                                            Icons.Outlined.MoreVert,
+                                            "Outbound options",
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = menu,
+                                        onDismissRequest = { menu = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Use") },
+                                            onClick = {
+                                                vm.update {
+                                                    it.copy(
+                                                        selectedOutboundId =
+                                                            outbound.id,
+                                                    )
+                                                }
+                                                menu = false
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Test") },
+                                            onClick = {
+                                                vm.testOutbound(outbound.id)
+                                                menu = false
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Edit") },
+                                            onClick = {
+                                                editing = outbound
+                                                menu = false
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Copy ID") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Outlined.ContentCopy,
+                                                    null, Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                clipboard.setText(
+                                                    AnnotatedString(outbound.id),
+                                                )
+                                                menu = false
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Duplicate") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Outlined.Edit,
+                                                    null, Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                duplicating = outbound.copy(
+                                                    id = outbound.id + "-copy",
+                                                    passwordMasked = null,
+                                                    uuidMasked = null,
+                                                )
+                                                menu = false
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Delete") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Outlined.Delete,
+                                                    null, Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                confirmDelete = outbound
+                                                menu = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                            tests[outbound.id]?.let { result ->
                                 Text(
-                                    masked,
+                                    if (result.ok) {
+                                        "✓ reachable" +
+                                            (result.status?.let { " · HTTP $it" }
+                                                ?: "") +
+                                            (result.ms?.let { " · $it ms" } ?: "")
+                                    } else {
+                                        "✗ ${result.error ?: "test failed"}" +
+                                            (result.ms?.let { " · $it ms" } ?: "")
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = if (result.ok) {
+                                        MaterialTheme.colorScheme.tertiary
+                                    } else {
+                                        MaterialTheme.colorScheme.error
+                                    },
+                                    modifier = Modifier.padding(start = 54.dp),
                                 )
                             }
                         }
-                        IconButton(onClick = { vm.testOutbound(outbound.id) }) {
-                            Icon(Icons.Filled.PlayArrow, "Test outbound")
+                        if (index != remoteList.lastIndex) {
+                            HorizontalDivider(
+                                Modifier.padding(start = 70.dp, end = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
                         }
-                        IconButton(onClick = { editing = outbound }) {
-                            Icon(Icons.Filled.Edit, "Edit outbound")
-                        }
-                        IconButton(onClick = { confirmDelete = outbound }) {
-                            Icon(Icons.Filled.Delete, "Delete outbound")
-                        }
-                    }
-                    tests[outbound.id]?.let { result ->
-                        Text(
-                            if (result.ok) {
-                                "✓ reachable" +
-                                    (result.status?.let { " · HTTP $it" } ?: "") +
-                                    (result.ms?.let { " · $it ms" } ?: "")
-                            } else {
-                                "✗ ${result.error ?: "test failed"}" +
-                                    (result.ms?.let { " · $it ms" } ?: "")
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (result.ok) MaterialTheme.colorScheme.tertiary
-                            else MaterialTheme.colorScheme.error,
-                            modifier = Modifier.padding(start = 48.dp),
-                        )
                     }
                 }
             }
         }
+        InfoBanner("Choose an outbound on the VPN tab.")
 
-        Button(
-            onClick = { showAdd = true },
-            enabled = settings.adminKey.isNotBlank(),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Icon(Icons.Filled.Add, null); Spacer(Modifier.size(6.dp))
-            Text("Add outbound")
-        }
-
-        // ── Local-only entries ───────────────────────────────────────────
+        // Local-only entries.
         val localOnly = settings.outbounds.filter { local ->
             remoteList.none { it.id == local.id }
         }
         if (localOnly.isNotEmpty()) {
-            SectionTitle("Local")
-            localOnly.forEach { outbound ->
-                Card(Modifier.fillMaxWidth()) {
-                    Row(
-                        Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconButton(onClick = {
-                            vm.update { it.copy(selectedOutboundId = outbound.id) }
-                        }) {
-                            Icon(
-                                if (settings.selectedOutboundId == outbound.id)
-                                    Icons.Filled.CheckCircle
-                                else Icons.Filled.RadioButtonUnchecked,
-                                contentDescription = "Use as current outbound",
-                            )
-                        }
-                        Column(Modifier.weight(1f)) {
-                            Text(outbound.label, fontWeight = FontWeight.SemiBold)
-                            Text(
-                                outbound.id +
-                                    if (outbound.inlineJson != null) " · inline JSON" else "",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                        if (outbound.id != "direct") {
-                            IconButton(onClick = {
+            SectionLabel("Local")
+            RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
+                Column {
+                    localOnly.forEachIndexed { index, outbound ->
+                        Row(
+                            Modifier.clickable {
                                 vm.update {
-                                    it.copy(
-                                        outbounds = it.outbounds - outbound,
-                                        selectedOutboundId =
-                                            if (it.selectedOutboundId == outbound.id) "direct"
-                                            else it.selectedOutboundId,
-                                    )
+                                    it.copy(selectedOutboundId = outbound.id)
                                 }
-                            }) { Icon(Icons.Filled.Delete, "Delete") }
+                            }.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            IconCircle(Icons.Outlined.Public)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    outbound.label,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    outbound.id +
+                                        if (outbound.inlineJson != null) {
+                                            " · inline JSON"
+                                        } else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    fontFamily = FontFamily.Monospace,
+                                )
+                            }
+                            if (settings.selectedOutboundId == outbound.id) {
+                                SmallChip("Selected")
+                            }
+                            if (outbound.id != "direct") {
+                                var menu by remember(outbound.id) {
+                                    mutableStateOf(false)
+                                }
+                                Box {
+                                    IconButton(onClick = { menu = true }) {
+                                        Icon(
+                                            Icons.Outlined.MoreVert,
+                                            "Outbound options",
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = menu,
+                                        onDismissRequest = { menu = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Use") },
+                                            onClick = {
+                                                vm.update {
+                                                    it.copy(
+                                                        selectedOutboundId =
+                                                            outbound.id,
+                                                    )
+                                                }
+                                                menu = false
+                                            },
+                                        )
+                                        DropdownMenuItem(
+                                            text = { Text("Delete") },
+                                            onClick = {
+                                                vm.update {
+                                                    it.copy(
+                                                        outbounds =
+                                                            it.outbounds - outbound,
+                                                        selectedOutboundId =
+                                                            if (it.selectedOutboundId ==
+                                                                outbound.id
+                                                            ) {
+                                                                "direct"
+                                                            } else {
+                                                                it.selectedOutboundId
+                                                            },
+                                                    )
+                                                }
+                                                menu = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (index != localOnly.lastIndex) {
+                            HorizontalDivider(
+                                Modifier.padding(start = 70.dp, end = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
                         }
                     }
                 }
@@ -292,8 +540,8 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
             AddLocalOutbound(vm)
         }
 
-        // ── Per-domain rules ─────────────────────────────────────────────
-        SectionTitle("Per-domain rules")
+        // Per-domain rules.
+        SectionLabel("Per-domain rules")
         Text(
             "First matching rule wins over the current outbound.",
             style = MaterialTheme.typography.bodySmall,
@@ -301,41 +549,89 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
         )
         if (settings.domainRules.isEmpty()) {
             EmptyState("No rules — everything uses the current outbound.")
-        }
-        settings.domainRules.forEach { rule ->
-            Card(Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(rule.pattern, fontFamily = FontFamily.Monospace)
-                        Text(
-                            "→ ${rule.outboundId}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+        } else {
+            RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
+                Column {
+                    settings.domainRules.forEachIndexed { index, rule ->
+                        Row(
+                            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            IconCircle(Icons.Outlined.Public)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    rule.pattern,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    "→ ${rule.outboundId}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                )
+                            }
+                            var menu by remember(rule.pattern) {
+                                mutableStateOf(false)
+                            }
+                            Box {
+                                IconButton(onClick = { menu = true }) {
+                                    Icon(Icons.Outlined.MoreVert, "Rule options")
+                                }
+                                DropdownMenu(
+                                    expanded = menu,
+                                    onDismissRequest = { menu = false },
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Delete") },
+                                        onClick = {
+                                            vm.update {
+                                                it.copy(
+                                                    domainRules =
+                                                        it.domainRules - rule,
+                                                )
+                                            }
+                                            menu = false
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                        if (index != settings.domainRules.lastIndex) {
+                            HorizontalDivider(
+                                Modifier.padding(start = 70.dp, end = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant,
+                            )
+                        }
                     }
-                    IconButton(onClick = {
-                        vm.update { it.copy(domainRules = it.domainRules - rule) }
-                    }) { Icon(Icons.Filled.Delete, "Delete rule") }
                 }
             }
         }
-        OutlinedButton(onClick = { showRule = true }, Modifier.fillMaxWidth()) {
-            Icon(Icons.Filled.Add, null); Spacer(Modifier.size(6.dp))
-            Text("Add domain rule")
+        OutlinedButton(
+            onClick = { showRule = true },
+            shape = PillShape,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) {
+            Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
+            Spacer(Modifier.size(6.dp))
+            Text("Add domain rule", fontWeight = FontWeight.SemiBold)
         }
-        Spacer(Modifier.size(24.dp))
+        Spacer(Modifier.height(16.dp))
     }
 
-    if (showAdd || editing != null) {
+    if (showAdd || editing != null || duplicating != null) {
         OutboundFormDialog(
-            existing = editing,
-            onDismiss = { showAdd = false; editing = null },
+            existing = editing ?: duplicating,
+            isDuplicate = duplicating != null,
+            onDismiss = {
+                showAdd = false; editing = null; duplicating = null
+            },
             onSave = { data ->
                 vm.upsertOutbound(data) { ok ->
-                    if (ok) { showAdd = false; editing = null }
+                    if (ok) {
+                        showAdd = false; editing = null; duplicating = null
+                    }
                 }
             },
         )
@@ -352,10 +648,13 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 )
             },
             confirmButton = {
-                Button(onClick = {
-                    vm.deleteOutbound(outbound.id)
-                    confirmDelete = null
-                }) { Text("Delete") }
+                Button(
+                    shape = PillShape,
+                    onClick = {
+                        vm.deleteOutbound(outbound.id)
+                        confirmDelete = null
+                    },
+                ) { Text("Delete") }
             },
             dismissButton = {
                 TextButton(onClick = { confirmDelete = null }) { Text("Cancel") }
@@ -375,10 +674,15 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     OutlinedTextField(
                         pattern, { pattern = it },
                         label = { Text("Domain (e.g. chatgpt.com)") },
-                        singleLine = true, modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth(),
                     )
                     Box {
-                        OutlinedButton(onClick = { menu = true }) {
+                        OutlinedButton(
+                            onClick = { menu = true },
+                            shape = PillShape,
+                        ) {
                             Text("Outbound: $outboundId")
                         }
                         DropdownMenu(menu, onDismissRequest = { menu = false }) {
@@ -394,6 +698,7 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
             },
             confirmButton = {
                 Button(
+                    shape = PillShape,
                     enabled = pattern.isNotBlank(),
                     onClick = {
                         vm.update {
@@ -416,8 +721,8 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
 @Composable
 private fun AddLocalOutbound(vm: GNetViewModel) {
     var show by remember { mutableStateOf(false) }
-    OutlinedButton(onClick = { show = true }, Modifier.fillMaxWidth()) {
-        Icon(Icons.Filled.Add, null); Spacer(Modifier.size(6.dp))
+    OutlinedButton(onClick = { show = true }, shape = PillShape, modifier = Modifier.fillMaxWidth()) {
+        Icon(Icons.Outlined.Add, null, Modifier.size(18.dp)); Spacer(Modifier.size(6.dp))
         Text("Add local inline outbound (advanced)")
     }
     if (show) {
@@ -469,6 +774,7 @@ private fun OutboundFormDialog(
     existing: RemoteOutbound?,
     onDismiss: () -> Unit,
     onSave: (JSONObject) -> Unit,
+    isDuplicate: Boolean = false,
 ) {
     var type by remember { mutableStateOf(existing?.type ?: "socks5") }
     var id by remember { mutableStateOf(existing?.id ?: "") }
@@ -478,19 +784,28 @@ private fun OutboundFormDialog(
     var password by remember { mutableStateOf("") }
     var url by remember { mutableStateOf(existing?.url ?: "") }
     var uuid by remember { mutableStateOf("") }
-    var vlessLink by remember { mutableStateOf("") }
+    var pasteLink by remember { mutableStateOf("") }
     var linkError by remember { mutableStateOf<String?>(null) }
 
     val types = listOf("socks5", "http-proxy", "vless-ws", "direct")
     val valid = id.isNotBlank() && when (type) {
-        "vless-ws" -> url.isNotBlank() && (uuid.isNotBlank() || existing != null)
+        "vless-ws" -> url.isNotBlank() &&
+            (uuid.isNotBlank() || (existing != null && !isDuplicate))
         "direct" -> true
         else -> host.isNotBlank() && port.toIntOrNull() in 1..65535
     }
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (existing == null) "Add outbound" else "Edit outbound") },
+        title = {
+            Text(
+                when {
+                    existing == null -> "Add outbound"
+                    isDuplicate -> "Duplicate outbound"
+                    else -> "Edit outbound"
+                },
+            )
+        },
         text = {
             Column(
                 Modifier.verticalScroll(rememberScrollState()),
@@ -510,8 +825,43 @@ private fun OutboundFormDialog(
                     label = { Text("ID") },
                     supportingText = { Text("Sent as `o` in relay envelopes.") },
                     singleLine = true, modifier = Modifier.fillMaxWidth(),
-                    enabled = existing == null,
+                    enabled = existing == null || isDuplicate,
                 )
+                OutlinedTextField(
+                    pasteLink, { pasteLink = it },
+                    label = { Text("Paste link (vless://, socks5://, http://)") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedButton(
+                    onClick = {
+                        val parsed = parseProxyLink(pasteLink)
+                        if (parsed == null) {
+                            linkError = "Could not parse that link. Supported: " +
+                                "vless://, socks5://, http://, https://"
+                        } else {
+                            linkError = null
+                            type = parsed.type
+                            parsed.host?.let { host = it }
+                            parsed.port?.let { port = it.toString() }
+                            parsed.username?.let { username = it }
+                            parsed.password?.let { password = it }
+                            parsed.url?.let { url = it }
+                            parsed.uuid?.let { uuid = it }
+                            if (id.isBlank() || isDuplicate) {
+                                parsed.name?.let { id = slugifyId(it) }
+                            }
+                        }
+                    },
+                    enabled = pasteLink.isNotBlank(),
+                    shape = PillShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Import link") }
+                linkError?.let {
+                    Text(
+                        it, color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
 
                 when (type) {
                     "http-proxy", "socks5" -> {
@@ -550,36 +900,6 @@ private fun OutboundFormDialog(
                     }
                     "vless-ws" -> {
                         OutlinedTextField(
-                            vlessLink, { vlessLink = it },
-                            label = { Text("Paste vless:// link to import") },
-                            singleLine = true, modifier = Modifier.fillMaxWidth(),
-                        )
-                        OutlinedButton(
-                            onClick = {
-                                val parsed = OutboundApi.parseVlessLink(vlessLink)
-                                if (parsed == null) {
-                                    linkError = "Could not parse that vless:// link."
-                                } else {
-                                    linkError = null
-                                    url = parsed.first
-                                    uuid = parsed.second
-                                    if (id.isBlank()) {
-                                        id = (parsed.third ?: "vless")
-                                            .lowercase()
-                                            .replace(Regex("[^a-z0-9-_]+"), "-")
-                                            .trim('-')
-                                            .ifBlank { "vless" }
-                                    }
-                                }
-                            },
-                            enabled = vlessLink.isNotBlank(),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) { Text("Import link") }
-                        linkError?.let {
-                            Text(it, color = MaterialTheme.colorScheme.error,
-                                style = MaterialTheme.typography.bodySmall)
-                        }
-                        OutlinedTextField(
                             url, { url = it },
                             label = { Text("WebSocket URL (https://host/path)") },
                             singleLine = true, modifier = Modifier.fillMaxWidth(),
@@ -603,7 +923,7 @@ private fun OutboundFormDialog(
                     )
                 }
 
-                if (existing != null) {
+                if (existing != null && !isDuplicate) {
                     Text(
                         "Secrets are masked by the Worker. Re-enter the " +
                             "password/UUID when editing, or leave blank to " +
@@ -642,4 +962,71 @@ private fun OutboundFormDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         },
     )
+}
+
+
+private data class ParsedProxyLink(
+    val type: String,
+    val host: String? = null,
+    val port: Int? = null,
+    val username: String? = null,
+    val password: String? = null,
+    val url: String? = null,
+    val uuid: String? = null,
+    val name: String? = null,
+)
+
+private fun slugifyId(name: String): String = name.lowercase()
+    .replace(Regex("[^a-z0-9-_]+"), "-")
+    .trim('-')
+    .ifBlank { "outbound" }
+
+/** Parse vless://, socks5://[user:pass@]host:port, http(s):// proxy links. */
+private fun parseProxyLink(link: String): ParsedProxyLink? {
+    val trimmed = link.trim()
+    if (trimmed.startsWith("vless://", ignoreCase = true)) {
+        val parsed = OutboundApi.parseVlessLink(trimmed) ?: return null
+        return ParsedProxyLink(
+            type = "vless-ws",
+            url = parsed.first,
+            uuid = parsed.second,
+            name = parsed.third,
+        )
+    }
+    return runCatching {
+        val uri = URI(trimmed)
+        val type = when (uri.scheme?.lowercase()) {
+            "socks5", "socks" -> "socks5"
+            "http", "https" -> "http-proxy"
+            else -> return null
+        }
+        val host = uri.host ?: return null
+        val port = if (uri.port > 0) {
+            uri.port
+        } else if (type == "socks5") {
+            1080
+        } else if (uri.scheme.equals("https", ignoreCase = true)) {
+            443
+        } else {
+            8080
+        }
+        val userInfo = uri.rawUserInfo?.let {
+            URLDecoder.decode(it, "UTF-8")
+        }
+        val username = userInfo?.substringBefore(':')?.ifBlank { null }
+        val password = userInfo
+            ?.substringAfter(':', "")
+            ?.ifBlank { null }
+        val name = uri.fragment?.let {
+            runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull()
+        }
+        ParsedProxyLink(
+            type = type,
+            host = host,
+            port = port,
+            username = username,
+            password = password,
+            name = name,
+        )
+    }.getOrNull()
 }

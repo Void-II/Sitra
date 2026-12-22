@@ -7,6 +7,9 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import com.gnet.app.ui.GNetRoot
 import com.gnet.app.ui.GNetTheme
 import com.gnet.app.ui.GNetViewModel
@@ -22,7 +25,10 @@ class MainActivity : ComponentActivity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
         setContent {
-            GNetTheme {
+            val settings by vm.settings.collectAsState()
+            GNetTheme(
+                darkTheme = settings.darkMode ?: isSystemInDarkTheme(),
+            ) {
                 GNetRoot(vm)
             }
         }

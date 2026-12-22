@@ -1,18 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="G-net logo">
-  <!-- G-net: orange cloud (the relay) carrying a bold G, signal arcs above.
-       Single-shape, flat, legible at app-icon sizes. -->
-  <rect width="512" height="512" rx="112" fill="#14161a"/>
-  <!-- signal arcs -->
-  <g fill="none" stroke="#ffb066" stroke-width="26" stroke-linecap="round">
-    <path d="M186 118a104 104 0 0 1 140 0"/>
-    <path d="M222 152a58 58 0 0 1 68 0"/>
-  </g>
-  <circle cx="256" cy="176" r="15" fill="#ffb066"/>
-  <!-- cloud -->
-  <path fill="#f97316" d="M150 392a72 72 0 0 1-8-143.6A96 96 0 0 1 327 196a80 80 0 0 1 63 76.4A66 66 0 0 1 372 392Z"/>
-  <!-- G cut into the cloud -->
-  <g fill="none" stroke="#14161a" stroke-width="34" stroke-linecap="round">
-    <path d="M300 262a52 52 0 1 0 10 44"/>
-    <path d="M262 306h52"/>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Relay logo">
+  <!-- Relay minimal logo: white shield outline + light dot on navy. -->
+  <rect width="512" height="512" rx="112" fill="#202d64"/>
+  <path fill="none" stroke="#ffffff" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"
+        d="M256 128 L356 168 L356 256 C356 325 312 370 256 394 C200 370 156 325 156 256 L156 168 Z"/>
+  <circle cx="256" cy="256" r="26" fill="#cfd8ff"/>
 </svg>
