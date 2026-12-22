@@ -13,8 +13,8 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 27
-        versionName = "0.11.1"
+        versionCode = 28
+        versionName = "0.11.2"
         // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -89,12 +89,20 @@ chaquopy {
             install("telethon==1.36.0")
             install("pyaes==1.6.1")
         }
-        // Bytecode precompilation (default on; explicit so a missing
-        // build Python is noticed): faster first Telegram open.
+        // Bytecode precompilation OFF (v0.11.2): .pyc compilation runs
+        // the host buildPython, which must match the target CPython
+        // 3.12 exactly — GitHub runners default to Python 3.14 and
+        // generateDebugPythonRequirements failed with "buildPython
+        // version 3.14.4 is incompatible". Disabling pyc makes the
+        // build independent of the host Python version everywhere
+        // (Actions, local). Cost: .py sources compile in memory on
+        // first Telegram open, which is already lazy/off-startup.
+        // The workflow also pins Python 3.12 (setup-python) so pip
+        // resolution stays deterministic.
         pyc {
-            src = true
-            pip = true
-            stdlib = true
+            src = false
+            pip = false
+            stdlib = false
         }
     }
 }

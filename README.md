@@ -778,3 +778,23 @@ Honest caveats:
   when the tab closes to save quota. Text-first: dialogs, history,
   send/receive text; media shows as a label, no media download yet.
   api_id/api_hash prefilled, session stored KeyStore-encrypted.
+
+## v0.11.1
+
+- Telegram packets force the Worker `direct` outbound (script-direct /
+  UrlFetchApp cannot fetch bare Telegram DC IPs), 60s per-packet
+  deadline with bridge retries, no script blacklisting from Telegram
+  timeouts, packets bypass relay batching, per-packet timing in Logs.
+  Relay redirect following now loops up to 3 redirects.
+
+## v0.11.2
+
+- Build fix: Actions `generateDebugPythonRequirements` failed with
+  "buildPython version 3.14.4 is incompatible" — Chaquopy .pyc
+  compilation uses the host Python, which must match the embedded
+  CPython 3.12, and GitHub runners default to 3.14. Fixed both
+  layers: the workflow pins Python 3.12 via actions/setup-python,
+  and Chaquopy `pyc { src/pip/stdlib = false }` so the build never
+  depends on the host Python version (local builds included). Cost
+  is only in-memory .py compilation on first Telegram open, which
+  is already lazy. No app behavior change, no backend redeploy.
