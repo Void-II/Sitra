@@ -1,0 +1,347 @@
+"""Telethon client carried over the G-net Apps Script relay.
+
+MTProto's HTTP transport is request/response shaped: one packet is
+POSTed to http://<dc-ip>/api and the response body is the next packet
+(the payload is MTProto-encrypted either way, so plain HTTP to the DC
+is the documented transport; HTTPS to a bare DC IP would fail cert
+validation in the Worker/script fetch). Telethon's stock
+ConnectionHttp only does HTTP *framing* over a persistent socket, so
+RelayConnection below replaces the socket entirely: every packet
+Telethon sends becomes one synchronous Kotlin relay-envelope POST
+(base64 binary body, see RelayClient), and the response bytes are
+queued back as the received packet.
+
+Unsolicited updates cannot arrive on their own over HTTP transport;
+while the Telegram tab is open a poll task issues updates.GetState
+every POLL_INTERVAL seconds and any updates piggybacked on RPC
+responses are delivered through the normal Telethon event handlers.
+Polling pauses when the tab closes (quota).
+
+All public functions are called from Kotlin (Chaquopy) on a worker
+thread and return JSON strings. A dedicated thread runs the asyncio
+loop Telethon lives on.
+"""
+
+import asyncio
+import json
+import threading
+import time
+
+from telethon import TelegramClient, events, functions
+from telethon.errors import (
+    PhoneNumberUnoccupiedError,
+    SessionPasswordNeededError,
+)
+from telethon.network.connection.connection import Connection
+from telethon.sessions import StringSession
+
+POLL_INTERVAL = 15.0
+
+_bridge = None  # Kotlin RelayBridge: post(url, bytes) -> bytes, on_event(json)
+
+
+def set_bridge(bridge):
+    global _bridge
+    _bridge = bridge
+
+
+class RelayConnection(Connection):
+    """Connection with no socket: packet == one relay POST."""
+
+    packet_codec = None
+
+    async def connect(self, timeout=None, ssl=None):
+        self._connected = True
+
+    async def disconnect(self):
+        self._connected = False
+
+    async def send(self, data):
+        if not self._connected:
+            raise ConnectionError("Not connected")
+        if _bridge is None:
+            raise ConnectionError("Relay bridge not set")
+        url = "http://{}/api".format(self._ip)
+        loop = asyncio.get_running_loop()
+        # The bridge blocks on the relay round-trip; keep it off the
+        # event loop so the poll task and timers keep running.
+        response = await loop.run_in_executor(
+            None, _bridge.post, url, bytes(data))
+        if response:
+            await self._recv_queue.put((bytes(response), None))
+
+    async def recv(self):
+        while self._connected:
+            result, err = await self._recv_queue.get()
+            if err:
+                raise err
+            if result:
+                return result
+        raise ConnectionError("Not connected")
+
+
+class _Client:
+    def __init__(self):
+        self.loop = None
+        self.thread = None
+        self.client = None
+        self.phone = None
+        self.phone_code_hash = None
+        self.poll_task = None
+        self.polling = False
+
+    # -- lifecycle ---------------------------------------------------
+    def start(self, api_id, api_hash, session_string):
+        self.stop()
+        self.loop = asyncio.new_event_loop()
+        self.thread = threading.Thread(
+            target=self._run_loop, name="gnet-telethon", daemon=True)
+        self.thread.start()
+        return self._call(self._start(api_id, api_hash, session_string))
+
+    def _run_loop(self):
+        asyncio.set_event_loop(self.loop)
+        self.loop.run_forever()
+
+    async def _start(self, api_id, api_hash, session_string):
+        session = StringSession(session_string or None)
+        self.client = TelegramClient(
+            session, int(api_id), api_hash,
+            connection=RelayConnection,
+            connection_retries=2,
+            request_retries=2,
+            retry_delay=2,
+            timeout=30,
+            device_model="G-net",
+            system_version="Android",
+            app_version="0.11.0",
+        )
+        self.client.add_event_handler(
+            self._on_new_message, events.NewMessage)
+        await self.client.connect()
+        authorized = await self.client.is_user_authorized()
+        return {
+            "auth": "ready" if authorized else "wait_phone",
+            "session": self.client.session.save(),
+        }
+
+    def stop(self):
+        if self.loop is not None:
+            try:
+                if self.client is not None:
+                    self._call(self._disconnect(), timeout=10)
+            except Exception:
+                pass
+            self.loop.call_soon_threadsafe(self.loop.stop)
+            if self.thread is not None:
+                self.thread.join(timeout=5)
+        self.loop = None
+        self.thread = None
+        self.client = None
+        self.poll_task = None
+        self.polling = False
+
+    async def _disconnect(self):
+        self.polling = False
+        if self.poll_task is not None:
+            self.poll_task.cancel()
+            self.poll_task = None
+        if self.client is not None:
+            await self.client.disconnect()
+
+    def _call(self, coro, timeout=120):
+        future = asyncio.run_coroutine_threadsafe(coro, self.loop)
+        return future.result(timeout=timeout)
+
+    def _session(self):
+        return self.client.session.save() if self.client else ""
+
+    # -- auth ---------------------------------------------------------
+    async def _send_code(self, phone):
+        self.phone = phone
+        sent = await self.client.send_code_request(phone)
+        self.phone_code_hash = sent.phone_code_hash
+        kind = type(sent.type).__name__.replace("SentCodeType", "")
+        return {
+            "auth": "wait_code",
+            "code_type": kind,
+            "session": self._session(),
+        }
+
+    async def _sign_in_code(self, code):
+        try:
+            await self.client.sign_in(
+                phone=self.phone, code=code,
+                phone_code_hash=self.phone_code_hash)
+        except SessionPasswordNeededError:
+            return {"auth": "wait_password", "session": self._session()}
+        except PhoneNumberUnoccupiedError:
+            return {"auth": "wait_registration",
+                    "session": self._session()}
+        return {"auth": "ready", "session": self._session()}
+
+    async def _sign_in_password(self, password):
+        await self.client.sign_in(password=password)
+        return {"auth": "ready", "session": self._session()}
+
+    async def _sign_up(self, code, first_name, last_name):
+        await self.client.sign_up(
+            code, first_name, last_name,
+            phone=self.phone,
+            phone_code_hash=self.phone_code_hash)
+        return {"auth": "ready", "session": self._session()}
+
+    async def _log_out(self):
+        await self.client.log_out()
+        return {"auth": "wait_phone", "session": ""}
+
+    # -- data ---------------------------------------------------------
+    async def _dialogs(self, limit):
+        out = []
+        async for dialog in self.client.iter_dialogs(limit=limit):
+            last = dialog.message
+            out.append({
+                "id": dialog.id,
+                "title": dialog.name or "Chat",
+                "last": (last.message or "") if last else "",
+                "unread": dialog.unread_count or 0,
+            })
+        return {"dialogs": out, "session": self._session()}
+
+    async def _history(self, chat_id, limit):
+        messages = await self.client.get_messages(
+            int(chat_id), limit=limit)
+        out = [{
+            "id": m.id,
+            "text": m.message or _media_label(m),
+            "outgoing": bool(m.out),
+            "date": int(m.date.timestamp()) if m.date else 0,
+        } for m in reversed(messages)]
+        return {"messages": out, "session": self._session()}
+
+    async def _send_message(self, chat_id, text):
+        message = await self.client.send_message(int(chat_id), text)
+        return {
+            "message": {
+                "id": message.id,
+                "text": message.message or text,
+                "outgoing": True,
+                "date": int(message.date.timestamp())
+                if message.date else int(time.time()),
+            },
+            "session": self._session(),
+        }
+
+    # -- updates polling ----------------------------------------------
+    async def _poll_loop(self):
+        while self.polling:
+            try:
+                await self.client(functions.updates.GetStateRequest())
+            except Exception:
+                pass  # next tick retries; errors surface on real calls
+            await asyncio.sleep(POLL_INTERVAL)
+
+    def set_polling(self, active):
+        if self.loop is None or self.client is None:
+            return {"ok": False}
+        if active and not self.polling:
+            self.polling = True
+            self.poll_task = asyncio.run_coroutine_threadsafe(
+                self._poll_loop(), self.loop)
+        elif not active:
+            self.polling = False
+        return {"ok": True}
+
+    async def _on_new_message(self, event):
+        if _bridge is None:
+            return
+        message = event.message
+        payload = json.dumps({
+            "chat_id": event.chat_id,
+            "message": {
+                "id": message.id,
+                "text": message.message or _media_label(message),
+                "outgoing": bool(message.out),
+                "date": int(message.date.timestamp())
+                if message.date else 0,
+            },
+        })
+        try:
+            _bridge.on_event(payload)
+        except Exception:
+            pass
+
+
+def _media_label(message):
+    if getattr(message, "photo", None):
+        return "[Photo]"
+    if getattr(message, "voice", None):
+        return "[Voice message]"
+    if getattr(message, "video", None):
+        return "[Video]"
+    if getattr(message, "document", None):
+        return "[File]"
+    if getattr(message, "sticker", None):
+        return "[Sticker]"
+    return ""
+
+
+_client = _Client()
+
+
+def _wrap(fn):
+    try:
+        return json.dumps(fn())
+    except Exception as e:  # surfaced in UI, never swallowed
+        return json.dumps({
+            "error": "{}: {}".format(type(e).__name__, e),
+            "session": _client._session(),
+        })
+
+
+def start(api_id, api_hash, session_string):
+    return _wrap(lambda: _client.start(api_id, api_hash, session_string))
+
+
+def stop():
+    return _wrap(lambda: (_client.stop(), {"ok": True})[1])
+
+
+def send_code(phone):
+    return _wrap(lambda: _client._call(_client._send_code(phone)))
+
+
+def sign_in_code(code):
+    return _wrap(lambda: _client._call(_client._sign_in_code(code)))
+
+
+def sign_in_password(password):
+    return _wrap(
+        lambda: _client._call(_client._sign_in_password(password)))
+
+
+def sign_up(code, first_name, last_name):
+    return _wrap(
+        lambda: _client._call(_client._sign_up(code, first_name, last_name)))
+
+
+def log_out():
+    return _wrap(lambda: _client._call(_client._log_out()))
+
+
+def dialogs(limit):
+    return _wrap(lambda: _client._call(_client._dialogs(int(limit))))
+
+
+def history(chat_id, limit):
+    return _wrap(
+        lambda: _client._call(_client._history(chat_id, int(limit))))
+
+
+def send_message(chat_id, text):
+    return _wrap(
+        lambda: _client._call(_client._send_message(chat_id, text)))
+
+
+def set_polling(active):
+    return _wrap(lambda: _client.set_polling(bool(active)))

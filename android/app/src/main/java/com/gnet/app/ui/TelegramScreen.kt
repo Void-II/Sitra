@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -24,9 +25,9 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -52,7 +53,6 @@ fun TelegramScreen(vm: GNetViewModel) {
     val auth by TelegramManager.auth.collectAsState()
     val error by TelegramManager.error.collectAsState()
     val status by TelegramManager.status.collectAsState()
-    val otherDeviceLink by TelegramManager.otherDeviceLink.collectAsState()
     val chats by TelegramManager.chats.collectAsState()
     val messages by TelegramManager.messages.collectAsState()
     val openChatId by TelegramManager.openChatId.collectAsState()
@@ -64,6 +64,11 @@ fun TelegramScreen(vm: GNetViewModel) {
     var draft by remember { mutableStateOf("") }
     var firstName by remember { mutableStateOf("") }
     var lastName by remember { mutableStateOf("") }
+
+    DisposableEffect(Unit) {
+        TelegramManager.setPolling(true)
+        onDispose { TelegramManager.setPolling(false) }
+    }
 
     val openChat = chats.firstOrNull { it.id == openChatId }
     if (auth == TgAuth.READY && openChat != null) {
@@ -149,7 +154,7 @@ fun TelegramScreen(vm: GNetViewModel) {
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader("Telegram", "Chats through the G-net proxy.")
+        PageHeader("Telegram", "Chats through the G-net relay.")
         SmallChip(status)
         if (auth == TgAuth.READY) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -218,10 +223,10 @@ fun TelegramScreen(vm: GNetViewModel) {
                             "Create your own api_id and api_hash at " +
                                 "my.telegram.org, API development " +
                                 "tools. They are stored encrypted on " +
-                                "this phone. With the proxy toggle on, " +
-                                "TDLib connects through the local " +
-                                "G-net SOCKS5 proxy before login, so " +
-                                "start the VPN or proxy first.",
+                                "this phone. Telegram traffic rides " +
+                                "the Apps Script relay as MTProto " +
+                                "HTTP transport, so configure a " +
+                                "deployment and auth key first.",
                         )
                     }
                     OutlinedTextField(
@@ -242,18 +247,6 @@ fun TelegramScreen(vm: GNetViewModel) {
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            "Via G-net proxy",
-                            Modifier.weight(1f),
-                        )
-                        Switch(
-                            checked = creds.useProxy,
-                            onCheckedChange = {
-                                creds = creds.copy(useProxy = it)
-                            },
-                        )
-                    }
                     when (auth) {
                         TgAuth.WAIT_PHONE -> {
                             OutlinedTextField(
@@ -327,7 +320,9 @@ fun TelegramScreen(vm: GNetViewModel) {
                             ) {
                                 androidx.compose.material3
                                     .CircularProgressIndicator(
-                                        Modifier.height(20.dp),
+                                        modifier = Modifier
+                                            .size(18.dp),
+                                        strokeWidth = 2.dp,
                                     )
                                 Text(status)
                             }
@@ -356,7 +351,7 @@ fun TelegramScreen(vm: GNetViewModel) {
                             Button(
                                 onClick = {
                                     TelegramManager.registerUser(
-                                        firstName, lastName,
+                                        firstName, lastName, code,
                                     )
                                 },
                                 enabled = firstName.isNotBlank(),
@@ -364,22 +359,6 @@ fun TelegramScreen(vm: GNetViewModel) {
                                 modifier = Modifier.fillMaxWidth()
                                     .height(48.dp),
                             ) { Text("Register") }
-                        }
-                        TgAuth.WAIT_OTHER_DEVICE -> {
-                            Text(
-                                "Open this link on a device where " +
-                                    "you are already logged in, or " +
-                                    "scan it as a QR code:",
-                                style = MaterialTheme.typography
-                                    .bodyMedium,
-                            )
-                            Text(
-                                otherDeviceLink ?: "",
-                                style = MaterialTheme.typography
-                                    .bodySmall,
-                                color = MaterialTheme.colorScheme
-                                    .primary,
-                            )
                         }
                         else -> {
                             Button(
@@ -389,8 +368,7 @@ fun TelegramScreen(vm: GNetViewModel) {
                                         context,
                                         creds.apiId.toIntOrNull() ?: 0,
                                         creds.apiHash,
-                                        creds.useProxy,
-                                        settings.socksPort,
+                                        settings,
                                     )
                                 },
                                 enabled = creds.apiId.isNotBlank() &&

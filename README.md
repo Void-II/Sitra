@@ -764,3 +764,17 @@ Honest caveats:
   proxy before login. Trust note: this is a young single-maintainer
   prebuilt native library holding a Telegram session; it is pinned and
   never auto-upgraded. Escape hatch is building TDLib from source.
+
+## v0.11.0
+
+- Telegram rewritten on Telethon (embedded CPython 3.12 via Chaquopy
+  16.0.0, arm64-v8a only, lazy init on first Telegram-tab use).
+  TDLib removed: its raw MTProto TCP stream cannot ride the
+  request/response Apps Script relay. Instead MTProto HTTP transport
+  is used — each packet is POSTed to http://<dc-ip>/api through the
+  relay envelope (binary base64 both ways; payload is MTProto
+  encrypted). Updates arrive piggybacked on RPC responses; while the
+  tab is open the client polls updates.GetState every 15s, paused
+  when the tab closes to save quota. Text-first: dialogs, history,
+  send/receive text; media shows as a label, no media download yet.
+  api_id/api_hash prefilled, session stored KeyStore-encrypted.

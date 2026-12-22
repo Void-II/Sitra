@@ -2,6 +2,7 @@ plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
     id("org.jetbrains.kotlin.plugin.compose")
+    id("com.chaquo.python")
 }
 
 android {
@@ -12,9 +13,9 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 25
-        versionName = "0.10.1"
-        // TDLib native lib is ~21MB per ABI; ship arm64 only.
+        versionCode = 26
+        versionName = "0.11.0"
+        // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }
 
@@ -79,6 +80,14 @@ dependencies {
     // BouncyCastle: per-user CA + on-the-fly leaf certificate generation.
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
-    // TDLib (Telegram client), pinned; see README trust note.
-    implementation("io.github.tdlib-android:core:0.1.6")
+}
+
+chaquopy {
+    defaultConfig {
+        version = "3.12"
+        pip {
+            install("telethon==1.36.0")
+            install("pyaes==1.6.1")
+        }
+    }
 }
