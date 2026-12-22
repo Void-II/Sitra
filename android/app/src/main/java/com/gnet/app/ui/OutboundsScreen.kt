@@ -147,11 +147,13 @@ fun OutboundsScreen(
                     InfoButton(
                         "Outbound sync",
                         "Definitions live in Cloudflare KV, managed " +
-                            "via ${if (settings.manageViaScript) {
+                            "via " +
+                            (if (settings.manageViaScript) {
                                 "Apps Script relay"
                             } else {
                                 "direct Worker API"
-                            }}. Set the admin key in Settings to " +
+                            }) +
+                            ". Set the admin key in Settings to " +
                             "manage outbounds. KV is eventually " +
                             "consistent — changes may take ~a minute " +
                             "to apply everywhere. Choose an outbound " +

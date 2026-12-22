@@ -16,6 +16,10 @@ and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-R
 > The Android app is native Kotlin (per-user random CA, Material UI).
 
 
+> **v0.7.2 (app only, no backend redeploy):** compile fixes for v0.7.1
+> (literal newlines in strings, bogus matchParentSize import, material3
+> 1.3 *Fixed* color roles removed).
+>
 > **v0.7.1 (app only, no backend redeploy):** UI cleanup — notes and
 > CA details behind info buttons, debug text out of the UI (details in
 > Logs), Selected tag replaced by a check mark, parallel relay and

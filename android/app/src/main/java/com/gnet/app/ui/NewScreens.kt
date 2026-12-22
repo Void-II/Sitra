@@ -124,30 +124,21 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
                         "from anyone else. Until the CA is " +
                         "installed, HTTPS fails in Chrome and only " +
                         "plain HTTP works." +
-                        (fingerprint?.let { "
-
-SHA-256: $it" } ?: "") +
-                        "
-
-1. Tap \"Save CA file\" and choose a " +
-                        "location (e.g. Downloads).
-" +
-                        "2. Tap \"Open CA settings\".
-" +
+                        (fingerprint?.let { "\n\nSHA-256: $it" } ?: "") +
+                        "\n\n1. Tap \"Save CA file\" and choose a " +
+                        "location (e.g. Downloads).\n" +
+                        "2. Tap \"Open CA settings\".\n" +
                         "3. Go to Encryption & credentials, then " +
                         "Install a certificate, then CA certificate, " +
-                        "and pick the saved relay-ca.crt file.
-" +
+                        "and pick the saved relay-ca.crt file.\n" +
                         "On Samsung: Biometrics and security, then " +
                         "Other security settings, then Install from " +
-                        "device storage, then CA certificate.
-" +
+                        "device storage, then CA certificate.\n" +
                         "Tip: search 'CA certificate' in the " +
                         "Settings search bar to jump straight to the " +
                         "installer. A screen lock " +
                         "(PIN/pattern/password) is required — " +
-                        "Android refuses CA installs without one.
-" +
+                        "Android refuses CA installs without one.\n" +
                         "Important: choose \"CA certificate\" when " +
                         "installing — not Wi-Fi or VPN/app " +
                         "certificate. Chrome trusts user CAs, but " +
@@ -441,7 +432,7 @@ fun AboutScreen(settings: GNetSettings) {
             ) {
                 GNetLogo(Modifier.size(72.dp))
                 Text(
-                    "G-net 0.7.1",
+                    "G-net 0.7.2",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
@@ -461,27 +452,21 @@ fun AboutScreen(settings: GNetSettings) {
             InfoButton(
                 "Setup summary",
                 "App, then Apps Script, then Cloudflare Worker, " +
-                    "then outbound.
-
-" +
+                    "then outbound.\n\n" +
                     "1. Worker: deploy worker.js, set AUTH_KEY and " +
                     "ADMIN_KEY secrets, bind KV namespace as " +
-                    "OUTBOUNDS_KV.
-" +
+                    "OUTBOUNDS_KV.\n" +
                     "2. Apps Script: paste Code.gs, set the same " +
                     "AUTH_KEY and your WORKER_URL (or leave it " +
                     "empty for script-direct only), deploy as Web " +
                     "App (execute as you, access: Anyone). Saving " +
                     "does not update a deployment — create a new " +
-                    "version after edits.
-" +
+                    "version after edits.\n" +
                     "3. App: add the deployment ID and auth key " +
                     "under VPN, then Setup, then Deployments. Save " +
                     "and install the CA under Setup, then CA " +
-                    "Certificate.
-
-" +
-                    "Codes below are as of this app version (0.7.1).",
+                    "Certificate.\n\n" +
+                    "Codes below are as of this app version (0.7.2).",
             )
         }
         SectionLabel("Related codes")

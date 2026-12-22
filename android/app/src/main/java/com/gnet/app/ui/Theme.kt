@@ -88,18 +88,6 @@ private val LightColors = lightColorScheme(
     surfaceContainer = Color(0xFFE9ECF6),
     surfaceContainerHigh = Color(0xFFE3E6F2),
     surfaceContainerHighest = Color(0xFFDDE0EE),
-    primaryFixed = Color(0xFFCFD8FF),
-    primaryFixedDim = Color(0xFFB8C5FF),
-    onPrimaryFixed = Color(0xFF0F1B4D),
-    onPrimaryFixedVariant = Color(0xFF2F407C),
-    secondaryFixed = Color(0xFFDCDFEF),
-    secondaryFixedDim = Color(0xFFBEC3DA),
-    onSecondaryFixed = Color(0xFF14161F),
-    onSecondaryFixedVariant = Color(0xFF3F445A),
-    tertiaryFixed = Color(0xFFF1D4F7),
-    tertiaryFixedDim = Color(0xFFDEB0E8),
-    onTertiaryFixed = Color(0xFF201023),
-    onTertiaryFixedVariant = Color(0xFF5B3663),
 )
 
 private val DarkColors = darkColorScheme(
@@ -139,18 +127,6 @@ private val DarkColors = darkColorScheme(
     surfaceContainer = Color(0xFF181A25),
     surfaceContainerHigh = Color(0xFF232634),
     surfaceContainerHighest = Color(0xFF2F3242),
-    primaryFixed = Color(0xFFCFD8FF),
-    primaryFixedDim = Color(0xFFB8C5FF),
-    onPrimaryFixed = Color(0xFF0F1B4D),
-    onPrimaryFixedVariant = Color(0xFF2F407C),
-    secondaryFixed = Color(0xFFDCDFEF),
-    secondaryFixedDim = Color(0xFFBEC3DA),
-    onSecondaryFixed = Color(0xFF14161F),
-    onSecondaryFixedVariant = Color(0xFF3F445A),
-    tertiaryFixed = Color(0xFFF1D4F7),
-    tertiaryFixedDim = Color(0xFFDEB0E8),
-    onTertiaryFixed = Color(0xFF201023),
-    onTertiaryFixedVariant = Color(0xFF5B3663),
 )
 
 /** B3 logo colors: dark loop-G, periwinkle arc, orange node. */
@@ -376,30 +352,6 @@ private fun lerpScheme(light: ColorScheme, dark: ColorScheme, f: Float): ColorSc
         ),
         surfaceContainerHighest = lerp(
             light.surfaceContainerHighest, dark.surfaceContainerHighest, f,
-        ),
-        primaryFixed = lerp(light.primaryFixed, dark.primaryFixed, f),
-        primaryFixedDim = lerp(light.primaryFixedDim, dark.primaryFixedDim, f),
-        onPrimaryFixed = lerp(light.onPrimaryFixed, dark.onPrimaryFixed, f),
-        onPrimaryFixedVariant = lerp(
-            light.onPrimaryFixedVariant, dark.onPrimaryFixedVariant, f,
-        ),
-        secondaryFixed = lerp(light.secondaryFixed, dark.secondaryFixed, f),
-        secondaryFixedDim = lerp(
-            light.secondaryFixedDim, dark.secondaryFixedDim, f,
-        ),
-        onSecondaryFixed = lerp(
-            light.onSecondaryFixed, dark.onSecondaryFixed, f,
-        ),
-        onSecondaryFixedVariant = lerp(
-            light.onSecondaryFixedVariant, dark.onSecondaryFixedVariant, f,
-        ),
-        tertiaryFixed = lerp(light.tertiaryFixed, dark.tertiaryFixed, f),
-        tertiaryFixedDim = lerp(
-            light.tertiaryFixedDim, dark.tertiaryFixedDim, f,
-        ),
-        onTertiaryFixed = lerp(light.onTertiaryFixed, dark.onTertiaryFixed, f),
-        onTertiaryFixedVariant = lerp(
-            light.onTertiaryFixedVariant, dark.onTertiaryFixedVariant, f,
         ),
     )
 
