@@ -850,3 +850,65 @@ Honest caveats:
 - **Redeploy reminder:** if the v0.11.4 `worker.js` was not yet
   pasted over the deployed Worker, do it now (keep secrets + KV
   binding); Code.gs unchanged.
+
+## v0.11.6
+
+- Settings → Relay options → **Web request timeout (seconds)**
+  (default 20, clamped 5-120, persisted + exported with the rest of
+  the config; old configs without it load as 20). Relayed web
+  requests send it as envelope `ft`, and the app-side read deadline
+  (timeout + 15s Apps Script overhead) and overall item deadline
+  scale with it — previously a flat 25s read / 45s deadline would
+  have cut off any value above ~20s. The script-direct fallback
+  inherits the same bound app-side. Telegram (fixed 55s `ft`),
+  diagnostics probes and downloader chunks are unchanged.
+- Includes v0.11.5 (Telegram ack-only `HttpWait(0,0,0)`); build
+  0.11.6 instead of 0.11.5. About version text corrected to match.
+- **Redeploy reminder:** the v0.11.4 `worker.js` (per-item `ft`)
+  still must be pasted over the deployed Worker if not done yet
+  (keep secrets + KV binding); Code.gs unchanged. No new backend
+  change in this version — on an old Worker the timeout setting
+  only bounds the app side, the Worker fetch stays capped at 20s.
+
+## v0.11.7
+
+- Telegram login card gains **Import session**: paste a Telethon
+  session string generated locally (same api_id/api_hash as in the
+  app) and it is validated on-device (parse only, no network),
+  stored KeyStore-encrypted like a normal login session, and used
+  to connect — an already-authorized session skips sendCode, for
+  when Telegram refuses to send a code to the api pair in use. A
+  string that does not parse is rejected and the stored session is
+  left untouched. The pasted string is never logged; treat it as
+  full account access and never share it.
+- Includes v0.11.6; build 0.11.7 instead of 0.11.6.
+- **Redeploy reminder:** no backend change in this version. The
+  v0.11.4 `worker.js` (per-item `ft`) still must be pasted over the
+  deployed Worker if not done yet (keep secrets + KV binding);
+  Code.gs unchanged.
+
+## v0.11.8
+
+- **Telegram routing fix (root cause of the API flood):** Telegram
+  packets no longer force the Worker `direct` outbound. They obey
+  the **selected outbound** like web traffic (HTTP proxy / SOCKS5 /
+  VLESS-WS through the Worker, script-direct allowed), with fallback
+  chain selected -> direct -> script-direct (deduped, bounded
+  attempts, outbound + attempt logged per packet). Forcing `direct`
+  egressed from a Cloudflare edge IP and Telegram flood-limited
+  sendCode from it; the same login through a chosen proxy worked.
+  Changing the selected outbound restarts Telegram with the new
+  bridge. Packets also pin `Accept-Encoding: identity` so proxy
+  paths never gzip MTProto replies. Worker test added for the
+  apiw1 HTTPS POST binary-body shape through the socket paths.
+- **Login with session string** is now a checkbox on the Telegram
+  login card that reveals the session textbox + Import button
+  (validated, KeyStore-encrypted, as in v0.11.7).
+- **Export session:** when logged in (or a session is stored),
+  Export session with a full-access warning and confirm dialog,
+  then copy to clipboard or share. The string is never logged.
+- Includes v0.11.7; build 0.11.8 instead of 0.11.7.
+- **Redeploy reminder:** no backend change in this version. The
+  v0.11.4 `worker.js` (per-item `ft`) still must be pasted over the
+  deployed Worker if not done yet (keep secrets + KV binding);
+  Code.gs unchanged.

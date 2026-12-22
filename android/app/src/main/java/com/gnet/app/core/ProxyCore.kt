@@ -729,6 +729,13 @@ class ProxyCore(
         headers: Map<String, String>, body: ByteArray,
     ): HttpResponse {
         val outbound = settings.outboundFor(host)
+        // Web-request timeout setting: `ft` caps the Worker's fetch;
+        // the app read deadline adds Apps Script overhead on top so
+        // the setting is actually reachable (a flat 25s read would
+        // cut off any ft above ~20s). The script-direct fallback
+        // copy below inherits both, bounding it app-side too
+        // (UrlFetchApp itself has no timeout option).
+        val webTimeoutMs = settings.webTimeoutSec.coerceIn(5, 120) * 1000
         val item = RelayItem(
             url = url,
             method = method,
@@ -738,14 +745,22 @@ class ProxyCore(
             followRedirects = true,
             outbound = outbound.inlineJson ?: outbound.id,
             outboundIsInline = outbound.inlineJson != null,
+            readTimeoutMs = webTimeoutMs + RELAY_OVERHEAD_MS,
+            fetchTimeoutMs = webTimeoutMs,
         )
         // Overall item deadline: dispatch never blocks indefinitely.
-        // Socket reads are bounded at 25s per exchange; this caps
-        // failover + fallback so Chrome gets a rendered 502 instead
-        // of hanging. Cancellation abandons the await; the batch
-        // may still complete in the background (at-least-once).
+        // Scales with the web timeout so one full attempt plus the
+        // script-direct fallback can both run; floor keeps the old
+        // 45s behavior for small timeouts. Caps failover + fallback
+        // so Chrome gets a rendered 502 instead of hanging.
+        // Cancellation abandons the await; the batch may still
+        // complete in the background (at-least-once).
+        val deadlineMs = maxOf(
+            ITEM_DEADLINE_MS,
+            2L * (webTimeoutMs + RELAY_OVERHEAD_MS),
+        )
         val result = runBlocking {
-            withTimeout(ITEM_DEADLINE_MS) {
+            withTimeout(deadlineMs) {
                 try {
                     relay.fetch(item)
                 } catch (e: Exception) {
@@ -1025,8 +1040,11 @@ class ProxyCore(
 
     companion object {
         private const val DOT_FAIL_CACHE_MS = 5 * 60_000L
-        /** Overall relay item deadline incl. failover + fallback. */
+        /** Overall relay item deadline floor incl. failover + fallback. */
         private const val ITEM_DEADLINE_MS = 45_000L
+        /** Apps Script leg overhead added over the web timeout for
+         *  the app-side socket read deadline. */
+        private const val RELAY_OVERHEAD_MS = 15_000
         private const val FRONT_IP_CACHE_MS = 10 * 60_000L
 
         /** Known DoH endpoint suffixes blocked when blockDoh is on. */

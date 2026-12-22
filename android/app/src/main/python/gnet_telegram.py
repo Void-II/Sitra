@@ -208,7 +208,7 @@ class _Client:
             timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.11.5",
+            app_version="0.11.8",
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)
@@ -393,8 +393,48 @@ def _wrap(fn):
         })
 
 
+def validate_session(session_string):
+    """Parse a candidate Telethon StringSession locally, no network.
+
+    For session-string import: an already-authorized session skips
+    sendCode entirely, which matters when Telegram refuses to send a
+    code to the api pair in use. Returns {"ok": true, "dc_id": n} or
+    {"ok": false, "error": "..."}. Deliberately not _wrap(): the
+    candidate is a full-access credential, so it is never logged,
+    echoed in an error, or mixed with the live client's session.
+    """
+    candidate = "".join((session_string or "").split())
+    if not candidate:
+        return json.dumps(
+            {"ok": False, "error": "Paste a session string first."})
+    try:
+        session = _load_telethon()["StringSession"](candidate)
+    except Exception:
+        return json.dumps({"ok": False, "error":
+            "That is not a valid Telethon session string. Copy the "
+            "whole string printed by the generator script, with "
+            "nothing added or cut off."})
+    key = session.auth_key.key if session.auth_key is not None else None
+    if not key or not any(key):
+        return json.dumps({"ok": False, "error":
+            "That session string has no auth key, so it is not "
+            "logged in. Generate it again and finish the login in "
+            "the generator script before copying the string."})
+    if session.dc_id not in WEB_DC_NAMES:
+        return json.dumps({"ok": False, "error":
+            "That session string points at an unknown Telegram "
+            "data center ({}).".format(session.dc_id)})
+    return json.dumps({"ok": True, "dc_id": session.dc_id})
+
+
 def start(api_id, api_hash, session_string):
     return _wrap(lambda: _client.start(api_id, api_hash, session_string))
+
+
+def export_session():
+    # Live session string for user-initiated export. Full-access
+    # credential: returned to Kotlin only, never logged here.
+    return json.dumps({"session": _client._session()})
 
 
 def stop():

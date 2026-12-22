@@ -68,20 +68,27 @@ class RelayBridge(private val settings: GNetSettings) {
         RelayClient(settings.copy(parallelRelay = false))
 
     fun post(url: String, body: ByteArray): ByteArray {
-        // Force the Worker 'direct' outbound regardless of the selected
-        // outbound (selected proxy/VLESS outbounds would add a hop and
-        // may not reach Telegram). If every direct attempt fails, one
-        // final script-direct attempt uses Google egress instead --
-        // possible now that the endpoint is a domain, which
-        // UrlFetchApp can fetch. Apps Script execution is slow/variable
-        // (2-10s+ observed) and the DC holds long-poll packets, hence
-        // the 90s read timeout + 55s Worker fetch ceiling (ft), immediate
-        // (unbatched) envelope, no script blacklisting from Telegram
-        // timeouts, and bridge-level retries with backoff.
+        // Telegram obeys the SELECTED outbound, like web traffic:
+        // forcing Worker 'direct' egressed from a Cloudflare edge IP
+        // and Telegram flood-limited sendCode from it (live
+        // 2026-12-22; the same login via the user's HTTP proxy
+        // worked). Fallback chain: selected (2 attempts; 1 if it is
+        // the slow script-direct) -> direct -> script-direct,
+        // deduped, so total attempts stay bounded. Script-direct is
+        // possible now that the endpoint is a domain UrlFetchApp can
+        // fetch. Apps Script execution is slow/variable (2-10s+
+        // observed) and the DC may hold packets, hence the 90s read
+        // timeout + 55s Worker fetch ceiling (ft), immediate
+        // (unbatched) envelope, and no script blacklisting from
+        // Telegram timeouts.
         val dc = url.substringAfter("://").substringBefore('/')
-        // Cap direct at 2: a held long-poll packet burning 3x20s
-        // before script-direct succeeded was the v0.11.3 stall.
-        val outbounds = listOf("direct", "direct", "script-direct")
+        val selected = settings.selectedOutboundId.ifBlank { "direct" }
+        val outbounds = buildList {
+            add(selected)
+            if (selected != "script-direct") add(selected)
+            if (selected != "direct") add("direct")
+            if (selected != "script-direct") add("script-direct")
+        }
         var lastError: Exception? = null
         for ((attempt, outbound) in outbounds.withIndex()) {
             val startedNs = System.nanoTime()
@@ -92,6 +99,11 @@ class RelayBridge(private val settings: GNetSettings) {
                     headers = mapOf(
                         "Content-Type" to
                             "application/x-www-form-urlencoded",
+                        // MTProto packet bytes must arrive raw: the
+                        // Worker socket paths otherwise offer gzip
+                        // and a gzipped reply would corrupt the
+                        // packet stream.
+                        "Accept-Encoding" to "identity",
                     ),
                     body = body,
                     contentType = "application/x-www-form-urlencoded",
@@ -214,6 +226,7 @@ object TelegramManager {
         appContext = context.applicationContext
         val fingerprint =
             "$apiId|${apiHash.hashCode()}|" +
+                settings.selectedOutboundId + "|" +
                 settings.scriptIds.joinToString(",")
         if (module != null && fingerprint == startedWith &&
             _auth.value != TgAuth.IDLE && _auth.value != TgAuth.ERROR
@@ -237,6 +250,96 @@ object TelegramManager {
             }.onFailure { fail(it) }
         }
     }
+
+    /**
+     * Import a Telethon StringSession generated outside the app
+     * (locally, with the same api pair). An already-authorized
+     * session skips sendCode, which Telegram may refuse for the
+     * api pair in use. The candidate is validated in Python first
+     * (parse only, no network) and the stored session is replaced
+     * only if it parses, so a bad paste cannot wipe a working
+     * login. The session string itself is never logged.
+     */
+    fun importSession(
+        context: Context,
+        apiId: Int,
+        apiHash: String,
+        settings: GNetSettings,
+        rawSession: String,
+    ) {
+        appContext = context.applicationContext
+        // Pasted strings often arrive wrapped across lines.
+        val candidate = rawSession.filterNot { it.isWhitespace() }
+        if (candidate.isEmpty()) {
+            _error.value = "Paste a Telethon session string first."
+            _status.value = "Session import"
+            return
+        }
+        _auth.value = TgAuth.STARTING
+        _status.value = "Checking session string..."
+        _error.value = null
+        scope.launch {
+            runCatching {
+                val mod = ensurePython(context)
+                val check = JSONObject(
+                    mod.callAttr("validate_session", candidate)
+                        .toString(),
+                )
+                if (!check.optBoolean("ok")) {
+                    _error.value = check.optString("error").ifBlank {
+                        "That is not a valid Telethon session string."
+                    }
+                    _status.value = "Session import failed"
+                    _auth.value = TgAuth.ERROR
+                    LogStore.log(
+                        "telegram",
+                        "session import rejected " +
+                            "(len=${candidate.length})",
+                    )
+                    return@launch
+                }
+                LogStore.log(
+                    "telegram",
+                    "session import accepted " +
+                        "dc=${check.optInt("dc_id")} " +
+                        "len=${candidate.length}",
+                )
+                runCatching { mod.callAttr("stop") }
+                TelegramCredentials.saveSession(context, candidate)
+                _chats.value = emptyList()
+                _messages.value = emptyList()
+                _openChatId.value = null
+                // Force start() past its already-running guard so
+                // the imported session is the one that connects.
+                startedWith = ""
+                _auth.value = TgAuth.IDLE
+                start(context, apiId, apiHash, settings)
+            }.onFailure { fail(it) }
+        }
+    }
+
+    /**
+     * Current Telethon session string for export, or "" if none.
+     * Prefers the live client's session (it rotates DC/auth state);
+     * falls back to the stored one. Caller must treat the result
+     * as a full-access credential: never log it.
+     */
+    fun exportSession(context: Context): String {
+        val live = runCatching {
+            module?.let {
+                JSONObject(it.callAttr("export_session").toString())
+                    .optString("session")
+            }
+        }.getOrNull().orEmpty()
+        if (live.isNotBlank()) {
+            TelegramCredentials.saveSession(context, live)
+            return live
+        }
+        return TelegramCredentials.loadSession(context)
+    }
+
+    fun hasStoredSession(context: Context): Boolean =
+        TelegramCredentials.loadSession(context).isNotBlank()
 
     /** Pause/resume update polling with tab visibility (quota). */
     fun setPolling(active: Boolean) {

@@ -165,6 +165,10 @@ data class GNetSettings(
     /** On relay failure/timeout via a Worker outbound, retry GET/HEAD
      *  once as Apps Script direct (script fetches, no Worker). */
     val relayFallbackScriptDirect: Boolean = true,
+    /** Web-request timeout (seconds) for relayed browsing: sent as
+     *  envelope `ft` (Worker clamps 1-120s); UI/fromJson clamp 5-120.
+     *  Telegram (fixed 55s) and downloads keep their own timeouts. */
+    val webTimeoutSec: Int = 20,
     // ── v0.7.0 appearance ──
     /** Material You dynamic color (Android 12+; ignored below).
      *  Takes precedence over [accentSeed] when on. */
@@ -248,6 +252,7 @@ data class GNetSettings(
         put("normalizeXGraphql", normalizeXGraphql)
         put("tunnelEnabled", tunnelEnabled)
         put("relayFallbackScriptDirect", relayFallbackScriptDirect)
+        put("webTimeoutSec", webTimeoutSec)
         put("dynamicColor", dynamicColor)
         put("accentColor", accentColor)
         put("amoled", amoled)
@@ -375,6 +380,7 @@ data class GNetSettings(
                 normalizeXGraphql = json.optBoolean("normalizeXGraphql", true),
                 tunnelEnabled = json.optBoolean("tunnelEnabled", false),
                 relayFallbackScriptDirect = json.optBoolean("relayFallbackScriptDirect", true),
+                webTimeoutSec = json.optInt("webTimeoutSec", 20).coerceIn(5, 120),
                 dynamicColor = json.optBoolean("dynamicColor", false),
                 accentColor = json.optLong("accentColor", 0L),
                 amoled = json.optBoolean("amoled", false),

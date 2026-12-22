@@ -970,6 +970,57 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         "fetching directly (no Worker).",
                     settings.relayFallbackScriptDirect,
                 ) { v -> vm.update { it.copy(relayFallbackScriptDirect = v) } }
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                var webTimeoutText by remember(settings.webTimeoutSec) {
+                    mutableStateOf(settings.webTimeoutSec.toString())
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        webTimeoutText,
+                        {
+                            webTimeoutText = it.filter(Char::isDigit)
+                                .take(3)
+                        },
+                        label = {
+                            Text("Web request timeout (seconds)")
+                        },
+                        singleLine = true, shape = FieldShape,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Number,
+                        ),
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Web request timeout",
+                        "How long to wait for a website to " +
+                            "respond through the relay " +
+                            "(5-120 seconds, default 20). Raise " +
+                            "it for slow sites, lower it to fail " +
+                            "faster. Web requests only — " +
+                            "Telegram and downloads keep their " +
+                            "own timeouts.",
+                    )
+                    Button(
+                        shape = PillShape,
+                        enabled = (webTimeoutText.toIntOrNull() ?: 0) > 0,
+                        onClick = {
+                            webTimeoutText.toIntOrNull()
+                                ?.takeIf { it > 0 }?.let { sec ->
+                                    vm.update {
+                                        it.copy(
+                                            webTimeoutSec = sec
+                                                .coerceIn(5, 120),
+                                        )
+                                    }
+                                }
+                        },
+                    ) { Text("Save") }
+                }
             }
         }
 

@@ -155,6 +155,35 @@ test('HTTP request builder: Proxy-Authorization on absolute-URI (407 fix)', () =
   assert.equal(h.proxyAuthValue({ type: 'http-proxy' }), null);
 });
 
+test('Telegram apiw1 shape: HTTPS POST binary body via proxy paths', () => {
+  // RelayBridge packet: POST https://<dc>.web.telegram.org/apiw1,
+  // binary MTProto body, Accept-Encoding identity. The socket paths
+  // (http-proxy CONNECT / socks5 + JS TLS, and VLESS) all send
+  // buildHttpRequest(norm, false) inside the tunnel, so assert that
+  // shape: origin-form, exact content-length, identity preserved
+  // (no gzip offer that would corrupt the packet reply), and the
+  // binary body byte-identical incl. 0x00/0xff.
+  const packet = new Uint8Array([0x00, 0xff, 0x10, 0x80, 0x7f, 0x00]);
+  const norm = h.normalizeItem(
+    { u: 'https://venus.web.telegram.org/apiw1', m: 'POST',
+      h: { 'Content-Type': 'application/x-www-form-urlencoded',
+           'Accept-Encoding': 'identity' },
+      ct: 'application/x-www-form-urlencoded',
+      b: h.bytesToBase64(packet), r: false, ft: 55000 },
+    new URL('https://venus.web.telegram.org/apiw1'));
+  const req = h.buildHttpRequest(norm, false);
+  const head = new TextDecoder().decode(
+    req.slice(0, req.length - packet.length));
+  assert.match(head, /^POST \/apiw1 HTTP\/1\.1\r\n/);
+  assert.match(head, /\r\nHost: venus\.web\.telegram\.org\r\n/);
+  assert.match(head, /\r\nAccept-Encoding: identity\r\n/);
+  assert.doesNotMatch(head, /gzip/);
+  assert.match(head, new RegExp(
+    '\\r\\nContent-Length: ' + packet.length + '\\r\\n'));
+  assert.deepEqual([...req.slice(req.length - packet.length)],
+    [...packet]);
+});
+
 test('collectWsBytes: captures close code/reason', async () => {
   const listeners = {};
   const ws = {

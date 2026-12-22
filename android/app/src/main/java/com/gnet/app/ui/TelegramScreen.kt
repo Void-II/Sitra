@@ -19,13 +19,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Send
+import android.content.Intent
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -36,7 +40,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -64,6 +70,92 @@ fun TelegramScreen(vm: GNetViewModel) {
     var draft by remember { mutableStateOf("") }
     var firstName by remember { mutableStateOf("") }
     var lastName by remember { mutableStateOf("") }
+    var sessionImport by remember { mutableStateOf("") }
+    var useSession by remember { mutableStateOf(false) }
+    var confirmExport by remember { mutableStateOf(false) }
+    var exportedSession by remember { mutableStateOf<String?>(null) }
+    val clipboard = LocalClipboardManager.current
+    val hasSession = remember(auth) {
+        TelegramManager.hasStoredSession(context)
+    }
+
+    if (confirmExport) {
+        AlertDialog(
+            onDismissRequest = { confirmExport = false },
+            title = { Text("Export session?") },
+            text = {
+                Text(
+                    "A Telethon session string gives full access " +
+                        "to your Telegram account, with no login " +
+                        "code needed. Anyone who gets it can read " +
+                        "and send as you. Only export it to a " +
+                        "place you control, and never share it.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmExport = false
+                    exportedSession =
+                        TelegramManager.exportSession(context)
+                            .ifBlank { null }
+                }) { Text("Export") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmExport = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+    exportedSession?.let { session ->
+        AlertDialog(
+            onDismissRequest = { exportedSession = null },
+            title = { Text("Session string") },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "Full account access. Keep it secret.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                    OutlinedTextField(
+                        session, {},
+                        readOnly = true,
+                        visualTransformation =
+                            PasswordVisualTransformation(),
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    clipboard.setText(AnnotatedString(session))
+                }) { Text("Copy") }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(onClick = {
+                        val intent = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_TEXT, session)
+                        }
+                        context.startActivity(
+                            Intent.createChooser(
+                                intent, "Export session",
+                            ),
+                        )
+                    }) { Text("Share") }
+                    TextButton(
+                        onClick = { exportedSession = null },
+                    ) { Text("Close") }
+                }
+            },
+        )
+    }
 
     DisposableEffect(Unit) {
         TelegramManager.setPolling(true)
@@ -168,6 +260,25 @@ fun TelegramScreen(vm: GNetViewModel) {
                     onClick = { TelegramManager.logOut() },
                     shape = PillShape,
                 ) { Text("Log out") }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Session",
+                    style = MaterialTheme.typography.titleSmall,
+                    modifier = Modifier.weight(1f),
+                )
+                InfoButton(
+                    "Export session",
+                    "Exports the current Telethon session " +
+                        "string so you can log in elsewhere " +
+                        "without a code. It gives full access " +
+                        "to your Telegram account: treat it " +
+                        "like a password and never share it.",
+                )
+                OutlinedButton(
+                    onClick = { confirmExport = true },
+                    shape = PillShape,
+                ) { Text("Export session") }
             }
             if (chats.isEmpty()) {
                 Text(
@@ -387,6 +498,91 @@ fun TelegramScreen(vm: GNetViewModel) {
                                     fontWeight = FontWeight.SemiBold,
                                 )
                             }
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(
+                            checked = useSession,
+                            onCheckedChange = { useSession = it },
+                        )
+                        Text(
+                            "Login with session string",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.weight(1f)
+                                .clickable { useSession = !useSession },
+                        )
+                        InfoButton(
+                            "Login with session string",
+                            "If Telegram will not send a login " +
+                                "code to this app, generate a " +
+                                "Telethon session string on your " +
+                                "own computer with the same api_id " +
+                                "and api_hash above, then paste it " +
+                                "here. Generate it locally only and " +
+                                "never share it: a session string " +
+                                "gives full access to your Telegram " +
+                                "account. It is stored encrypted on " +
+                                "this phone, the same as a session " +
+                                "from logging in here.",
+                        )
+                    }
+                    if (useSession) {
+                        OutlinedTextField(
+                            sessionImport, { sessionImport = it },
+                            label = { Text("Telethon session string") },
+                            visualTransformation =
+                                PasswordVisualTransformation(),
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val pasted = sessionImport
+                                sessionImport = ""
+                                TelegramCredentials.save(context, creds)
+                                TelegramManager.importSession(
+                                    context,
+                                    creds.apiId.toIntOrNull() ?: 0,
+                                    creds.apiHash,
+                                    settings,
+                                    pasted,
+                                )
+                            },
+                            enabled = sessionImport.isNotBlank() &&
+                                creds.apiId.isNotBlank() &&
+                                creds.apiHash.isNotBlank() &&
+                                auth != TgAuth.STARTING,
+                            shape = PillShape,
+                            modifier = Modifier.fillMaxWidth()
+                                .height(48.dp),
+                        ) { Text("Import session") }
+                    }
+                    if (hasSession) {
+                        Row(
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "Stored session",
+                                style = MaterialTheme.typography
+                                    .titleSmall,
+                                modifier = Modifier.weight(1f),
+                            )
+                            InfoButton(
+                                "Export session",
+                                "Exports the stored Telethon " +
+                                    "session string so you can " +
+                                    "log in elsewhere without a " +
+                                    "code. It gives full access " +
+                                    "to your Telegram account: " +
+                                    "treat it like a password " +
+                                    "and never share it.",
+                            )
+                            OutlinedButton(
+                                onClick = { confirmExport = true },
+                                shape = PillShape,
+                            ) { Text("Export session") }
                         }
                     }
                     if (auth != TgAuth.IDLE) {
