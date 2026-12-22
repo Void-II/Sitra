@@ -798,3 +798,21 @@ Honest caveats:
   depends on the host Python version (local builds included). Cost
   is only in-memory .py compilation on first Telegram open, which
   is already lazy. No app behavior change, no backend redeploy.
+
+## v0.11.3
+
+- Telegram DC HTTP 403 fixed. Root cause: packets went to the bare-IP
+  endpoint `http://<dc-ip>/api`, and Cloudflare Workers `fetch()`
+  refuses IP-literal URLs (403 with 17-byte body `error code: 1003`).
+  Packets now POST to the web-DC endpoint
+  `https://<dc-name>.web.telegram.org/apiw1` (pluto/venus/aurora/
+  vesta/flora by dc_id) — the same MTProto HTTP transport Telegram
+  Web uses. Verified live from a desktop egress: req_pq -> resPQ on
+  all five web DCs, and a full Telethon auth-key DH +
+  initConnection + help.getConfig over venus. Cloudflare/Google
+  egress to that endpoint is first exercised on device.
+- Bridge retries: 3x Worker `direct`, then 1x script-direct (Google
+  egress; possible now that the endpoint is a domain UrlFetchApp can
+  fetch). Errors now include status, endpoint, outbound and the
+  response-body preview, and the final failure logs its full stack
+  trace to Logs. No backend redeploy needed.

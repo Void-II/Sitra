@@ -1,10 +1,15 @@
 """Telethon client carried over the G-net Apps Script relay.
 
 MTProto's HTTP transport is request/response shaped: one packet is
-POSTed to http://<dc-ip>/api and the response body is the next packet
-(the payload is MTProto-encrypted either way, so plain HTTP to the DC
-is the documented transport; HTTPS to a bare DC IP would fail cert
-validation in the Worker/script fetch). Telethon's stock
+POSTed to the DC's web endpoint https://<dc-name>.web.telegram.org/apiw1
+and the response body is the next packet. The bare-IP form
+(http://<dc-ip>/api, Telethon's ConnectionHttp framing) cannot be used
+through the relay: Cloudflare Workers fetch() refuses IP-literal URLs
+(HTTP 403, 17-byte body "error code: 1003"), and Apps Script
+UrlFetchApp cannot fetch bare IPs either. The web-DC domain form is
+the same MTProto HTTP transport Telegram Web uses; verified live
+(req_pq -> resPQ on all five web DCs, full Telethon auth-key DH +
+initConnection + help.getConfig over venus). Telethon's stock
 ConnectionHttp only does HTTP *framing* over a persistent socket, so
 RelayConnection below replaces the socket entirely: every packet
 Telethon sends becomes one synchronous Kotlin relay-envelope POST
@@ -65,7 +70,8 @@ def _load_telethon():
                 raise ConnectionError("Not connected")
             if _bridge is None:
                 raise ConnectionError("Relay bridge not set")
-            url = "http://{}/api".format(self._ip)
+            name = WEB_DC_NAMES.get(self._dc_id, "venus")
+            url = "https://{}.web.telegram.org/apiw1".format(name)
             loop = asyncio.get_running_loop()
             response = await loop.run_in_executor(
                 None, _bridge.post, url, bytes(data))
@@ -95,6 +101,15 @@ def _load_telethon():
     return _tl
 
 POLL_INTERVAL = 15.0
+
+# MTProto web-DC hostnames by dc_id (Telegram Web endpoints).
+WEB_DC_NAMES = {
+    1: "pluto",
+    2: "venus",
+    3: "aurora",
+    4: "vesta",
+    5: "flora",
+}
 
 _bridge = None  # Kotlin RelayBridge: post(url, bytes) -> bytes, on_event(json)
 
@@ -139,7 +154,7 @@ class _Client:
             timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.11.1",
+            app_version="0.11.3",
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)

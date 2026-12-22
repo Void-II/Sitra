@@ -47,8 +47,15 @@ data class TgMessage(
 /**
  * Synchronous bridge called from Python (gnet_telegram.RelayConnection)
  * on a Python executor thread: one MTProto packet = one relay-envelope
- * POST to http://<dc-ip>/api, response body = next packet. Binary is
- * base64 inside the envelope both ways (RelayItem/RelayResult).
+ * POST to https://<dc-name>.web.telegram.org/apiw1, response body =
+ * next packet. Binary is base64 inside the envelope both ways
+ * (RelayItem/RelayResult).
+ *
+ * The bare-IP endpoint (http://<dc-ip>/api) is unusable through the
+ * relay: Cloudflare Workers fetch() refuses IP-literal URLs (HTTP 403,
+ * 17-byte body "error code: 1003" -- observed live 2026-12-22), and
+ * Apps Script UrlFetchApp cannot fetch bare IPs. The web-DC domain is
+ * the same MTProto HTTP transport Telegram Web uses.
  *
  * Parallel relay fan-out is forced off: duplicating an MTProto packet
  * to several scripts would send it twice.
@@ -61,17 +68,19 @@ class RelayBridge(private val settings: GNetSettings) {
         RelayClient(settings.copy(parallelRelay = false))
 
     fun post(url: String, body: ByteArray): ByteArray {
-        // Telegram DCs are bare IPs: Apps Script UrlFetchApp cannot
-        // fetch them ("address does not exist"), so script-direct and
-        // its fallback are forbidden here. Force the Worker 'direct'
-        // outbound (Cloudflare fetch to the DC IP) regardless of the
-        // selected outbound. Apps Script execution is slow/variable
+        // Force the Worker 'direct' outbound regardless of the selected
+        // outbound (selected proxy/VLESS outbounds would add a hop and
+        // may not reach Telegram). If every direct attempt fails, one
+        // final script-direct attempt uses Google egress instead --
+        // possible now that the endpoint is a domain, which
+        // UrlFetchApp can fetch. Apps Script execution is slow/variable
         // (2-10s+ observed), hence the 60s read timeout, immediate
         // (unbatched) envelope, no script blacklisting from Telegram
         // timeouts, and bridge-level retries with backoff.
         val dc = url.substringAfter("://").substringBefore('/')
+        val outbounds = listOf("direct", "direct", "direct", "script-direct")
         var lastError: Exception? = null
-        repeat(3) { attempt ->
+        for ((attempt, outbound) in outbounds.withIndex()) {
             val startedNs = System.nanoTime()
             try {
                 val item = RelayItem(
@@ -84,7 +93,7 @@ class RelayBridge(private val settings: GNetSettings) {
                     body = body,
                     contentType = "application/x-www-form-urlencoded",
                     followRedirects = false,
-                    outbound = "direct",
+                    outbound = outbound,
                     readTimeoutMs = 60_000,
                     immediate = true,
                     singleAttempt = true,
@@ -96,44 +105,57 @@ class RelayBridge(private val settings: GNetSettings) {
                 val ms = (System.nanoTime() - startedNs) / 1_000_000
                 LogStore.log(
                     "telegram",
-                    "packet dc=$dc up=${body.size}B " +
-                        "down=${result.body.size}B status=${result.status} " +
-                        "${ms}ms attempt=${attempt + 1}",
+                    "packet dc=$dc endpoint=$url outbound=$outbound " +
+                        "up=${body.size}B down=${result.body.size}B " +
+                        "status=${result.status} ${ms}ms " +
+                        "attempt=${attempt + 1}/${outbounds.size}",
                 )
                 if (result.status in 200..299) return result.body
-                if (result.status < 500) {
-                    throw IllegalStateException(
-                        "Telegram DC relay HTTP ${result.status}",
-                    )
-                }
+                // Include the DC/egress response body: a bare status
+                // hid the root cause last time (403 + 17B was
+                // Cloudflare "error code: 1003", IP-literal fetch).
                 lastError = IllegalStateException(
-                    "Telegram DC relay HTTP ${result.status}",
-                )
-            } catch (e: IllegalStateException) {
-                // Non-5xx HTTP errors above are not retryable; relay
-                // errors (timeout/script) arrive as other types or
-                // with a relay message — retry those.
-                val msg = e.message.orEmpty()
-                if (msg.startsWith("Telegram DC relay HTTP 4")) throw e
-                lastError = e
-                val ms = (System.nanoTime() - startedNs) / 1_000_000
-                LogStore.log(
-                    "telegram",
-                    "packet dc=$dc up=${body.size}B failed ${ms}ms " +
-                        "attempt=${attempt + 1}: ${e.message}",
+                    "Telegram DC relay HTTP ${result.status} " +
+                        "endpoint=$url outbound=$outbound " +
+                        "body=${bodyPreview(result.body)}",
                 )
             } catch (e: Exception) {
                 lastError = e
                 val ms = (System.nanoTime() - startedNs) / 1_000_000
                 LogStore.log(
                     "telegram",
-                    "packet dc=$dc up=${body.size}B failed ${ms}ms " +
-                        "attempt=${attempt + 1}: ${e.message}",
+                    "packet dc=$dc endpoint=$url outbound=$outbound " +
+                        "up=${body.size}B failed ${ms}ms " +
+                        "attempt=${attempt + 1}/${outbounds.size}: " +
+                        "${e.javaClass.simpleName}: ${e.message}",
                 )
             }
-            if (attempt < 2) Thread.sleep(1_000L * (attempt + 1) * 2)
+            if (attempt < outbounds.lastIndex) {
+                Thread.sleep(1_000L * (attempt + 1) * 2)
+            }
         }
-        throw lastError ?: IllegalStateException("Telegram relay failed")
+        val failure = lastError
+            ?: IllegalStateException("Telegram relay failed endpoint=$url")
+        // Self-contained failure record: full stack in Logs so a pasted
+        // log needs no follow-up questions.
+        LogStore.log(
+            "telegram",
+            "packet FAILED endpoint=$url up=${body.size}B " +
+                "after ${outbounds.size} attempts\n" +
+                failure.stackTraceToString(),
+        )
+        throw failure
+    }
+
+    /** Printable preview of an error body, for logs/UI. */
+    private fun bodyPreview(bytes: ByteArray): String {
+        if (bytes.isEmpty()) return "<empty>"
+        val text = bytes.take(200).toByteArray()
+            .toString(Charsets.UTF_8)
+            .map { if (it.code in 32..126) it else '.' }
+            .joinToString("")
+            .trim()
+        return "\"$text\" (${bytes.size}B)"
     }
 
     fun on_event(json: String) = TelegramManager.onPythonEvent(json)
