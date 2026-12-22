@@ -470,6 +470,14 @@ private fun CodeAssetCard(title: String, assetName: String) {
             "text/javascript"
         else -> "text/plain"
     }
+    val code by produceState<String?>(initialValue = null, assetName) {
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                context.assets.open(assetName).bufferedReader()
+                    .use { it.readText() }
+            }.getOrNull()
+        }
+    }
     val saveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(mimeType),
     ) { uri ->
@@ -479,14 +487,6 @@ private fun CodeAssetCard(title: String, assetName: String) {
                     it.write((code ?: "").toByteArray())
                 } != null
             }.getOrDefault(false)
-        }
-    }
-    val code by produceState<String?>(initialValue = null, assetName) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                context.assets.open(assetName).bufferedReader()
-                    .use { it.readText() }
-            }.getOrNull()
         }
     }
     RelayCard {
