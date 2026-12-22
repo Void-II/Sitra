@@ -11,7 +11,6 @@ import com.gnet.app.core.RelayClient
 import com.gnet.app.core.RelayItem
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
-import com.gnet.app.service.ProxyService
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -55,31 +54,86 @@ data class TgMessage(
  * to several scripts would send it twice.
  */
 class RelayBridge(private val settings: GNetSettings) {
+    // Always a dedicated client with parallel fan-out off: duplicating
+    // an MTProto packet to several scripts would send it twice, and
+    // the shared proxy relay may have fan-out enabled.
     private val relay: RelayClient =
-        ProxyService.core?.relay?.takeIf {
-            it.settings.scriptIds == settings.scriptIds &&
-                it.settings.authKey == settings.authKey
-        } ?: RelayClient(settings.copy(parallelRelay = false))
+        RelayClient(settings.copy(parallelRelay = false))
 
     fun post(url: String, body: ByteArray): ByteArray {
-        val item = RelayItem(
-            url = url,
-            method = "POST",
-            headers = mapOf(
-                "Content-Type" to "application/x-www-form-urlencoded",
-            ),
-            body = body,
-            contentType = "application/x-www-form-urlencoded",
-            followRedirects = false,
-            outbound = settings.selectedOutboundId,
-        )
-        val result = runBlocking { relay.fetch(item, useCache = false) }
-        if (result.status !in 200..299) {
-            throw IllegalStateException(
-                "Telegram DC relay HTTP ${result.status}",
-            )
+        // Telegram DCs are bare IPs: Apps Script UrlFetchApp cannot
+        // fetch them ("address does not exist"), so script-direct and
+        // its fallback are forbidden here. Force the Worker 'direct'
+        // outbound (Cloudflare fetch to the DC IP) regardless of the
+        // selected outbound. Apps Script execution is slow/variable
+        // (2-10s+ observed), hence the 60s read timeout, immediate
+        // (unbatched) envelope, no script blacklisting from Telegram
+        // timeouts, and bridge-level retries with backoff.
+        val dc = url.substringAfter("://").substringBefore('/')
+        var lastError: Exception? = null
+        repeat(3) { attempt ->
+            val startedNs = System.nanoTime()
+            try {
+                val item = RelayItem(
+                    url = url,
+                    method = "POST",
+                    headers = mapOf(
+                        "Content-Type" to
+                            "application/x-www-form-urlencoded",
+                    ),
+                    body = body,
+                    contentType = "application/x-www-form-urlencoded",
+                    followRedirects = false,
+                    outbound = "direct",
+                    readTimeoutMs = 60_000,
+                    immediate = true,
+                    singleAttempt = true,
+                    skipBlacklist = true,
+                )
+                val result = runBlocking {
+                    relay.fetch(item, useCache = false)
+                }
+                val ms = (System.nanoTime() - startedNs) / 1_000_000
+                LogStore.log(
+                    "telegram",
+                    "packet dc=$dc up=${body.size}B " +
+                        "down=${result.body.size}B status=${result.status} " +
+                        "${ms}ms attempt=${attempt + 1}",
+                )
+                if (result.status in 200..299) return result.body
+                if (result.status < 500) {
+                    throw IllegalStateException(
+                        "Telegram DC relay HTTP ${result.status}",
+                    )
+                }
+                lastError = IllegalStateException(
+                    "Telegram DC relay HTTP ${result.status}",
+                )
+            } catch (e: IllegalStateException) {
+                // Non-5xx HTTP errors above are not retryable; relay
+                // errors (timeout/script) arrive as other types or
+                // with a relay message — retry those.
+                val msg = e.message.orEmpty()
+                if (msg.startsWith("Telegram DC relay HTTP 4")) throw e
+                lastError = e
+                val ms = (System.nanoTime() - startedNs) / 1_000_000
+                LogStore.log(
+                    "telegram",
+                    "packet dc=$dc up=${body.size}B failed ${ms}ms " +
+                        "attempt=${attempt + 1}: ${e.message}",
+                )
+            } catch (e: Exception) {
+                lastError = e
+                val ms = (System.nanoTime() - startedNs) / 1_000_000
+                LogStore.log(
+                    "telegram",
+                    "packet dc=$dc up=${body.size}B failed ${ms}ms " +
+                        "attempt=${attempt + 1}: ${e.message}",
+                )
+            }
+            if (attempt < 2) Thread.sleep(1_000L * (attempt + 1) * 2)
         }
-        return result.body
+        throw lastError ?: IllegalStateException("Telegram relay failed")
     }
 
     fun on_event(json: String) = TelegramManager.onPythonEvent(json)
@@ -130,7 +184,7 @@ object TelegramManager {
     ) {
         appContext = context.applicationContext
         val fingerprint =
-            "$apiId|${apiHash.hashCode()}|${settings.selectedOutboundId}|" +
+            "$apiId|${apiHash.hashCode()}|" +
                 settings.scriptIds.joinToString(",")
         if (module != null && fingerprint == startedWith &&
             _auth.value != TgAuth.IDLE && _auth.value != TgAuth.ERROR

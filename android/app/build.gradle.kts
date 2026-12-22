@@ -13,8 +13,8 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 26
-        versionName = "0.11.0"
+        versionCode = 27
+        versionName = "0.11.1"
         // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -88,6 +88,13 @@ chaquopy {
         pip {
             install("telethon==1.36.0")
             install("pyaes==1.6.1")
+        }
+        // Bytecode precompilation (default on; explicit so a missing
+        // build Python is noticed): faster first Telegram open.
+        pyc {
+            src = true
+            pip = true
+            stdlib = true
         }
     }
 }

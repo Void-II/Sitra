@@ -41,6 +41,14 @@ data class RelayItem(
     /** Outbound id, or inline outbound JSON object string. */
     val outbound: String = "direct",
     val outboundIsInline: Boolean = false,
+    /** Socket read timeout for this item's envelope (not serialized). */
+    val readTimeoutMs: Int = 25_000,
+    /** Bypass the batching queue (latency-sensitive single packets). */
+    val immediate: Boolean = false,
+    /** One envelope attempt only; caller owns retries. */
+    val singleAttempt: Boolean = false,
+    /** Timeouts on this item must not blacklist the script. */
+    val skipBlacklist: Boolean = false,
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("u", url)
@@ -185,6 +193,16 @@ class RelayClient(
 
     suspend fun fetch(item: RelayItem, useCache: Boolean = true): RelayResult {
         val host = hostOf(item.url)
+        if (item.immediate) {
+            return try {
+                val result = execute(listOf(item)).first()
+                SiteStats.record(host, result.body.size.toLong(), cacheHit = null)
+                result
+            } catch (e: Exception) {
+                SiteStats.record(host, 0, cacheHit = null)
+                throw e
+            }
+        }
         if (useCache && settings.cacheEnabled && item.method == "GET") {
             val key = item.cacheKey(settings.normalizeXGraphql)
             synchronized(cache) {
@@ -332,7 +350,11 @@ class RelayClient(
         var lastError: Exception? = null
         // Fail over across scripts; with a single script, retry once
         // on a forced-fresh connection (timeout/stale are retryable).
-        val attempts = if (ids.size == 1) 2 else minOf(ids.size, 3)
+        val attempts = when {
+            items.any { it.singleAttempt } -> 1
+            ids.size == 1 -> 2
+            else -> minOf(ids.size, 3)
+        }
         repeat(attempts) { attempt ->
             val id = nextScript(ids)
             try {
@@ -441,7 +463,10 @@ class RelayClient(
                 val startedNs = System.nanoTime()
                 val trace = RelayTrace()
                 val responseBody = try {
-                    postToAppsScript(scriptId, payload, trace, forceFresh)
+                    postToAppsScript(
+                        scriptId, payload, trace, forceFresh,
+                        readTimeoutMs = items.maxOf { it.readTimeoutMs },
+                    )
                 } catch (e: Exception) {
                     LogStore.log(
                         "relay",
@@ -479,8 +504,9 @@ class RelayClient(
             } catch (e: Exception) {
                 state.errors.incrementAndGet()
                 val msg = e.message.orEmpty().lowercase()
-                if (e is SocketTimeoutException || "timeout" in msg ||
-                    "timed out" in msg
+                if (!items.any { it.skipBlacklist } &&
+                    (e is SocketTimeoutException || "timeout" in msg ||
+                        "timed out" in msg)
                 ) {
                     // Repeated timeouts: brief blacklist so failover
                     // prefers other scripts (2 min, not quota's 10).
@@ -495,7 +521,9 @@ class RelayClient(
                         )
                     }
                 }
-                if ("429" in msg || "quota" in msg || "too many" in msg) {
+                if (!items.any { it.skipBlacklist } &&
+                    ("429" in msg || "quota" in msg || "too many" in msg)
+                ) {
                     blacklist(state, msg.take(60))
                 }
                 publishScriptStats()
@@ -634,6 +662,7 @@ class RelayClient(
         sni: String,
         hostKey: String,
         forceFresh: Boolean = false,
+        readTimeoutMs: Int = RELAY_READ_TIMEOUT_MS,
     ): Pair<PooledConn, Boolean> {
         if (!forceFresh) {
             synchronized(poolLock) {
@@ -643,14 +672,14 @@ class RelayClient(
                 }
                 if (idx >= 0) {
                     val conn = idlePool.removeAt(idx)
-                    runCatching { conn.socket.soTimeout = RELAY_READ_TIMEOUT_MS }
+                    runCatching { conn.socket.soTimeout = readTimeoutMs }
                     return conn to true
                 }
             }
         }
         val ip = settings.googleIp
         val socket = TlsUtil.connectPinned(ip, 443, sni)
-        socket.soTimeout = RELAY_READ_TIMEOUT_MS
+        socket.soTimeout = readTimeoutMs
         return PooledConn(
             socket, BufferedInputStream(socket.inputStream),
             sni, ip, hostKey, System.currentTimeMillis(),
@@ -708,6 +737,7 @@ class RelayClient(
         payload: ByteArray?,
         trace: RelayTrace? = null,
         forceFreshFirst: Boolean = false,
+        readTimeoutMs: Int = RELAY_READ_TIMEOUT_MS,
     ): HttpResponse {
         var retried = false
         var forceFresh = forceFreshFirst
@@ -715,7 +745,7 @@ class RelayClient(
             else "redirect GET response"
         while (true) {
             val borrowStart = System.nanoTime()
-            val (conn, wasPooled) = borrow(sni, hostKey, forceFresh)
+            val (conn, wasPooled) = borrow(sni, hostKey, forceFresh, readTimeoutMs)
             trace?.mark(
                 if (wasPooled) "borrow-pooled" else "connect/TLS",
                 borrowStart,
@@ -788,6 +818,7 @@ class RelayClient(
         payload: ByteArray,
         trace: RelayTrace? = null,
         forceFresh: Boolean = false,
+        readTimeoutMs: Int = RELAY_READ_TIMEOUT_MS,
     ): ByteArray {
         // Pinned SNI (e.g. www.google.com) is used for BOTH the POST
         // and the redirect GET: nextSni() returns the pin, and the
@@ -802,14 +833,17 @@ class RelayClient(
             append("Accept: application/json\r\n")
             append("Connection: keep-alive\r\n\r\n")
         }
-        val resp = exchange(sni, SCRIPT_HOST, "POST", head, payload, trace, forceFresh)
+        val resp = exchange(
+            sni, SCRIPT_HOST, "POST", head, payload, trace, forceFresh,
+            readTimeoutMs,
+        )
         if (resp.status in 301..308) {
             val location = HttpUtil.headerOf(resp.headers, "location")
                 ?: throw IllegalStateException("redirect without Location")
             // Same fronted SNI, but a DIFFERENT pool host key: the
             // POST connection is never reused cross-host.
             trace?.mark("redirect HTTP ${resp.status}", System.nanoTime())
-            return followRedirect(location, sni, trace)
+            return followRedirect(location, sni, trace, readTimeoutMs)
         }
         if (resp.status !in 200..299) {
             throw IllegalStateException("Apps Script HTTP ${resp.status}")
@@ -821,37 +855,48 @@ class RelayClient(
         location: String,
         sni: String,
         trace: RelayTrace? = null,
+        readTimeoutMs: Int = RELAY_READ_TIMEOUT_MS,
     ): ByteArray {
-        val uri = URI(location)
-        val host = uri.host ?: throw IllegalStateException("bad redirect host")
-        val port = if (uri.port > 0) uri.port else 443
-        val path = (uri.rawPath.ifBlank { "/" }) +
-            (uri.rawQuery?.let { "?$it" } ?: "")
-        // The redirect target is a Google host: reach it through the same
-        // pinned-IP + fronted-SNI tunnel, real host inside.
-        val head = buildString {
-            append("GET ").append(path).append(" HTTP/1.1\r\n")
-            append("Host: ").append(host)
-            if (port != 443) append(':').append(port)
-            append("\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n")
+        var current = location
+        // Apps Script occasionally chains a second 302 on the
+        // googleusercontent target; follow up to 3 redirects total.
+        repeat(3) {
+            val uri = URI(current)
+            val host = uri.host ?: throw IllegalStateException("bad redirect host")
+            val port = if (uri.port > 0) uri.port else 443
+            val path = (uri.rawPath.ifBlank { "/" }) +
+                (uri.rawQuery?.let { "?$it" } ?: "")
+            // The redirect target is a Google host: reach it through
+            // the same pinned-IP + fronted-SNI tunnel, real host inside.
+            val head = buildString {
+                append("GET ").append(path).append(" HTTP/1.1\r\n")
+                append("Host: ").append(host)
+                if (port != 443) append(':').append(port)
+                append("\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n")
+            }
+            val resp = try {
+                exchange(
+                    sni, host, "GET", head, payload = null, trace = trace,
+                    readTimeoutMs = readTimeoutMs,
+                )
+            } catch (e: Exception) {
+                LogStore.log("relay", "redirect GET $host failed: ${e.message}")
+                throw e
+            }
+            if (resp.status in 301..308) {
+                val next = HttpUtil.headerOf(resp.headers, "location")
+                    ?: throw IllegalStateException("redirect without Location")
+                trace?.mark("redirect HTTP ${resp.status}", System.nanoTime())
+                current = next
+                return@repeat
+            }
+            if (resp.status !in 200..299) {
+                LogStore.log("relay", "redirect GET $host -> HTTP ${resp.status}")
+                throw IllegalStateException("redirect target HTTP ${resp.status}")
+            }
+            return maybeGunzip(resp)
         }
-        val resp = try {
-            exchange(sni, host, "GET", head, payload = null, trace = trace)
-        } catch (e: Exception) {
-            LogStore.log(
-                "relay",
-                "redirect GET $host failed: ${e.message}",
-            )
-            throw e
-        }
-        if (resp.status !in 200..299) {
-            LogStore.log(
-                "relay",
-                "redirect GET $host -> HTTP ${resp.status}",
-            )
-            throw IllegalStateException("redirect target HTTP ${resp.status}")
-        }
-        return maybeGunzip(resp)
+        throw IllegalStateException("too many Apps Script redirects")
     }
 
     /** Apps Script/Google may gzip the envelope JSON even though we

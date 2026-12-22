@@ -24,16 +24,75 @@ loop Telethon lives on.
 
 import asyncio
 import json
+import os
 import threading
 import time
 
-from telethon import TelegramClient, events, functions
-from telethon.errors import (
-    PhoneNumberUnoccupiedError,
-    SessionPasswordNeededError,
-)
-from telethon.network.connection.connection import Connection
-from telethon.sessions import StringSession
+os.environ.setdefault("PYTHONDONTWRITEBYTECODE", "1")
+
+# Telethon imported lazily on first start, not module import: it pulls
+# the full TL schema and dominated the 7.9s first-open init on device.
+_tl = None
+
+
+def _load_telethon():
+    global _tl
+    if _tl is not None:
+        return _tl
+    started = time.time()
+    from telethon import TelegramClient, events, functions
+    from telethon.errors import (
+        PhoneNumberUnoccupiedError,
+        SessionPasswordNeededError,
+    )
+    from telethon.network.connection.connection import Connection
+    from telethon.sessions import StringSession
+
+    class RelayConnection(Connection):
+        """Connection with no socket: packet == one relay POST."""
+
+        packet_codec = None
+
+        async def connect(self, timeout=None, ssl=None):
+            self._connected = True
+            self._recv_queue = asyncio.Queue()
+
+        async def disconnect(self):
+            self._connected = False
+
+        async def send(self, data):
+            if not self._connected:
+                raise ConnectionError("Not connected")
+            if _bridge is None:
+                raise ConnectionError("Relay bridge not set")
+            url = "http://{}/api".format(self._ip)
+            loop = asyncio.get_running_loop()
+            response = await loop.run_in_executor(
+                None, _bridge.post, url, bytes(data))
+            if response:
+                await self._recv_queue.put((bytes(response), None))
+
+        async def recv(self):
+            while self._connected:
+                result, err = await self._recv_queue.get()
+                if err:
+                    raise err
+                if result:
+                    return result
+            raise ConnectionError("Not connected")
+
+    _tl = {
+        "TelegramClient": TelegramClient,
+        "events": events,
+        "functions": functions,
+        "PhoneNumberUnoccupiedError": PhoneNumberUnoccupiedError,
+        "SessionPasswordNeededError": SessionPasswordNeededError,
+        "StringSession": StringSession,
+        "RelayConnection": RelayConnection,
+    }
+    print("telethon import {}ms".format(
+        int((time.time() - started) * 1000)))
+    return _tl
 
 POLL_INTERVAL = 15.0
 
@@ -43,41 +102,6 @@ _bridge = None  # Kotlin RelayBridge: post(url, bytes) -> bytes, on_event(json)
 def set_bridge(bridge):
     global _bridge
     _bridge = bridge
-
-
-class RelayConnection(Connection):
-    """Connection with no socket: packet == one relay POST."""
-
-    packet_codec = None
-
-    async def connect(self, timeout=None, ssl=None):
-        self._connected = True
-
-    async def disconnect(self):
-        self._connected = False
-
-    async def send(self, data):
-        if not self._connected:
-            raise ConnectionError("Not connected")
-        if _bridge is None:
-            raise ConnectionError("Relay bridge not set")
-        url = "http://{}/api".format(self._ip)
-        loop = asyncio.get_running_loop()
-        # The bridge blocks on the relay round-trip; keep it off the
-        # event loop so the poll task and timers keep running.
-        response = await loop.run_in_executor(
-            None, _bridge.post, url, bytes(data))
-        if response:
-            await self._recv_queue.put((bytes(response), None))
-
-    async def recv(self):
-        while self._connected:
-            result, err = await self._recv_queue.get()
-            if err:
-                raise err
-            if result:
-                return result
-        raise ConnectionError("Not connected")
 
 
 class _Client:
@@ -104,20 +128,21 @@ class _Client:
         self.loop.run_forever()
 
     async def _start(self, api_id, api_hash, session_string):
-        session = StringSession(session_string or None)
-        self.client = TelegramClient(
+        tl = _load_telethon()
+        session = tl["StringSession"](session_string or None)
+        self.client = tl["TelegramClient"](
             session, int(api_id), api_hash,
-            connection=RelayConnection,
-            connection_retries=2,
-            request_retries=2,
+            connection=tl["RelayConnection"],
+            connection_retries=1,
+            request_retries=1,
             retry_delay=2,
-            timeout=30,
+            timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.11.0",
+            app_version="0.11.1",
         )
         self.client.add_event_handler(
-            self._on_new_message, events.NewMessage)
+            self._on_new_message, tl["events"].NewMessage)
         await self.client.connect()
         authorized = await self.client.is_user_authorized()
         return {
@@ -149,7 +174,7 @@ class _Client:
         if self.client is not None:
             await self.client.disconnect()
 
-    def _call(self, coro, timeout=120):
+    def _call(self, coro, timeout=300):
         future = asyncio.run_coroutine_threadsafe(coro, self.loop)
         return future.result(timeout=timeout)
 
@@ -173,9 +198,9 @@ class _Client:
             await self.client.sign_in(
                 phone=self.phone, code=code,
                 phone_code_hash=self.phone_code_hash)
-        except SessionPasswordNeededError:
+        except _tl["SessionPasswordNeededError"]:
             return {"auth": "wait_password", "session": self._session()}
-        except PhoneNumberUnoccupiedError:
+        except _tl["PhoneNumberUnoccupiedError"]:
             return {"auth": "wait_registration",
                     "session": self._session()}
         return {"auth": "ready", "session": self._session()}
@@ -236,7 +261,7 @@ class _Client:
     async def _poll_loop(self):
         while self.polling:
             try:
-                await self.client(functions.updates.GetStateRequest())
+                await self.client(_tl["functions"].updates.GetStateRequest())
             except Exception:
                 pass  # next tick retries; errors surface on real calls
             await asyncio.sleep(POLL_INTERVAL)

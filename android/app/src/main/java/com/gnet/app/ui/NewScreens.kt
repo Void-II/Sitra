@@ -307,7 +307,7 @@ fun AboutScreen(settings: GNetSettings) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "G-net 0.11.0",
+                    "G-net 0.11.1",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -342,7 +342,7 @@ fun AboutScreen(settings: GNetSettings) {
                     "under VPN, then Setup, then Deployments. Save " +
                     "and install the CA under Setup, then CA " +
                     "Certificate.\n\n" +
-                    "Codes below are as of this app version (0.11.0).",
+                    "Codes below are as of this app version (0.11.1).",
             )
         }
         SectionLabel("Related codes")
