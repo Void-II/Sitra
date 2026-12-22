@@ -1056,6 +1056,76 @@ test('tls-js: ECDSA cert chain + CertificateVerify', async (t) => {
   sock.destroy();
 });
 
+
+// TLS 1.2-only servers (observed: some venus.web.telegram.org edges
+// answer a 1.3-only ClientHello with alert protocol_version).
+async function tls12RoundTrip(t, ec, ciphers) {
+  const { key, cert } = makeTestCerts(ec);
+  const server = https.createServer({
+    key, cert, minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2', ciphers,
+  }, (req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+      res.end(Buffer.concat(chunks));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const port = server.address().port;
+  const sock = net.connect(port, '127.0.0.1');
+  await new Promise((r) => sock.once('connect', r));
+  t.after(() => sock.destroy());
+  const reader = new (class {
+    constructor() { this.buf = Buffer.alloc(0); this.waiters = [];
+      sock.on('data', (c) => { this.buf = Buffer.concat([this.buf, c]); this.pump(); }); }
+    pump() { while (this.waiters.length && this.buf.length >= this.waiters[0].n) {
+      const w = this.waiters.shift(); const out = this.buf.slice(0, w.n);
+      this.buf = this.buf.slice(w.n); w.resolve(new Uint8Array(out)); } }
+    readExact(n) { return new Promise((resolve) => { this.waiters.push({ n, resolve }); this.pump(); }); }
+  })();
+  const tls = await h._tls.tlsConnect(
+    { readExact: (n) => reader.readExact(n),
+      write: async (b) => { sock.write(b); } },
+    'localhost', {});
+  assert.equal(tls.version, '1.2');
+  const packet = Buffer.from([0x00, 0xff, 0x10, 0x80, 0x7f, 0x00, 0x01]);
+  await tls.write(new TextEncoder().encode(
+    'POST /apiw1 HTTP/1.1\r\nHost: localhost\r\n' +
+    'Content-Type: application/x-www-form-urlencoded\r\n' +
+    'Accept-Encoding: identity\r\n' +
+    `Content-Length: ${packet.length}\r\nConnection: close\r\n\r\n`));
+  await tls.write(new Uint8Array(packet));
+  const body = Buffer.from(await tls.readToEnd(1024 * 1024));
+  assert.ok(body.includes(packet), 'binary packet echoed over TLS 1.2');
+}
+
+test('tls-js: TLS 1.2 fallback, ECDHE-RSA-AES128-GCM-SHA256', async (t) => {
+  await tls12RoundTrip(t, false, 'ECDHE-RSA-AES128-GCM-SHA256');
+});
+
+test('tls-js: TLS 1.2 fallback, ECDHE-ECDSA-AES256-GCM-SHA384', async (t) => {
+  await tls12RoundTrip(t, true, 'ECDHE-ECDSA-AES256-GCM-SHA384');
+});
+
+test('tls-js: ClientHello offers TLS 1.3 and 1.2 + 1.2 GCM suites', async () => {
+  const share = {
+    group: 0x001d, name: 'x25519', pair: null, pub: new Uint8Array(32).fill(7),
+  };
+  const hello = Buffer.from(h._tls.buildClientHello({
+    hostname: 'venus.web.telegram.org',
+    random: new Uint8Array(32), sessionId: new Uint8Array(32),
+    shares: [share],
+  }));
+  // supported_versions ext (002b) listing 0304,0303; 1.2 suites present.
+  assert.ok(hello.includes(Buffer.from([0x00, 0x2b, 0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03])));
+  for (const suite of [0xc02f, 0xc02b, 0xc030, 0xc02c]) {
+    assert.ok(hello.includes(Buffer.from([suite >> 8, suite & 0xff])),
+      `suite ${suite.toString(16)} offered`);
+  }
+});
+
 test('range forwarding: Range header kept, 206 + Content-Range preserved', async () => {
   // Downloader path A relies on this end to end.
   const norm = h.normalizeItem(
@@ -1097,4 +1167,84 @@ test('range forwarding: Range header kept, 206 + Content-Range preserved', async
   } finally {
     setFetch(async () => { throw new Error('fetch not stubbed in this test'); });
   }
+});
+
+// ── Mock VLESS-WS server (fake fetch Upgrade + fake WebSocket) ──────────────
+function mockVlessServer(onFirstMessage) {
+  const listeners = {};
+  const sent = [];
+  const ws = {
+    accept() {},
+    addEventListener: (n, fn) => { (listeners[n] ??= []).push(fn); },
+    send(bytes) {
+      sent.push(new Uint8Array(bytes));
+      if (sent.length === 1) queueMicrotask(() => onFirstMessage(api, sent));
+    },
+    close() {},
+  };
+  const api = {
+    sent,
+    emit(bytes) {
+      const buf = new Uint8Array(bytes);
+      for (const fn of listeners.message ?? [])
+        fn({ data: buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.length) });
+    },
+    close(code = 1000, reason = '') {
+      for (const fn of listeners.close ?? []) fn({ code, reason });
+    },
+  };
+  setFetch(async () => ({ status: 101, webSocket: ws }));
+  return api;
+}
+const vlessNorm = () => h.normalizeItem(
+  { u: 'http://example.com/', m: 'GET', r: false },
+  new URL('http://example.com/'));
+const vlessOut = { type: 'vless-ws', url: 'wss://v.example/ws',
+  uuid: '12345678-1234-4000-8000-123456789abc', host: 'v.example' };
+const httpOk = new TextEncoder().encode(
+  'HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok');
+
+test('vless-ws mock: header own message, correct response', async () => {
+  const srv = mockVlessServer((api) => {
+    api.emit(new Uint8Array([0, 0, ...httpOk]));
+    api.close();
+  });
+  const r = await h.viaVlessWs(vlessNorm(), vlessOut, { selfHost: 'x' }, 0);
+  assert.equal(r.s, 200);
+  // First WS message is exactly the VLESS header (no payload coalesced):
+  // 1+16+1+1+2+1+1+11 = 34 for example.com:80.
+  assert.equal(srv.sent[0].length, 34);
+  assert.equal(srv.sent[0][0], 0);
+  assert.match(new TextDecoder().decode(srv.sent[1]), /^GET \/ HTTP\/1\.1/);
+});
+
+test('vless-ws mock: split response header + addons', async () => {
+  mockVlessServer(async (api) => {
+    api.emit(new Uint8Array([0]));            // version alone
+    api.emit(new Uint8Array([3, 1, 2]));      // addon len 3, 2 addon bytes
+    api.emit(new Uint8Array([3, ...httpOk])); // last addon + response
+    api.close();
+  });
+  const r = await h.viaVlessWs(vlessNorm(), vlessOut, { selfHost: 'x' }, 0);
+  assert.equal(r.s, 200);
+});
+
+test('vless-ws mock: 13-byte text rejection is diagnosed', async () => {
+  mockVlessServer((api) => {
+    api.emit(new TextEncoder().encode('Unauthorized\n')); // 13 bytes
+    api.close(1000);
+  });
+  await assert.rejects(
+    h.viaVlessWs(vlessNorm(), vlessOut, { selfHost: 'x' }, 0),
+    /bad response version 85.*ascii="Unauthorized\."/);
+});
+
+test('vless-ws mock: header ok then close -> stage+hex in error', async () => {
+  mockVlessServer((api) => {
+    api.emit(new Uint8Array([0, 0]));
+    api.close(1000);
+  });
+  const r = await h.viaVlessWs(vlessNorm(), vlessOut, { selfHost: 'x' }, 0);
+  assert.match(r.e, /at target response \(2 bytes, first bytes hex=0000/);
+  assert.match(r.e, /ws closed code=1000/);
 });

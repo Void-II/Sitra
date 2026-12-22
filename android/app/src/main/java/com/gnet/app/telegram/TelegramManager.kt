@@ -51,6 +51,10 @@ data class TgMessage(
  * next packet. Binary is base64 inside the envelope both ways
  * (RelayItem/RelayResult).
  *
+ * Proxy/SOCKS/VLESS outbounds reach it through the Worker's JS TLS
+ * client, which negotiates TLS 1.3 or falls back to TLS 1.2
+ * (some web-DC edges are 1.2-only).
+ *
  * The bare-IP endpoint (http://<dc-ip>/api) is unusable through the
  * relay: Cloudflare Workers fetch() refuses IP-literal URLs (HTTP 403,
  * 17-byte body "error code: 1003" -- observed live 2026-12-22), and
@@ -66,6 +70,15 @@ class RelayBridge(private val settings: GNetSettings) {
     // the shared proxy relay may have fan-out enabled.
     private val relay: RelayClient =
         RelayClient(settings.copy(parallelRelay = false))
+
+    // Per-session outbound failure memory: if the selected outbound
+    // fails twice with the same tls-js server alert (e.g. a TLS
+    // version the target edge rejects), skip it for subsequent
+    // packets instead of paying ~4s of doomed attempts per packet.
+    // A new bridge is built on Telegram restart / outbound change
+    // (start fingerprint), which resets this state.
+    private var selectedTlsAlertFailures = 0
+    private var selectedSkipped = false
 
     fun post(url: String, body: ByteArray): ByteArray {
         // Telegram obeys the SELECTED outbound, like web traffic:
@@ -83,11 +96,15 @@ class RelayBridge(private val settings: GNetSettings) {
         // Telegram timeouts.
         val dc = url.substringAfter("://").substringBefore('/')
         val selected = settings.selectedOutboundId.ifBlank { "direct" }
+        val skipSelected = synchronized(this) { selectedSkipped }
         val outbounds = buildList {
-            add(selected)
-            if (selected != "script-direct") add(selected)
+            if (!skipSelected) {
+                add(selected)
+                if (selected != "script-direct") add(selected)
+            }
             if (selected != "direct") add("direct")
             if (selected != "script-direct") add("script-direct")
+            if (isEmpty()) add(selected)
         }
         var lastError: Exception? = null
         for ((attempt, outbound) in outbounds.withIndex()) {
@@ -126,7 +143,12 @@ class RelayBridge(private val settings: GNetSettings) {
                         "status=${result.status} ${ms}ms " +
                         "attempt=${attempt + 1}/${outbounds.size}",
                 )
-                if (result.status in 200..299) return result.body
+                if (result.status in 200..299) {
+                    if (outbound == selected) synchronized(this) {
+                        selectedTlsAlertFailures = 0
+                    }
+                    return result.body
+                }
                 // Include the DC/egress response body: a bare status
                 // hid the root cause last time (403 + 17B was
                 // Cloudflare "error code: 1003", IP-literal fetch).
@@ -137,6 +159,27 @@ class RelayBridge(private val settings: GNetSettings) {
                 )
             } catch (e: Exception) {
                 lastError = e
+                if (outbound == selected &&
+                    e.message?.contains("tls-js: server alert") == true
+                ) {
+                    val skipNow = synchronized(this) {
+                        selectedTlsAlertFailures += 1
+                        if (selectedTlsAlertFailures >= 2 &&
+                            !selectedSkipped
+                        ) {
+                            selectedSkipped = true
+                            true
+                        } else false
+                    }
+                    if (skipNow) {
+                        LogStore.log(
+                            "telegram",
+                            "outbound $selected failed twice with " +
+                                "tls-js server alert; skipping it for " +
+                                "this session (fallback only)",
+                        )
+                    }
+                }
                 val ms = (System.nanoTime() - startedNs) / 1_000_000
                 LogStore.log(
                     "telegram",

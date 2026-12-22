@@ -1179,7 +1179,11 @@ async function viaDirect(norm, ctx) {
 // byte stream (post SOCKS5/CONNECT handshake, or inside VLESS-WS), so
 // SNI = target hostname. WebCrypto only, no dependencies.
 //
-// Scope: TLS 1.3 only; AES-128/256-GCM suites (ChaCha20-Poly1305 is not
+// Scope: TLS 1.3 preferred, TLS 1.2 fallback (ECDHE+AES-GCM only):
+// some edges (observed: venus.web.telegram.org via an HTTP proxy,
+// 2026-12-23) are TLS 1.2-only and answered a 1.3-only ClientHello
+// with alert protocol_version, while other edges of the same host
+// negotiate 1.3. AES-128/256-GCM suites (ChaCha20-Poly1305 is not
 // in WebCrypto, so not offered); X25519 + secp256r1 key shares (both
 // offered, avoiding HelloRetryRequest in the common case; HRR handled);
 // ALPN http/1.1. Certificate checks: SAN match, validity, EKU serverAuth,
@@ -1192,6 +1196,13 @@ async function viaDirect(norm, ctx) {
 const TLS13_SUITES = {
   0x1301: { hash: 'SHA-256', hashLen: 32, keyLen: 16 },
   0x1302: { hash: 'SHA-384', hashLen: 48, keyLen: 32 },
+};
+// TLS 1.2 ECDHE+AES-GCM suites (PRF hash = suite hash).
+const TLS12_SUITES = {
+  0xc02f: { hash: 'SHA-256', hashLen: 32, keyLen: 16 }, // ECDHE-RSA-AES128-GCM
+  0xc02b: { hash: 'SHA-256', hashLen: 32, keyLen: 16 }, // ECDHE-ECDSA-AES128-GCM
+  0xc030: { hash: 'SHA-384', hashLen: 48, keyLen: 32 }, // ECDHE-RSA-AES256-GCM
+  0xc02c: { hash: 'SHA-384', hashLen: 48, keyLen: 32 }, // ECDHE-ECDSA-AES256-GCM
 };
 const TLS_GROUPS = { x25519: 0x001d, secp256r1: 0x0017 };
 const HRR_RANDOM = new Uint8Array([
@@ -1358,8 +1369,9 @@ function buildClientHello({ hostname, random, sessionId, shares, cookie }) {
     const entry = concatBytes([new Uint8Array([0]), vec16(name)]);
     exts.push(ext(0x0000, vec16(entry)));
   }
-  // supported_versions: TLS 1.3 only
-  exts.push(ext(0x002b, vec8(new Uint8Array([0x03, 0x04]))));
+  // supported_versions: TLS 1.3, then TLS 1.2 (fallback for
+  // 1.2-only edges; a 1.3-only offer drew protocol_version there)
+  exts.push(ext(0x002b, vec8(new Uint8Array([0x03, 0x04, 0x03, 0x03]))));
   // supported_groups
   exts.push(ext(0x000a, vec16(concatBytes([
     u16be(TLS_GROUPS.x25519), u16be(TLS_GROUPS.secp256r1),
@@ -1367,12 +1379,17 @@ function buildClientHello({ hostname, random, sessionId, shares, cookie }) {
   // ec_point_formats: uncompressed
   exts.push(ext(0x000b, vec8(new Uint8Array([0]))));
   // signature_algorithms
-  const sigAlgs = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501];
+  const sigAlgs = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501,
+    0x0806, 0x0601, 0x0807];
   exts.push(ext(0x000d, vec16(concatBytes(sigAlgs.map(u16be)))));
   // ALPN http/1.1
   exts.push(ext(0x0010, vec16(vec8(new TextEncoder().encode('http/1.1')))));
   // psk_key_exchange_modes: psk_dhe_ke (we never send a PSK)
   exts.push(ext(0x002d, vec8(new Uint8Array([1]))));
+  // extended_master_secret + renegotiation_info: required/expected
+  // by TLS 1.2 servers (ignored by 1.3).
+  exts.push(ext(0x0017, new Uint8Array(0)));
+  exts.push(ext(0xff01, vec8(new Uint8Array(0))));
   if (cookie) exts.push(ext(0x002c, vec16(cookie)));
   // key_share
   const shareList = shares.map((s) =>
@@ -1383,7 +1400,8 @@ function buildClientHello({ hostname, random, sessionId, shares, cookie }) {
     new Uint8Array([0x03, 0x03]),          // legacy_version
     random,
     vec8(sessionId),                        // legacy_session_id
-    vec16(concatBytes([u16be(0x1301), u16be(0x1302)])), // cipher_suites
+    vec16(concatBytes([0x1301, 0x1302,
+      0xc02f, 0xc02b, 0xc030, 0xc02c].map(u16be))), // cipher_suites
     vec8(new Uint8Array([0])),              // compression: null
     vec16(concatBytes(exts)),
   ]);
@@ -1419,7 +1437,15 @@ function parseServerHello(msg) {
   const isHrr = bytesEqual(random, HRR_RANDOM);
   const versions = exts.get(0x002b);
   if (!versions || readU16(versions, 0) !== 0x0304) {
-    throw tlsError('server did not negotiate TLS 1.3');
+    // No supported_versions extension: TLS 1.2 ServerHello.
+    if (!TLS12_SUITES[cipher]) {
+      throw tlsError(
+        `server chose unsupported TLS 1.2 cipher 0x${cipher.toString(16)}`);
+    }
+    return { cipher, isHrr: false, version: '1.2', random,
+             group: null, peerPub: null, cookie: null,
+             renegInfo: exts.get(0xff01) || null,
+             ems: exts.has(0x0017) };
   }
   const keyShare = exts.get(0x0033);
   if (!keyShare) throw tlsError('ServerHello without key_share');
@@ -1431,7 +1457,8 @@ function parseServerHello(msg) {
     const len = readU16(keyShare, 2);
     peerPub = keyShare.slice(4, 4 + len);
   }
-  return { cipher, isHrr, group, peerPub, cookie: exts.get(0x002c) || null };
+  return { cipher, isHrr, version: '1.3', random, group, peerPub,
+           cookie: exts.get(0x002c) || null };
 }
 
 // Minimal X.509 / DER --------------------------------------------------------
@@ -1823,11 +1850,16 @@ class WsByteStream extends BufferedByteReader {
     this.closeCode = null;
     this.closeReason = '';
     this.totalRead = 0;
+    this.firstBytes = new Uint8Array(0); // first <=32B, for error diagnosis
     ws.addEventListener('message', (event) => {
       const data = event.data instanceof ArrayBuffer
         ? new Uint8Array(event.data)
         : new TextEncoder().encode(String(event.data));
       this.totalRead += data.length;
+      if (this.firstBytes.length < 32) {
+        this.firstBytes = concatBytes(
+          [this.firstBytes, data]).slice(0, 32);
+      }
       if (waiter) { const w = waiter; waiter = null; w(data); }
       else queue.push(data);
     });
@@ -1856,9 +1888,85 @@ function alertError(data) {
   return tlsError(`server alert ${TLS_ALERTS[desc] || desc}`);
 }
 
+// TLS 1.2 (ECDHE + AES-GCM) -------------------------------------------------
+/** TLS 1.2 PRF (RFC 5246 §5) with the suite hash. */
+async function tls12Prf(suite, secret, label, seed, length) {
+  const labelSeed = concatBytes([new TextEncoder().encode(label), seed]);
+  const out = [];
+  let a = await hmac(suite, secret, labelSeed);
+  let produced = 0;
+  while (produced < length) {
+    const block = await hmac(suite, secret, concatBytes([a, labelSeed]));
+    out.push(block);
+    produced += block.length;
+    a = await hmac(suite, secret, a);
+  }
+  return concatBytes(out).slice(0, length);
+}
+function tls12SeqBytes(seq) {
+  const out = new Uint8Array(8);
+  let v = seq;
+  for (let i = 7; i >= 0 && v > 0n; i--) {
+    out[i] = Number(v & 0xffn);
+    v >>= 8n;
+  }
+  return out;
+}
+/** Encrypt one TLS 1.2 AES-GCM record; explicit nonce = seq. */
+async function tls12RecordEncrypt(keys, type, plaintext) {
+  const explicit = tls12SeqBytes(keys.seq);
+  const iv = concatBytes([keys.salt, explicit]);
+  const aad = concatBytes([
+    explicit, new Uint8Array([type, 0x03, 0x03]), u16be(plaintext.length),
+  ]);
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv, additionalData: aad }, keys.key, plaintext));
+  keys.seq += 1n;
+  const payload = concatBytes([explicit, ct]);
+  return concatBytes([
+    new Uint8Array([type, 0x03, 0x03]), u16be(payload.length), payload,
+  ]);
+}
+async function tls12RecordDecrypt(keys, type, payload) {
+  if (payload.length < 8 + 16) throw tlsError('short TLS 1.2 record');
+  const explicit = payload.slice(0, 8);
+  const ct = payload.slice(8);
+  const plainLen = ct.length - 16;
+  const aad = concatBytes([
+    tls12SeqBytes(keys.seq), new Uint8Array([type, 0x03, 0x03]),
+    u16be(plainLen),
+  ]);
+  let pt;
+  try {
+    pt = new Uint8Array(await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: concatBytes([keys.salt, explicit]),
+        additionalData: aad }, keys.key, ct));
+  } catch {
+    throw tlsError('TLS 1.2 record decryption failed (bad_record_mac)');
+  }
+  keys.seq += 1n;
+  return pt;
+}
+async function tls12Keys(suite, masterSecret, clientRandom, serverRandom) {
+  const keyBlock = await tls12Prf(suite, masterSecret, 'key expansion',
+    concatBytes([serverRandom, clientRandom]), 2 * (suite.keyLen + 4));
+  let off = 0;
+  const take = (n) => { const v = keyBlock.slice(off, off + n); off += n; return v; };
+  const clientKey = take(suite.keyLen);
+  const serverKey = take(suite.keyLen);
+  const clientSalt = take(4);
+  const serverSalt = take(4);
+  const imp = (raw) => crypto.subtle.importKey(
+    'raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  return {
+    client: { key: await imp(clientKey), salt: clientSalt, seq: 0n },
+    server: { key: await imp(serverKey), salt: serverSalt, seq: 0n },
+  };
+}
+
 /** Application-data stream after handshake; reader + write(). */
 class TlsStream extends BufferedByteReader {
-  constructor(transport, suite, clientKeys, serverKeys) {
+  constructor(transport, suite, clientKeys, serverKeys, version = '1.3') {
     const self = { stream: null };
     super(async () => self.stream.readAppRecord());
     self.stream = this;
@@ -1866,13 +1974,16 @@ class TlsStream extends BufferedByteReader {
     this.suite = suite;
     this.clientKeys = clientKeys;
     this.serverKeys = serverKeys;
+    this.version = version;
     this.handshakeBuf = new Uint8Array(0);
   }
   async write(plaintext) {
     // Split into <=16KiB records.
     for (let off = 0; off < plaintext.length || off === 0; off += 16384) {
       const chunk = plaintext.slice(off, off + 16384);
-      const record = await tlsRecordEncrypt(this.clientKeys, 23, chunk);
+      const record = this.version === '1.2'
+        ? await tls12RecordEncrypt(this.clientKeys, 23, chunk)
+        : await tlsRecordEncrypt(this.clientKeys, 23, chunk);
       await this.transport.write(record);
       if (plaintext.length === 0) break;
     }
@@ -1896,6 +2007,19 @@ class TlsStream extends BufferedByteReader {
         throw e;
       }
       if (record.type === 20) continue; // ChangeCipherSpec: ignore
+      if (this.version === '1.2') {
+        if (record.type !== 23 && record.type !== 21) {
+          throw tlsError(
+            `unexpected record type ${record.type} after TLS 1.2 handshake`);
+        }
+        const plain = await tls12RecordDecrypt(
+          this.serverKeys, record.type, record.payload);
+        if (record.type === 21) { // encrypted alert
+          if (plain[1] === 0) return null; // close_notify
+          throw alertError(plain);
+        }
+        return plain;
+      }
       if (record.type === 21) { // plaintext alert
         if (record.payload[1] === 0) return null;
         throw alertError(record.payload);
@@ -1945,7 +2069,168 @@ class TlsStream extends BufferedByteReader {
 }
 
 /**
- * TLS 1.3 handshake over transport {readExact(n), write(bytes)}.
+ * TLS 1.2 handshake continuation after ServerHello (ECDHE+AES-GCM).
+ * transcript already holds [ClientHello, ServerHello].
+ */
+async function tls12Handshake(transport, hostname, verifyMode, ctx) {
+  const { suite, serverHello, clientRandom, shares, transcript,
+          checkDeadline } = ctx;
+  const serverRandom = serverHello.random;
+  let certsDer = null;
+  let leaf = null;
+  let ske = null; // {group, peerPub, params, scheme, signature}
+  let hsBuf = new Uint8Array(0);
+  let done = false;
+  while (!done) {
+    checkDeadline();
+    const record = await readTlsRecord(transport);
+    if (record.type === 21) throw alertError(record.payload);
+    if (record.type !== 22) {
+      throw tlsError(
+        `expected TLS 1.2 handshake, got record type ${record.type}`);
+    }
+    hsBuf = concatBytes([hsBuf, record.payload]);
+    while (hsBuf.length >= 4) {
+      const len = readU24(hsBuf, 1);
+      if (hsBuf.length < 4 + len) break;
+      const msg = hsBuf.slice(0, 4 + len);
+      const msgType = msg[0];
+      const body = msg.slice(4);
+      hsBuf = hsBuf.slice(4 + len);
+      transcript.push(msg);
+      if (msgType === 11) { // Certificate (1.2: no context/extensions)
+        certsDer = [];
+        let q = 0;
+        const listLen = readU24(body, q); q += 3;
+        const listEnd = Math.min(body.length, q + listLen);
+        while (q + 3 <= listEnd) {
+          const certLen = readU24(body, q); q += 3;
+          certsDer.push(body.slice(q, q + certLen));
+          q += certLen;
+        }
+        leaf = await verifyServerCertificate(certsDer, hostname, verifyMode);
+        if (!leaf && certsDer.length) {
+          try { leaf = parseCertificate(certsDer[0]); } catch { leaf = null; }
+        }
+      } else if (msgType === 12) { // ServerKeyExchange (ECDHE)
+        if (body[0] !== 3) {
+          throw tlsError(`unsupported EC curve type ${body[0]}`);
+        }
+        const group = readU16(body, 1);
+        const pubLen = body[3];
+        const peerPub = body.slice(4, 4 + pubLen);
+        const params = body.slice(0, 4 + pubLen);
+        const scheme = readU16(body, 4 + pubLen);
+        const sigLen = readU16(body, 6 + pubLen);
+        const signature = body.slice(8 + pubLen, 8 + pubLen + sigLen);
+        ske = { group, peerPub, params, scheme, signature };
+      } else if (msgType === 13) {
+        throw tlsError('server requested a client certificate (unsupported)');
+      } else if (msgType === 14) { // ServerHelloDone
+        done = true;
+      } else {
+        throw tlsError(`unexpected TLS 1.2 handshake message ${msgType}`);
+      }
+    }
+  }
+  if (!certsDer || !leaf) throw tlsError('TLS 1.2 server sent no certificate');
+  if (!ske) throw tlsError('TLS 1.2 server sent no ServerKeyExchange');
+  // Verify SKE signature: clientRandom + serverRandom + EC params,
+  // signed by the leaf key (scheme per signature_algorithms).
+  const schemeInfo = TLS_SIG_SCHEMES[ske.scheme];
+  if (!schemeInfo) {
+    throw tlsError(
+      `unsupported ServerKeyExchange scheme 0x${ske.scheme.toString(16)}`);
+  }
+  const skeSigned = concatBytes([clientRandom, serverRandom, ske.params]);
+  // Some 1.2 servers sign SKE with rsa_pss_rsae_* (observed live).
+  let leafForSke = leaf;
+  if (schemeInfo.pss && leaf.spkiOid === '1.2.840.113549.1.1.1') {
+    leafForSke = { ...leaf, spkiOid: '1.2.840.113549.1.1.10' };
+  }
+  const pssSalt = schemeInfo.hash === 'SHA-384' ? 48
+    : schemeInfo.hash === 'SHA-512' ? 64 : 32;
+  if (!await verifyWithSpki(leafForSke, schemeInfo.hash, ske.signature,
+      skeSigned, schemeInfo.pss ? pssSalt : undefined)) {
+    throw tlsError('ServerKeyExchange signature invalid');
+  }
+  const groupName = ske.group === TLS_GROUPS.x25519 ? 'x25519'
+    : ske.group === TLS_GROUPS.secp256r1 ? 'secp256r1' : null;
+  if (!groupName) {
+    throw tlsError(`unsupported ECDHE group 0x${ske.group.toString(16)}`);
+  }
+  let share = shares.find((sh) => sh.group === ske.group);
+  if (!share) {
+    share = await genKeyShare(groupName);
+    if (!share) throw tlsError(`cannot generate ${groupName} key share`);
+    shares.push(share);
+  }
+  const premaster = await deriveSharedSecret(share, ske.peerPub);
+  // ClientKeyExchange first: the RFC 7627 session hash runs from
+  // ClientHello through ClientKeyExchange inclusive.
+  const ckeBody = vec8(share.pub);
+  const cke = concatBytes([new Uint8Array([16]), u24be(ckeBody.length), ckeBody]);
+  transcript.push(cke);
+  // Extended master secret (RFC 7627) when the server echoed EMS.
+  let masterSecret;
+  if (serverHello.ems) {
+    const sessionHash = await tlsHash(suite, concatBytes(transcript));
+    masterSecret = await tls12Prf(
+      suite, premaster, 'extended master secret', sessionHash, 48);
+  } else {
+    masterSecret = await tls12Prf(suite, premaster, 'master secret',
+      concatBytes([clientRandom, serverRandom]), 48);
+  }
+  const keys = await tls12Keys(suite, masterSecret, clientRandom, serverRandom);
+  // ChangeCipherSpec + encrypted Finished.
+  const clientVerify = await tls12Prf(suite, masterSecret, 'client finished',
+    await tlsHash(suite, concatBytes(transcript)), 12);
+  const clientFinished = concatBytes([
+    new Uint8Array([20]), u24be(clientVerify.length), clientVerify,
+  ]);
+  transcript.push(clientFinished);
+  await transport.write(concatBytes([
+    new Uint8Array([22, 0x03, 0x03]), u16be(cke.length), cke,
+    new Uint8Array([20, 0x03, 0x03, 0x00, 0x01, 0x01]),
+    await tls12RecordEncrypt(keys.client, 22, clientFinished),
+  ]));
+  // Server ChangeCipherSpec + encrypted Finished.
+  let serverFinished = null;
+  let finBuf = hsBuf;
+  while (!serverFinished) {
+    checkDeadline();
+    const record = await readTlsRecord(transport);
+    if (record.type === 20) continue; // CCS
+    if (record.type === 21) throw alertError(record.payload);
+    if (record.type !== 22) {
+      throw tlsError(
+        `expected TLS 1.2 Finished, got record type ${record.type}`);
+    }
+    const plain = await tls12RecordDecrypt(keys.server, 22, record.payload);
+    finBuf = concatBytes([finBuf, plain]);
+    if (finBuf.length >= 4 && finBuf.length >= 4 + readU24(finBuf, 1)) {
+      serverFinished = finBuf.slice(0, 4 + readU24(finBuf, 1));
+      finBuf = finBuf.slice(serverFinished.length);
+    }
+  }
+  if (serverFinished[0] !== 20) {
+    throw tlsError('expected TLS 1.2 server Finished');
+  }
+  const expectedVerify = await tls12Prf(
+    suite, masterSecret, 'server finished',
+    await tlsHash(suite, concatBytes(transcript)), 12);
+  if (!bytesEqual(expectedVerify, serverFinished.slice(4))) {
+    throw tlsError('TLS 1.2 server Finished verify_data mismatch');
+  }
+  const stream = new TlsStream(
+    transport, suite, keys.client, keys.server, '1.2');
+  if (finBuf.length) stream.buf = finBuf;
+  return stream;
+}
+
+/**
+ * TLS handshake over transport {readExact(n), write(bytes)}:
+ * TLS 1.3 preferred, TLS 1.2 (ECDHE+AES-GCM) fallback.
  * Returns a TlsStream (BufferedByteReader + write) for app data.
  */
 async function tlsConnect(transport, hostname, opts = {}) {
@@ -1969,10 +2254,12 @@ async function tlsConnect(transport, hostname, opts = {}) {
   let clientHello = buildClientHello(
     { hostname, random, sessionId, shares });
   transcript.push(clientHello);
+  // No middlebox-compat ChangeCipherSpec after ClientHello: TLS 1.3
+  // servers tolerate its absence, but a TLS 1.2 server reads an early
+  // CCS in the wrong state and aborts with unexpected_message
+  // (observed live + local OpenSSL 1.2 server, 2026-12-23).
   await transport.write(concatBytes([
     new Uint8Array([22, 0x03, 0x01]), u16be(clientHello.length), clientHello,
-    // Middlebox-compat ChangeCipherSpec.
-    new Uint8Array([20, 0x03, 0x03, 0x00, 0x01, 0x01]),
   ]));
 
   // ServerHello (possibly after HelloRetryRequest).
@@ -1990,6 +2277,13 @@ async function tlsConnect(transport, hostname, opts = {}) {
     const msg = record.payload;
     if (msg[0] !== 2) throw tlsError(`expected ServerHello, got handshake ${msg[0]}`);
     const parsed = parseServerHello(msg);
+    if (parsed.version === '1.2') {
+      transcript.push(msg);
+      return tls12Handshake(transport, hostname, verifyMode, {
+        suite: TLS12_SUITES[parsed.cipher], serverHello: parsed,
+        clientRandom: random, shares, transcript, checkDeadline,
+      });
+    }
     suite = TLS13_SUITES[parsed.cipher];
     if (!suite) {
       throw tlsError(
@@ -2519,6 +2813,14 @@ function vlessFetchUrl(outbound) {
   return { url, rewrittenFrom };
 }
 
+function bytesPreview(bytes) {
+  const hex = [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const ascii = [...bytes]
+    .map((b) => (b >= 0x20 && b < 0x7f ? String.fromCharCode(b) : '.'))
+    .join('');
+  return `first bytes hex=${hex} ascii="${ascii}"`;
+}
+
 async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
   const isHttps = norm.url.protocol === 'https:';
   const targetPort = Number(norm.url.port) || (isHttps ? 443 : 80);
@@ -2549,13 +2851,21 @@ async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
   // VLESS response header (version + addons) precedes target bytes; it
   // arrives with the first response data, so skip it lazily on first read.
   let respHeaderSkipped = false;
+  let stage = 'vless response header';
+  const skipRespHeader = async () => {
+    respHeaderSkipped = true;
+    const head = await stream.readExact(2);
+    if (head[0] !== 0) {
+      throw new Error('vless-ws: bad response version ' +
+        `${head[0]} (server not speaking VLESS / rejected) ` +
+        bytesPreview(stream.firstBytes));
+    }
+    if (head[1] > 0) await stream.readExact(head[1]);
+    stage = 'target response';
+  };
   const transport = {
     async readExact(n) {
-      if (!respHeaderSkipped) {
-        respHeaderSkipped = true;
-        const head = await stream.readExact(2);
-        if (head[1] > 0) await stream.readExact(head[1]);
-      }
+      if (!respHeaderSkipped) await skipRespHeader();
       return stream.readExact(n);
     },
     write: (bytes) => stream.write(bytes),
@@ -2573,11 +2883,12 @@ async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
       await tls.write(request);
       reader = tls;
     } else {
-      stream.write(concatBytes([header, request]));
-      // Skip the VLESS response header before HTTP parsing.
-      const head = await stream.readExact(2);
-      if (head[1] > 0) await stream.readExact(head[1]);
-      respHeaderSkipped = true;
+      // Header as its OWN WS message, payload in the next: Xray accepts
+      // header+payload coalesced, but several JS VLESS-WS servers parse
+      // only the first message as the header and drop/misread the rest.
+      stream.write(header);
+      stream.write(request);
+      await skipRespHeader();
     }
     const httpResp = await readHttpResponse(reader, norm.method);
     return await maybeRedirect(httpResp, norm, outbound, ctx, redirectDepth,
@@ -2591,7 +2902,9 @@ async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
           (stream.closeReason ? ` (${stream.closeReason})` : '')
         : /timeout/.test(msg) ? ', timed out waiting for response' : '';
       return {
-        e: `vless-ws: empty response from server (${stream.totalRead} bytes` +
+        e: `vless-ws: empty response from server at ${stage} ` +
+           `(${stream.totalRead} bytes, ` +
+           `${bytesPreview(stream.firstBytes)}` +
            `${closeInfo}, upgrade HTTP ${resp.status}) — check ` +
            'uuid/path/host of the outbound' +
            (rewrittenFrom
@@ -2869,7 +3182,8 @@ if (typeof module !== 'undefined' && module.exports) {
     _tls: {
       tlsConnect, buildClientHello, hkdfExpandLabel, hkdfExtract,
       tlsTrafficKeys, tlsRecordEncrypt, tlsRecordDecrypt,
-      parseCertificate, sanMatches, TLS13_SUITES,
+      parseCertificate, sanMatches, TLS13_SUITES, TLS12_SUITES,
+      tls12Prf, tls12RecordEncrypt, tls12RecordDecrypt,
     },
   };
 }

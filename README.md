@@ -912,3 +912,47 @@ Honest caveats:
   v0.11.4 `worker.js` (per-item `ft`) still must be pasted over the
   deployed Worker if not done yet (keep secrets + KV binding);
   Code.gs unchanged.
+
+## v0.11.9
+
+- **JS TLS fixed for TLS 1.2-only edges (Telegram via proxy):**
+  every packet through the selected HTTP proxy (`rz`) failed with
+  `tls-js: server alert protocol_version` and fell back to direct.
+  Root causes: the JS ClientHello offered TLS 1.3 only (some
+  `venus.web.telegram.org` edges are TLS 1.2-only nginx,
+  ECDHE-RSA-AES128-GCM; others negotiate 1.3), and it appended a
+  middlebox-compat ChangeCipherSpec right after ClientHello, which
+  a TLS 1.2 server reads in the wrong state
+  (`unexpected_message`). `worker.js` tls-js now offers
+  TLS 1.3 + 1.2 with ECDHE+AES-GCM suites, extended master secret
+  and renegotiation_info, sends no early CCS, and implements the
+  full TLS 1.2 fallback (ServerKeyExchange signature verify incl.
+  RSA-PSS, ECDHE X25519/P-256, EMS/plain master secret, PRF,
+  AES-GCM record layer, Finished verify both ways). TLS 1.3 path
+  unchanged for Wikipedia/example etc. Verified: local TLS
+  1.2-only servers (RSA AES128-GCM, ECDSA AES256-GCM) end-to-end,
+  live CONNECT harness to venus apiw1 (TLS OK, HTTP 200) and
+  example/Wikipedia, worker tests 47/47.
+- **Outbound failure memory:** if the selected outbound fails
+  twice with a tls-js server alert, Telegram skips it for the
+  rest of the session (fallback only, logged once), instead of
+  paying ~4s of doomed attempts per packet. Resets on Telegram
+  restart / outbound change.
+- Phone login with the published api pair still returns
+  `ApiIdPublishedFloodError` (expected); session-string login
+  works and is unaffected.
+- **Redeploy required:** paste the new `worker.js` over the
+  deployed Worker (keep secrets + `OUTBOUNDS_KV` binding);
+  Code.gs unchanged. Without it, proxy-outbound Telegram keeps
+  failing over to direct.
+- Includes v0.11.8; build 0.11.9 instead of 0.11.8.
+
+## v0.11.10
+
+- **VLESS-WS:** request header now sent as its own WS message
+  (payload in the next) — Xray accepts header+payload coalesced,
+  several JS VLESS-WS servers parse only the first message.
+  Response version byte validated; errors now include stage +
+  first-bytes hex/ascii + close code. Mock-server tests added
+  (correct, split header, addons, 13-byte text rejection).
+- **Redeploy worker.js** (keep secrets + KV); Code.gs unchanged.
