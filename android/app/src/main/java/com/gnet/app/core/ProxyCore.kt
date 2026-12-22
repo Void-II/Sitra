@@ -116,9 +116,9 @@ class ProxyCore(
             }
             return
         }
-        val updated = (settings.mitmBypassHosts + h)
+        val updated = (settings.mitmBypassHosts + h).toList()
             .takeLast(GNetSettings.MAX_MITM_BYPASS_HOSTS)
-            .toCollection(LinkedHashSet())
+            .toCollection(LinkedHashSet<String>())
         val new = settings.copy(mitmBypassHosts = updated)
         settings = new
         relay.settings = new
