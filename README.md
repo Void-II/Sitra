@@ -553,3 +553,22 @@ therealaleph (mhrv-rs, MIT). G-net is an independent implementation.
   wrangler deploy (see Tunnel mode section above); dashboard paste
   cannot create the DO binding. Quota-heavy: every read/write op is an
   Apps Script item (~4/min idle per connection).
+
+## v0.6.1 (HTTPS MITM root-cause fix)
+
+- **Leaf issuer DN bug fixed:** leaves were minted with
+  `X500Name(caCert.subjectX500Principal.name)`. Java renders the CA
+  subject as `O=G-net,CN=G-net CA` and BouncyCastle re-encoded the RDNs
+  in that (reversed) order, so the leaf issuer never byte-matched the
+  CA subject and chain building failed for every HTTPS site
+  (`CERTIFICATE_UNKNOWN`), even with the CA installed. Issuer is now
+  parsed from the encoded DN (`X500Name.getInstance(...encoded)`).
+  Verified old vs new with openssl/CertPathValidator. The existing CA
+  stays valid — no need to reinstall it if already installed.
+- **Learned MITM bypass removed** (it masked the bug above): learning
+  code, Settings card/dialog, and the persisted host list are gone;
+  previously learned hosts are cleared on first load. Manual
+  passthrough list and Google pipe remain.
+- Settings → Certificate authority gains **Test MITM**: mints a leaf
+  through the production path and PKIX-validates the chain locally.
+- App-only update; no Worker/Code.gs redeploy needed.

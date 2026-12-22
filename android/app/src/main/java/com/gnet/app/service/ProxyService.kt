@@ -58,27 +58,7 @@ class ProxyService : Service() {
             try {
                 val ca = CaManager(applicationContext)
                 ca.ensureCa()
-                val newCore = ProxyCore(ca, settings) { changed ->
-                    // Core-learned settings (MITM bypass hosts): merge
-                    // into the latest stored settings so a concurrent
-                    // UI edit isn't clobbered, then persist.
-                    scope.launch {
-                        runCatching {
-                            val store = SettingsStore(applicationContext)
-                            val latest = store.settings.first()
-                            store.save(
-                                latest.copy(
-                                    mitmBypassHosts = changed.mitmBypassHosts,
-                                ),
-                            )
-                        }.onFailure {
-                            LogStore.log(
-                                "service",
-                                "saving learned bypass failed: ${it.message}",
-                            )
-                        }
-                    }
-                }
+                val newCore = ProxyCore(ca, settings)
                 newCore.start()
                 newCore.relay.prewarm()
                 core = newCore

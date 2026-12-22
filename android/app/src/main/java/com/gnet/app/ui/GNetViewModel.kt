@@ -51,6 +51,20 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
     private val _caInstalled = MutableStateFlow<Boolean?>(null)
     val caInstalled: StateFlow<Boolean?> = _caInstalled
 
+    /** Result of the local MITM chain self-test (Settings CA card). */
+    private val _caSelfTest = MutableStateFlow<String?>(null)
+    val caSelfTest: StateFlow<String?> = _caSelfTest
+
+    fun testMitm() {
+        _caSelfTest.value = "Testing…"
+        viewModelScope.launch(Dispatchers.IO) {
+            _caSelfTest.value = runCatching { caManager.selfTestMitm() }
+                .getOrElse { "MITM self-test FAILED: ${it.message}" }
+            _caInstalled.value = runCatching { caManager.isCaInstalled() }
+                .getOrDefault(false)
+        }
+    }
+
     fun refreshCaInstalled() {
         viewModelScope.launch(Dispatchers.IO) {
             _caInstalled.value = runCatching { caManager.isCaInstalled() }

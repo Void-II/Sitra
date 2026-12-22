@@ -483,6 +483,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
     val googleIpMessage by vm.googleIpMessage.collectAsState()
     val fingerprint by vm.caFingerprint.collectAsState()
     val caInstalled by vm.caInstalled.collectAsState()
+    val caSelfTest by vm.caSelfTest.collectAsState()
     LaunchedEffect(Unit) { vm.refreshCaInstalled() }
     val clipboard = LocalClipboardManager.current
 
@@ -493,7 +494,6 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
     var confirmRegen by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
     var showSniEditor by remember { mutableStateOf(false) }
-    var showBypassHosts by remember { mutableStateOf(false) }
     var showPassthrough by remember { mutableStateOf(false) }
     // -1 = new group, >=0 = index into frontingGroups, null = closed.
     var editingFronting by remember { mutableStateOf<Int?>(null) }
@@ -604,36 +604,6 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 "so pipe them untouched to the pinned Google IP.",
             settings.googlePipe,
         ) { v -> vm.update { it.copy(googlePipe = v) } }
-        RelayCard {
-            Row(
-                Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "MITM bypass (learned)",
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        if (settings.mitmBypassHosts.isEmpty()) {
-                            "No hosts yet. Apps that reject the CA are " +
-                                "learned automatically and piped untouched."
-                        } else {
-                            "${settings.mitmBypassHosts.size} host(s) pipe " +
-                                "untouched because their app rejects the CA."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-                Button(
-                    onClick = { showBypassHosts = true },
-                    shape = PillShape,
-                ) { Text("View", fontWeight = FontWeight.SemiBold) }
-            }
-        }
-
         // Traffic shaping (v0.6.0).
         SectionLabel("Traffic shaping")
         RelayCard {
@@ -1527,6 +1497,22 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     ) { Text("Open CA settings") }
                 }
                 OutlinedButton(
+                    onClick = { vm.testMitm() },
+                    shape = PillShape,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Test MITM") }
+                caSelfTest?.let {
+                    Text(
+                        it,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (it.startsWith("Leaf chain OK")) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                    )
+                }
+                OutlinedButton(
                     onClick = { confirmRegen = true },
                     shape = PillShape,
                     modifier = Modifier.fillMaxWidth(),
@@ -1562,7 +1548,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    "Relay 0.6.0",
+                    "Relay 0.6.1",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -1631,70 +1617,6 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             )
         }
         Spacer(Modifier.height(16.dp))
-    }
-
-    if (showBypassHosts) {
-        AlertDialog(
-            onDismissRequest = { showBypassHosts = false },
-            title = { Text("MITM bypass (learned)") },
-            text = {
-                Column(
-                    Modifier.heightIn(max = 360.dp)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    if (settings.mitmBypassHosts.isEmpty()) {
-                        Text(
-                            "Nothing learned yet. When an app rejects " +
-                                "the installed CA (certificate pinning), " +
-                                "its host is added here and future " +
-                                "connections pipe untouched.",
-                        )
-                    }
-                    settings.mitmBypassHosts.forEach { host ->
-                        Row(
-                            Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(
-                                host,
-                                Modifier.weight(1f),
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
-                            IconButton(
-                                onClick = {
-                                    vm.update {
-                                        it.copy(
-                                            mitmBypassHosts =
-                                                it.mitmBypassHosts - host,
-                                        )
-                                    }
-                                },
-                            ) {
-                                Icon(
-                                    Icons.Outlined.Delete,
-                                    contentDescription = "Remove $host",
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showBypassHosts = false }) {
-                    Text("Done")
-                }
-            },
-            dismissButton = {
-                if (settings.mitmBypassHosts.isNotEmpty()) {
-                    TextButton(
-                        onClick = {
-                            vm.update { it.copy(mitmBypassHosts = emptySet()) }
-                        },
-                    ) { Text("Clear all") }
-                }
-            },
-        )
     }
 
     if (showSniEditor) {

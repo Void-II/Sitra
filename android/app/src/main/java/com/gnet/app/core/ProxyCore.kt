@@ -37,9 +37,6 @@ import javax.net.ssl.SSLSocket
 class ProxyCore(
     private val caManager: CaManager,
     @Volatile var settings: GNetSettings,
-    /** Persist settings the core itself changed (learned MITM bypass).
-     *  Wired by ProxyService to SettingsStore; null in tests/preview. */
-    private val onSettingsChanged: ((GNetSettings) -> Unit)? = null,
 ) {
     val relay = RelayClient(settings)
 
@@ -54,8 +51,6 @@ class ProxyCore(
     }
 
     // Learned-bypass session state (log-once guards, CA-trust cache).
-    private val bypassLogged =
-        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     // Passthrough log-once guard (per host, per session).
     private val passthroughLogged =
         java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -77,59 +72,6 @@ class ProxyCore(
             "blocked DoH $host ($where); DNS falls back to TUN resolver",
         )
     }
-    @Volatile private var caInstalledCache: Pair<Long, Boolean>? = null
-    @Volatile private var caGuidanceLogged = false
-
-    /** CA trust check, cached 60s (AndroidCAStore scan isn't free and
-     *  rejections can arrive in bursts). */
-    private fun caInstalled(): Boolean {
-        val now = System.currentTimeMillis()
-        caInstalledCache?.let { (at, value) ->
-            if (now - at < 60_000) return value
-        }
-        val value = runCatching { caManager.isCaInstalled() }
-            .getOrDefault(false)
-        caInstalledCache = now to value
-        return value
-    }
-
-    /**
-     * Learn [host] as MITM-bypass: the client rejected our CA while the
-     * CA *is* installed, so this app pins certs / ignores user CAs and
-     * every retry would die the same way. Persisted (exact host only,
-     * FIFO-capped); future TLS raw-pipes. If the CA is NOT installed we
-     * learn nothing — rejection is expected until the user installs it.
-     */
-    @Synchronized
-    private fun learnMitmBypass(host: String) {
-        val h = host.lowercase()
-        if (h in settings.mitmBypassHosts) return
-        if (!caInstalled()) {
-            if (!caGuidanceLogged) {
-                caGuidanceLogged = true
-                LogStore.log(
-                    "mitm",
-                    "CA not installed yet, so HTTPS interception can't " +
-                        "work — install it in Settings → Certificate " +
-                        "authority. Not learning bypasses until then.",
-                )
-            }
-            return
-        }
-        val updated = (settings.mitmBypassHosts + h).toList()
-            .takeLast(GNetSettings.MAX_MITM_BYPASS_HOSTS)
-            .toCollection(LinkedHashSet<String>())
-        val new = settings.copy(mitmBypassHosts = updated)
-        settings = new
-        relay.settings = new
-        runCatching { onSettingsChanged?.invoke(new) }
-        LogStore.log(
-            "mitm",
-            "learned MITM bypass for $h (app rejects user CA); " +
-                "future connections raw-pipe",
-        )
-    }
-
     @Synchronized
     fun start() {
         if (running) return
@@ -371,14 +313,6 @@ class ProxyCore(
             pipeRawTls(client, input, host, port)
             return
         }
-        // 4) Learned bypass: this exact host rejected our (installed) CA
-        // before — app pinning / no user-CA trust. Raw-pipe its own TLS
-        // to the resolved host instead of killing every retry.
-        if (host.lowercase() in settings.mitmBypassHosts) {
-            if (settings.tunnelEnabled && tunnelPipe(client, input, host, port)) return
-            pipeRawTls(client, input, host, port, learnedBypass = true)
-            return
-        }
         val ssl: SSLSocket = try {
             val factory = caManager.serverSocketFactoryFor(host)
             // Android's SSLSocketFactory has no (Socket, InputStream, Boolean)
@@ -422,7 +356,6 @@ class ProxyCore(
                     "client rejected CA for $host (CA not trusted by " +
                         "this app/browser — check Settings CA status)",
                 )
-                learnMitmBypass(host)
             } else {
                 val short = msg.replace(Regex("\\s+"), " ").take(160)
                 LogStore.log("mitm", "TLS terminate failed for $host: $short")
@@ -534,7 +467,6 @@ class ProxyCore(
 
     private fun pipeRawTls(
         client: Socket, input: BufferedInputStream, host: String, port: Int,
-        learnedBypass: Boolean = false,
         passthrough: Boolean = false,
     ) {
         if (!passthrough && port == 853 && settings.upstreamSocks.isBlank()) {
@@ -638,14 +570,6 @@ class ProxyCore(
             // Once per host per session; retries stay silent.
             if (passthroughLogged.add(host.lowercase())) {
                 LogStore.log("raw", "pipe (passthrough) $host:$port via $via")
-            }
-        } else if (learnedBypass) {
-            // Once per host per session; retries stay silent.
-            if (bypassLogged.add(host.lowercase())) {
-                LogStore.log(
-                    "raw",
-                    "TLS pipe (learned bypass) $host:$port via $via",
-                )
             }
         } else {
             LogStore.log("raw", "TLS pipe (no MITM) $host:$port via $via")

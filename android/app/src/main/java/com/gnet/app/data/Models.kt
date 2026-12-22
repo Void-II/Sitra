@@ -133,10 +133,10 @@ data class GNetSettings(
      *  IP. Android apps don't trust user CAs, so MITMing Google domains
      *  only breaks them; their SNI passes DPI directly anyway. */
     val googlePipe: Boolean = true,
-    /** Exact hosts learned to reject our CA (app pinning / no user-CA
-     *  trust). Future TLS to them raw-pipes instead of MITM. Insertion
-     *  ordered, capped at [MAX_MITM_BYPASS_HOSTS] with FIFO trim. */
-    val mitmBypassHosts: Set<String> = emptySet(),
+    // NOTE: v0.5.1-v0.6.0 learned MITM-bypass hosts were removed in
+    // v0.6.1 (they masked the real leaf-issuer bug). The old
+    // "mitmBypassHosts" JSON key is no longer read or written, so any
+    // previously learned hosts are cleared on first load.
     // ── v0.6.0 traffic shaping (mhrv-rs inspired) ──
     /** Reject CONNECT/TLS to known DoH hosts; browsers fall back to TUN DNS. */
     val blockDoh: Boolean = true,
@@ -213,7 +213,6 @@ data class GNetSettings(
         darkMode?.let { put("darkMode", it) }
         put("autoConnect", autoConnect)
         put("googlePipe", googlePipe)
-        put("mitmBypassHosts", JSONArray(mitmBypassHosts.toList()))
         put("blockDoh", blockDoh); put("blockQuic", blockQuic)
         put("blockStun", blockStun); put("youtubeViaRelay", youtubeViaRelay)
         put("passthroughHosts", JSONArray(passthroughHosts))
@@ -255,8 +254,6 @@ data class GNetSettings(
     }
 
     companion object {
-        const val MAX_MITM_BYPASS_HOSTS = 200
-
         val DEFAULT_SNI_POOL = listOf(
             "www.google.com", "drive.google.com", "docs.google.com",
             "mail.google.com", "calendar.google.com", "accounts.google.com",
@@ -339,10 +336,6 @@ data class GNetSettings(
                     json.optBoolean("darkMode") else null,
                 autoConnect = json.optBoolean("autoConnect", false),
                 googlePipe = json.optBoolean("googlePipe", true),
-                mitmBypassHosts = strList("mitmBypassHosts")
-                    .map { it.lowercase() }.distinct()
-                    .takeLast(MAX_MITM_BYPASS_HOSTS)
-                    .toCollection(LinkedHashSet()),
                 blockDoh = json.optBoolean("blockDoh", true),
                 blockQuic = json.optBoolean("blockQuic", true),
                 blockStun = json.optBoolean("blockStun", true),

@@ -30,6 +30,9 @@ import java.security.PrivateKey
 import java.security.SecureRandom
 import java.security.Security
 import java.security.cert.CertificateFactory
+import java.security.cert.CertPathValidator
+import java.security.cert.PKIXParameters
+import java.security.cert.TrustAnchor
 import java.security.cert.X509Certificate
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.PKCS8EncodedKeySpec
@@ -152,7 +155,7 @@ class CaManager(private val context: Context) {
         val subject = X500Name("CN=G-net CA, O=G-net")
         val builder = JcaX509v3CertificateBuilder(
             subject,
-            BigInteger(64, random),
+            BigInteger(64, random).or(BigInteger.ONE),
             Date(now - 60_000),
             Date(now + 10L * 365 * 24 * 3600 * 1000), // 10 years
             subject,
@@ -221,12 +224,43 @@ class CaManager(private val context: Context) {
         leafCache[host]?.let { return it }
         if (leafCache.size > 256) leafCache.clear()
 
+        val (leaf, leafKey) = mintLeaf(host)
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+        ks.load(null, null)
+        ks.setKeyEntry(
+            "leaf", leafKey, charArrayOf(),
+            arrayOf<java.security.cert.Certificate>(leaf, caCert!!),
+        )
+        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
+        kmf.init(ks, charArrayOf())
+        val ctx = SSLContext.getInstance("TLS")
+        ctx.init(kmf.keyManagers, null, random)
+        val factory = ctx.socketFactory
+        leafCache[host] = factory
+        return factory
+    }
+
+    /** Mint a leaf cert + key for [host], signed by the per-user CA. */
+    private fun mintLeaf(host: String): Pair<X509Certificate, PrivateKey> {
+        ensureCa()
         val leafKeys = ecKeyPair()
         val now = System.currentTimeMillis()
-        val issuer = X500Name(caCert!!.subjectX500Principal.name)
+        // Issuer MUST be the CA subject DN byte-for-byte. Do NOT round-trip
+        // through subjectX500Principal.name: Java renders it
+        // "O=G-net,CN=G-net CA" and BouncyCastle's X500Name(String) then
+        // encodes the RDNs in that order — reversed vs the CA subject
+        // ("CN=G-net CA, O=G-net" as built in generate()). The leaf
+        // signature was valid but the issuer DN never matched the CA
+        // subject, so chain building failed for EVERY site and clients
+        // sent CERTIFICATE_UNKNOWN (verified: openssl error 20 /
+        // CertPathValidator "does not chain" old way, OK new way).
+        // Parse the encoded DN instead — exact bytes, no reordering.
+        val issuer = X500Name.getInstance(
+            caCert!!.subjectX500Principal.encoded,
+        )
         val builder = JcaX509v3CertificateBuilder(
             issuer,
-            BigInteger(64, random),
+            BigInteger(64, random).or(BigInteger.ONE),
             Date(now - 60_000),
             Date(now + 397L * 24 * 3600 * 1000),
             X500Name("CN=$host"),
@@ -255,20 +289,34 @@ class CaManager(private val context: Context) {
             ),
         )
         val leaf = convertCertificate(builder.build(contentSigner(caKey)))
+        return leaf to leafKeys.private
+    }
 
-        val ks = KeyStore.getInstance(KeyStore.getDefaultType())
-        ks.load(null, null)
-        ks.setKeyEntry(
-            "leaf", leafKeys.private, charArrayOf(),
-            arrayOf<java.security.cert.Certificate>(leaf, caCert!!),
-        )
-        val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
-        kmf.init(ks, charArrayOf())
-        val ctx = SSLContext.getInstance("TLS")
-        ctx.init(kmf.keyManagers, null, random)
-        val factory = ctx.socketFactory
-        leafCache[host] = factory
-        return factory
+    /**
+     * Local MITM self-test (no network): mint a leaf for a test host
+     * through the exact production path and validate the chain against
+     * our CA with PKIX, like a TLS client would. Returns a human
+     * result for Settings. Catches issuer-DN/extension regressions
+     * on-device without needing Chrome.
+     */
+    fun selfTestMitm(): String {
+        val ca = ensureCa()
+        // Force a fresh leaf (bypass cache) via a unique test host.
+        val leaf = mintLeaf("mitm-self-test.invalid").first
+        val path = CertificateFactory.getInstance("X.509")
+            .generateCertPath(listOf(leaf))
+        val params = PKIXParameters(setOf(TrustAnchor(ca, null)))
+        params.isRevocationEnabled = false
+        CertPathValidator.getInstance("PKIX").validate(path, params)
+        val installed = isCaInstalled()
+        return "Leaf chain OK (issuer matches CA, PKIX validates). " +
+            if (installed) {
+                "CA is installed — HTTPS interception should work " +
+                    "in Chrome."
+            } else {
+                "But the CA is NOT installed yet — install it as " +
+                    "\"CA certificate\" or Chrome will still reject HTTPS."
+            }
     }
 
     private fun ecKeyPair(): KeyPair {
