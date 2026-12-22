@@ -27,6 +27,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -361,11 +362,11 @@ fun AboutScreen(settings: GNetSettings) {
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                GNetLogo(Modifier.size(72.dp))
                 Text(
-                    "G-net 0.8.2",
+                    "G-net 0.9.0",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center,
                 )
                 Text(
                     "${settings.scriptIds.size} account(s) · " +
@@ -397,10 +398,11 @@ fun AboutScreen(settings: GNetSettings) {
                     "under VPN, then Setup, then Deployments. Save " +
                     "and install the CA under Setup, then CA " +
                     "Certificate.\n\n" +
-                    "Codes below are as of this app version (0.8.2).",
+                    "Codes below are as of this app version (0.9.0).",
             )
         }
         SectionLabel("Related codes")
+        SectionLabel("Backend")
         CodeAssetCard(
             title = "Code.gs (Apps Script)",
             assetName = "code/Code.gs",
@@ -412,6 +414,28 @@ fun AboutScreen(settings: GNetSettings) {
         CodeAssetCard(
             title = "wrangler.toml (Worker config)",
             assetName = "code/wrangler.toml",
+        )
+        SectionLabel("Downloader pipeline")
+        CodeAssetCard(
+            title = ".github/workflows/gnet-download.yml",
+            assetName = "code/gnet-download.yml",
+        )
+        CodeAssetCard(
+            title = "scripts/download-split-encrypt.sh",
+            assetName = "code/download-split-encrypt.sh",
+        )
+        CodeAssetCard(
+            title = "scripts/gnet_download.py",
+            assetName = "code/gnet_download.py",
+        )
+        SectionLabel("App build")
+        CodeAssetCard(
+            title = ".github/workflows/build-android.yml",
+            assetName = "code/build-android.yml",
+        )
+        CodeAssetCard(
+            title = "logo.svg",
+            assetName = "code/logo.svg",
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
             SectionLabel("Credits", Modifier.weight(1f))
@@ -433,6 +457,30 @@ private fun CodeAssetCard(title: String, assetName: String) {
     val clipboard = LocalClipboardManager.current
     var expanded by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
+    var saved by remember { mutableStateOf(false) }
+    val fileName = assetName.substringAfterLast('/')
+    val mimeType = when {
+        fileName.endsWith(".yml") || fileName.endsWith(".yaml") ->
+            "application/x-yaml"
+        fileName.endsWith(".toml") -> "application/toml"
+        fileName.endsWith(".svg") -> "image/svg+xml"
+        fileName.endsWith(".py") -> "text/x-python"
+        fileName.endsWith(".sh") -> "application/x-sh"
+        fileName.endsWith(".js") || fileName.endsWith(".gs") ->
+            "text/javascript"
+        else -> "text/plain"
+    }
+    val saveLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(mimeType),
+    ) { uri ->
+        if (uri != null) {
+            saved = runCatching {
+                context.contentResolver.openOutputStream(uri)?.use {
+                    it.write((code ?: "").toByteArray())
+                } != null
+            }.getOrDefault(false)
+        }
+    }
     val code by produceState<String?>(initialValue = null, assetName) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -484,6 +532,19 @@ private fun CodeAssetCard(title: String, assetName: String) {
                     onClick = { expanded = !expanded },
                     modifier = Modifier.weight(1f),
                 ) { Text(if (expanded) "Hide" else "View") }
+            }
+            OutlinedButton(
+                shape = PillShape,
+                enabled = code != null,
+                onClick = { saveLauncher.launch(fileName) },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                androidx.compose.material3.Icon(
+                    Icons.Outlined.Download, null,
+                    Modifier.size(16.dp),
+                )
+                Spacer(Modifier.size(6.dp))
+                Text(if (saved) "Saved" else "Save file")
             }
             AnimatedVisibility(
                 visible = expanded && code != null,

@@ -17,14 +17,17 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 
 /** Monochrome schemes: black and white, grey borders, blue for links. */
 
@@ -106,6 +109,235 @@ private val DarkColors = darkColorScheme(
     surfaceContainerHighest = Color(0xFF242424),
 )
 
+/**
+ * One curated accent choice for Settings. [hex] is "#RRGGBB" and is
+ * stored verbatim in `GNetSettings.accentSeed`; "" (Mono) means the
+ * default monochrome scheme above.
+ */
+data class AccentPreset(val name: String, val hex: String)
+
+/** Accent choices offered in Settings, in display order. */
+val AccentPresets: List<AccentPreset> = listOf(
+    AccentPreset("Blue", "#0060D1"),
+    AccentPreset("Violet", "#7C3AED"),
+    AccentPreset("Green", "#067647"),
+    AccentPreset("Orange", "#B54708"),
+    AccentPreset("Pink", "#C11574"),
+    AccentPreset("Teal", "#0E7490"),
+    AccentPreset("Red", "#B42318"),
+    AccentPreset("Mono", ""),
+)
+
+/**
+ * Parse a user/preset accent seed: "#RRGGBB", "RRGGBB", "#RGB", or
+ * "#AARRGGBB" (alpha ignored, result opaque). Returns null for ""
+ * (Mono) and for anything unparseable, so callers fall back to the
+ * monochrome scheme. Also usable by Settings to validate custom hex.
+ */
+fun parseAccentSeed(hex: String): Color? {
+    val s = hex.trim().removePrefix("#")
+    if (s.isEmpty() || s.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) {
+        return null
+    }
+    val rgb = when (s.length) {
+        3 -> s.map { "$it$it" }.joinToString("")
+        6 -> s
+        8 -> s.substring(2)
+        else -> return null
+    }
+    val value = rgb.toLongOrNull(16) ?: return null
+    return Color(0xFF000000L or value)
+}
+
+// ── Accent scheme generation ─────────────────────────────────────────
+// Tonal derivation in HSL (a lightweight stand-in for HCT tonal
+// palettes): the seed keeps its hue, saturation is capped per role so
+// nothing turns garish, and lightness is pinned to the role's tone.
+// Surfaces stay the monochrome near-white/near-black base with only a
+// few percent of seed mixed in, so the Geist look survives any accent.
+
+private data class Hsl(
+    val hue: Float,
+    val saturation: Float,
+    val lightness: Float,
+)
+
+private fun Color.toHsl(): Hsl {
+    val max = maxOf(red, green, blue)
+    val min = minOf(red, green, blue)
+    val delta = max - min
+    val lightness = (max + min) / 2f
+    if (delta == 0f) return Hsl(0f, 0f, lightness)
+    val saturation = if (lightness > 0.5f) {
+        delta / (2f - max - min)
+    } else {
+        delta / (max + min)
+    }
+    val hue = when (max) {
+        red -> 60f * (((green - blue) / delta) % 6f)
+        green -> 60f * ((blue - red) / delta + 2f)
+        else -> 60f * ((red - green) / delta + 4f)
+    }
+    return Hsl(
+        (hue + 360f) % 360f,
+        saturation.coerceIn(0f, 1f),
+        lightness,
+    )
+}
+
+private fun hslColor(hue: Float, saturation: Float, lightness: Float): Color {
+    val h = ((hue % 360f) + 360f) % 360f
+    val s = saturation.coerceIn(0f, 1f)
+    val l = lightness.coerceIn(0f, 1f)
+    val c = (1f - abs(2f * l - 1f)) * s
+    val x = c * (1f - abs((h / 60f) % 2f - 1f))
+    val m = l - c / 2f
+    val (r, g, b) = when {
+        h < 60f -> Triple(c, x, 0f)
+        h < 120f -> Triple(x, c, 0f)
+        h < 180f -> Triple(0f, c, x)
+        h < 240f -> Triple(0f, x, c)
+        h < 300f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+    return Color(r + m, g + m, b + m)
+}
+
+/** Seed hue at a fixed [lightness] tone; saturation scaled then capped. */
+private fun Hsl.tone(
+    lightness: Float,
+    saturationCap: Float,
+    hueShift: Float = 0f,
+    saturationScale: Float = 1f,
+): Color = hslColor(
+    hue + hueShift,
+    minOf(saturation * saturationScale, saturationCap),
+    lightness,
+)
+
+/** White content, unless the fill is luminous (e.g. a yellow seed),
+ *  where the dark tone of the same hue reads better. */
+private fun onFill(fill: Color, darkTone: Color): Color =
+    if (fill.luminance() > 0.35f) darkTone else Color.White
+
+private fun accentLightScheme(seed: Color): ColorScheme {
+    val hsl = seed.toHsl()
+    // Keep the seed's own lightness inside a usable primary band, so
+    // presets render as picked and pale/deep customs are normalized.
+    val primary = hslColor(
+        hsl.hue,
+        minOf(hsl.saturation, 0.90f),
+        hsl.lightness.coerceIn(0.26f, 0.46f),
+    )
+    val secondary = hsl.tone(0.40f, 0.35f, saturationScale = 0.35f)
+    val tertiary = hsl.tone(0.40f, 0.55f, hueShift = 60f)
+    return LightColors.copy(
+        primary = primary,
+        onPrimary = onFill(primary, hsl.tone(0.16f, 0.80f)),
+        primaryContainer = hsl.tone(0.90f, 0.60f),
+        onPrimaryContainer = hsl.tone(0.18f, 0.80f),
+        inversePrimary = hsl.tone(0.80f, 0.70f),
+        secondary = secondary,
+        onSecondary = onFill(secondary, hsl.tone(0.16f, 0.35f)),
+        secondaryContainer = hsl.tone(0.90f, 0.28f, saturationScale = 0.35f),
+        onSecondaryContainer = hsl.tone(0.18f, 0.35f),
+        tertiary = tertiary,
+        onTertiary = onFill(tertiary, hsl.tone(0.16f, 0.55f, hueShift = 60f)),
+        tertiaryContainer = hsl.tone(0.90f, 0.50f, hueShift = 60f),
+        onTertiaryContainer = hsl.tone(0.18f, 0.60f, hueShift = 60f),
+        background = lerp(LightColors.background, seed, 0.025f),
+        onBackground = lerp(LightColors.onBackground, seed, 0.06f),
+        surface = lerp(LightColors.surface, seed, 0.025f),
+        onSurface = lerp(LightColors.onSurface, seed, 0.06f),
+        surfaceVariant = lerp(LightColors.surfaceVariant, seed, 0.06f),
+        onSurfaceVariant = lerp(LightColors.onSurfaceVariant, seed, 0.10f),
+        surfaceTint = primary,
+        inverseSurface = lerp(LightColors.inverseSurface, seed, 0.15f),
+        inverseOnSurface = lerp(LightColors.inverseOnSurface, seed, 0.05f),
+        outline = lerp(LightColors.outline, seed, 0.18f),
+        outlineVariant = lerp(LightColors.outlineVariant, seed, 0.12f),
+        surfaceBright = lerp(LightColors.surfaceBright, seed, 0.01f),
+        surfaceDim = lerp(LightColors.surfaceDim, seed, 0.08f),
+        surfaceContainerLowest = lerp(
+            LightColors.surfaceContainerLowest, seed, 0.01f,
+        ),
+        surfaceContainerLow = lerp(LightColors.surfaceContainerLow, seed, 0.03f),
+        surfaceContainer = lerp(LightColors.surfaceContainer, seed, 0.05f),
+        surfaceContainerHigh = lerp(LightColors.surfaceContainerHigh, seed, 0.07f),
+        surfaceContainerHighest = lerp(
+            LightColors.surfaceContainerHighest, seed, 0.09f,
+        ),
+    )
+}
+
+private fun accentDarkScheme(seed: Color): ColorScheme {
+    val hsl = seed.toHsl()
+    val primary = hsl.tone(0.80f, 0.70f)
+    val secondary = hsl.tone(0.80f, 0.30f, saturationScale = 0.35f)
+    val tertiary = hsl.tone(0.80f, 0.50f, hueShift = 60f)
+    return DarkColors.copy(
+        primary = primary,
+        onPrimary = hsl.tone(0.20f, 0.80f),
+        primaryContainer = hsl.tone(0.30f, 0.70f),
+        onPrimaryContainer = hsl.tone(0.90f, 0.60f),
+        inversePrimary = hslColor(
+            hsl.hue,
+            minOf(hsl.saturation, 0.90f),
+            hsl.lightness.coerceIn(0.26f, 0.46f),
+        ),
+        secondary = secondary,
+        onSecondary = hsl.tone(0.20f, 0.35f),
+        secondaryContainer = hsl.tone(0.30f, 0.28f, saturationScale = 0.35f),
+        onSecondaryContainer = hsl.tone(0.90f, 0.28f, saturationScale = 0.35f),
+        tertiary = tertiary,
+        onTertiary = hsl.tone(0.20f, 0.55f, hueShift = 60f),
+        tertiaryContainer = hsl.tone(0.30f, 0.50f, hueShift = 60f),
+        onTertiaryContainer = hsl.tone(0.90f, 0.50f, hueShift = 60f),
+        background = lerp(DarkColors.background, seed, 0.05f),
+        onBackground = lerp(DarkColors.onBackground, seed, 0.05f),
+        surface = lerp(DarkColors.surface, seed, 0.05f),
+        onSurface = lerp(DarkColors.onSurface, seed, 0.05f),
+        surfaceVariant = lerp(DarkColors.surfaceVariant, seed, 0.08f),
+        onSurfaceVariant = lerp(DarkColors.onSurfaceVariant, seed, 0.10f),
+        surfaceTint = primary,
+        inverseSurface = lerp(DarkColors.inverseSurface, seed, 0.05f),
+        inverseOnSurface = lerp(DarkColors.inverseOnSurface, seed, 0.10f),
+        outline = lerp(DarkColors.outline, seed, 0.18f),
+        outlineVariant = lerp(DarkColors.outlineVariant, seed, 0.12f),
+        surfaceBright = lerp(DarkColors.surfaceBright, seed, 0.10f),
+        surfaceDim = lerp(DarkColors.surfaceDim, seed, 0.05f),
+        surfaceContainerLowest = lerp(
+            DarkColors.surfaceContainerLowest, seed, 0.03f,
+        ),
+        surfaceContainerLow = lerp(DarkColors.surfaceContainerLow, seed, 0.06f),
+        surfaceContainer = lerp(DarkColors.surfaceContainer, seed, 0.08f),
+        surfaceContainerHigh = lerp(DarkColors.surfaceContainerHigh, seed, 0.09f),
+        surfaceContainerHighest = lerp(
+            DarkColors.surfaceContainerHighest, seed, 0.10f,
+        ),
+    )
+}
+
+/**
+ * AMOLED surfaces for the dark scheme: pure black background/surface/
+ * containers (incl. surfaceBright/surfaceDim), near-black variant,
+ * dark-grey hairlines. Applied after dynamic/accent selection, so it
+ * wins over both; content/container accent roles are untouched.
+ */
+private fun ColorScheme.withAmoledSurfaces(): ColorScheme = copy(
+    background = Color.Black,
+    surface = Color.Black,
+    surfaceVariant = Color(0xFF0A0A0A),
+    outlineVariant = Color(0xFF262626),
+    surfaceBright = Color.Black,
+    surfaceDim = Color.Black,
+    surfaceContainerLowest = Color.Black,
+    surfaceContainerLow = Color.Black,
+    surfaceContainer = Color.Black,
+    surfaceContainerHigh = Color.Black,
+    surfaceContainerHighest = Color.Black,
+)
+
 /** Shield+G logo colors: dark purple tile, blue gradient mark. */
 val LogoDark = Color(0xFF150830)
 val LogoBlue = Color(0xFF1E63C8)
@@ -164,6 +396,8 @@ private val Geist = FontFamily(
     Font(R.font.geist_medium, FontWeight.Medium),
     Font(R.font.geist_semibold, FontWeight.SemiBold),
 )
+
+val GeistMono = FontFamily(Font(R.font.geist_mono))
 
 private val GNetTypography = Typography(
     displayLarge = TextStyle(
@@ -337,20 +571,39 @@ private fun lerpScheme(light: ColorScheme, dark: ColorScheme, f: Float): ColorSc
         ),
     )
 
+/**
+ * App theme. Precedence: Material You dynamic color (when
+ * [dynamicColor] is on, Android 12+) > [accentSeed] tonal scheme
+ * (preset/custom "#RRGGBB"; "" or invalid = Mono) > monochrome
+ * default. [amoled] then forces pure-black surfaces on the dark
+ * scheme, whichever source produced it; light is unaffected.
+ */
 @Composable
 fun GNetTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = false,
+    amoled: Boolean = false,
+    accentSeed: String = "",
     content: @Composable () -> Unit,
 ) {
-    // Material You when enabled in Settings (settings.dynamicColor,
-    // passed in by MainActivity) on Android 12+; static schemes otherwise.
     val useDynamic = dynamicColor && Build.VERSION.SDK_INT >= 31
     val context = LocalContext.current
-    val lightScheme =
-        if (useDynamic) dynamicLightColorScheme(context) else LightColors
-    val darkScheme =
-        if (useDynamic) dynamicDarkColorScheme(context) else DarkColors
+    val seed = remember(accentSeed) { parseAccentSeed(accentSeed) }
+    val accentLight = remember(seed) { seed?.let(::accentLightScheme) }
+    val accentDark = remember(seed) { seed?.let(::accentDarkScheme) }
+    val lightScheme = when {
+        useDynamic -> dynamicLightColorScheme(context)
+        accentLight != null -> accentLight
+        else -> LightColors
+    }
+    // AMOLED is baked into the final dark scheme (not gated on
+    // darkTheme) so the light<->dark crossfade below lerps into the
+    // pure-black palette instead of snapping to it.
+    val darkScheme = when {
+        useDynamic -> dynamicDarkColorScheme(context)
+        accentDark != null -> accentDark
+        else -> DarkColors
+    }.let { if (amoled) it.withAmoledSurfaces() else it }
     // Crossfade between the schemes by lerping every role.
     // (Crossfade{} would compose the content twice in separate slots and
     // reset remembered state such as the selected tab on theme change;

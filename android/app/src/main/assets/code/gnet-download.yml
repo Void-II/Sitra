@@ -1,0 +1,47 @@
+name: G-net download
+
+# Triggered by the G-net app via repository_dispatch. Copy this file
+# (and scripts/) into a PRIVATE repo dedicated to downloads.
+# Repo secrets required:
+#   GDRIVE_SA_JSON             service-account key JSON (Drive upload)
+#   GNET_DOWNLOAD_PASSPHRASE   must match the passphrase in the app
+# The Drive folder id arrives in the dispatch payload; share that
+# folder with the service account's email first.
+
+on:
+  repository_dispatch:
+    types: [gnet-download]
+
+run-name: "gnet-download ${{ github.event.client_payload.job_id }}"
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download, split, encrypt, upload to Drive
+        env:
+          GNET_URL: ${{ github.event.client_payload.url }}
+          GNET_JOB_ID: ${{ github.event.client_payload.job_id }}
+          GNET_SPLIT_MB: ${{ github.event.client_payload.split_mb }}
+          GNET_ENCRYPT: ${{ github.event.client_payload.encrypt }}
+          GNET_DRIVE_FOLDER_ID: ${{ github.event.client_payload.drive_folder_id }}
+          GNET_DOWNLOAD_PASSPHRASE: ${{ secrets.GNET_DOWNLOAD_PASSPHRASE }}
+          GDRIVE_SA_JSON: ${{ secrets.GDRIVE_SA_JSON }}
+        run: bash scripts/download-split-encrypt.sh
+
+      - name: Upload manifest for the app
+        uses: actions/upload-artifact@v4
+        with:
+          name: manifest-${{ github.event.client_payload.job_id }}
+          path: manifest.json
+          retention-days: 7

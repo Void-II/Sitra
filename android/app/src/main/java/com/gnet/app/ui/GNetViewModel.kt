@@ -141,7 +141,7 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         testSniList(settings.value.sniPool)
     }
 
-    // ── SNI testing (editor + VPN dialog) ────────────────────────────────
+    // ── SNI testing (editor + inline pool results) ───────────────────────
 
     private val _sniResults =
         MutableStateFlow<Map<String, ProbeResult>>(emptyMap())
@@ -149,6 +149,11 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _sniTesting = MutableStateFlow(false)
     val sniTesting: StateFlow<Boolean> = _sniTesting
+
+    /** Drop SNI test results (inline pool section Clear). */
+    fun clearSniResults() {
+        _sniResults.value = emptyMap()
+    }
 
     /** Probe an arbitrary SNI list (e.g. unsaved editor rows) in parallel. */
     fun testSniList(list: List<String>) {
@@ -221,6 +226,11 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _googleIpMessage = MutableStateFlow<String?>(null)
     val googleIpMessage: StateFlow<String?> = _googleIpMessage
+
+    /** Drop IP scan results (scan card Clear). */
+    fun clearIpScanResults() {
+        _ipScanResults.value = emptyList()
+    }
 
     fun scanGoogleIps() {
         if (_ipScanProgress.value != null) return

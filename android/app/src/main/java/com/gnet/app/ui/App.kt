@@ -24,7 +24,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,7 +34,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -61,13 +59,11 @@ import androidx.compose.material.icons.outlined.Upload
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -251,22 +247,21 @@ fun GNetRoot(vm: GNetViewModel) {
 @Composable
 private fun GNetTopBar(vpnMode: Boolean, onOpenLogs: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.background) {
+      Column {
         Row(
             Modifier.fillMaxWidth().statusBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            GNetLogo(Modifier.size(36.dp))
-            Spacer(Modifier.size(10.dp))
             Text(
                 "G-net",
-                style = MaterialTheme.typography.titleLarge,
-                fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMedium,
             )
             Spacer(Modifier.weight(1f))
             Surface(
                 shape = PillShape,
-                color = MaterialTheme.colorScheme.surfaceVariant,
+                color = MaterialTheme.colorScheme.background,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
                 Crossfade(
                     targetState = vpnMode,
@@ -293,6 +288,8 @@ private fun GNetTopBar(vpnMode: Boolean, onOpenLogs: () -> Unit) {
                 )
             }
         }
+        androidx.compose.material3.HorizontalDivider()
+      }
     }
 }
 
@@ -310,10 +307,8 @@ private fun VpnScreen(
     val busy by vm.busy.collectAsState()
     val probeResults by vm.probeResults.collectAsState()
     val sniResults by vm.sniResults.collectAsState()
-    val sniTesting by vm.sniTesting.collectAsState()
     val caInstalled by vm.caInstalled.collectAsState()
     val lifetime by TrafficTotalsStore.totals.collectAsState()
-    var showSniTest by remember { mutableStateOf(false) }
     // Accordion state (in-session).
     var routingExpanded by remember { mutableStateOf(false) }
     var setupExpanded by remember { mutableStateOf(false) }
@@ -383,85 +378,177 @@ private fun VpnScreen(
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Connection control: one large button, everything else is quiet.
-        Column(
-            Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp),
-            horizontalAlignment = Alignment.Start,
+        // Connection card: status + Connect are the focal point;
+        // via line, session/speeds, relay ping and lifetime totals
+        // stay quiet around them inside one bordered card.
+        val dotColor by animateColorAsState(
+            targetValue = if (stats.running) SuccessGreen
+            else MaterialTheme.colorScheme.outline,
+            animationSpec = tween(durationMillis = 300),
+            label = "statusDot",
+        )
+        Surface(
+            shape = CardShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(
+                1.dp, MaterialTheme.colorScheme.outlineVariant,
+            ),
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
         ) {
-            Text(
-                if (stats.running) "Connected" else "Not connected",
-                style = MaterialTheme.typography.headlineMedium,
-            )
-            Text(
-                when {
-                    stats.running -> "via " + settings.outboundLabel(settings.selectedOutboundId) +
-                        if (stats.vpnActive) ", VPN active" else ""
-                    settings.vpnMode -> "Tap to start the VPN"
-                    else -> "Tap to start the local proxy"
-                },
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (sessionText != null) {
+            Column(Modifier.padding(20.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.size(10.dp).clip(CircleShape)
+                            .background(dotColor),
+                    )
+                    Spacer(Modifier.size(10.dp))
+                    Text(
+                        if (stats.running) "Connected"
+                        else "Not connected",
+                        style = MaterialTheme.typography.headlineMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                // Indented to sit under the headline, past the dot.
                 Text(
-                    "$sessionText   ↓ ${formatBytes(downRate)}/s   ↑ ${formatBytes(upRate)}/s",
-                    style = MaterialTheme.typography.labelLarge,
-                    modifier = Modifier.padding(top = 8.dp),
+                    when {
+                        stats.running -> "via " +
+                            settings.outboundLabel(
+                                settings.selectedOutboundId,
+                            ) + if (stats.vpnActive) ", VPN active" else ""
+                        settings.vpnMode -> "Tap to start the VPN"
+                        else -> "Tap to start the local proxy"
+                    },
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 20.dp, top = 4.dp),
                 )
-            }
-            Spacer(Modifier.height(20.dp))
-            val (source, press) = rememberPressScale()
+                if (sessionText != null) {
+                    Text(
+                        "$sessionText  ·  ↓ ${formatBytes(downRate)}/s" +
+                            "  ·  ↑ ${formatBytes(upRate)}/s",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = GeistMono,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(
+                            start = 20.dp, top = 6.dp,
+                        ),
+                    )
+                }
+                Spacer(Modifier.height(20.dp))
+                val (source, press) = rememberPressScale()
                 Button(
                     interactionSource = source,
                     onClick = {
-                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        haptics.performHapticFeedback(
+                            HapticFeedbackType.LongPress,
+                        )
                         if (stats.running) {
                             ProxyService.stop(context)
                         } else if (settings.vpnMode) {
                             val intent = VpnService.prepare(context)
-                            if (intent != null) vpnPermission.launch(intent)
-                            else ProxyService.start(context)
+                            if (intent != null) {
+                                vpnPermission.launch(intent)
+                            } else {
+                                ProxyService.start(context)
+                            }
                         } else {
                             ProxyService.start(context)
                         }
                     },
                     shape = PillShape,
-                    modifier = Modifier.fillMaxWidth().height(48.dp).then(press),
+                    modifier = Modifier.fillMaxWidth().height(52.dp)
+                        .then(press),
                 ) {
-                    Icon(Icons.Outlined.PowerSettingsNew, null, Modifier.size(18.dp))
+                    Icon(
+                        Icons.Outlined.PowerSettingsNew, null,
+                        Modifier.size(18.dp),
+                    )
                     Spacer(Modifier.size(8.dp))
-                    Text(if (stats.running) "Disconnect" else "Connect")
+                    Text(
+                        if (stats.running) "Disconnect" else "Connect",
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
-            val relay = probeResults.firstOrNull { it.target == "relay" || it.target == "error" }
-            TextButton(onClick = { vm.testRelay() }, enabled = busy == null) {
-                if (busy != null) {
-                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                } else {
-                    Icon(Icons.Outlined.Timeline, null, Modifier.size(18.dp))
+                // Relay ping: quiet label/value row under Connect,
+                // action on the right. Detail goes to Logs.
+                val relay = probeResults.firstOrNull {
+                    it.target == "relay" || it.target == "error"
                 }
-                Spacer(Modifier.size(8.dp))
-                Text(
-                    when {
-                        relay == null -> "Ping relay"
-                        relay.ok -> "Ping: ${relay.latencyMs} ms"
-                        else -> "Ping failed, retry"
-                    },
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.Outlined.Timeline, null,
+                        Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        "Relay ping",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        maxLines = 1,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        when {
+                            relay == null -> "—"
+                            relay.ok -> "${relay.latencyMs} ms"
+                            else -> "Failed"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = GeistMono,
+                        color = when {
+                            relay == null -> MaterialTheme.colorScheme
+                                .onSurfaceVariant
+                            relay.ok -> MaterialTheme.colorScheme
+                                .onSurface
+                            else -> MaterialTheme.colorScheme.error
+                        },
+                        maxLines = 1,
+                    )
+                    Spacer(Modifier.size(4.dp))
+                    TextButton(
+                        onClick = { vm.testRelay() },
+                        enabled = busy == null,
+                    ) {
+                        if (busy != null) {
+                            CircularProgressIndicator(
+                                Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.size(6.dp))
+                        }
+                        Text(
+                            if (relay != null && !relay.ok) "Retry"
+                            else "Ping",
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                androidx.compose.material3.HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
                 )
-            }
-        }
-        Surface(
-            shape = CardShape,
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Row(Modifier.padding(16.dp)) {
-                HeroTotalCell(Icons.Outlined.Download, "Downloaded total",
-                    formatBytes(lifetime.down), Modifier.weight(1f))
-                HeroTotalCell(Icons.Outlined.Upload, "Uploaded total",
-                    formatBytes(lifetime.up), Modifier.weight(1f))
+                Row(Modifier.padding(top = 16.dp)) {
+                    HeroTotalCell(
+                        Icons.Outlined.Download, "Downloaded total",
+                        formatBytes(lifetime.down), Modifier.weight(1f),
+                    )
+                    HeroTotalCell(
+                        Icons.Outlined.Upload, "Uploaded total",
+                        formatBytes(lifetime.up), Modifier.weight(1f),
+                    )
+                }
             }
         }
 
@@ -475,8 +562,9 @@ private fun VpnScreen(
         ) {
             Card(
                 colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    containerColor = MaterialTheme.colorScheme.surface,
                 ),
+                border = BorderStroke(1.dp, WarningContent),
                 shape = CardShape,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -487,7 +575,7 @@ private fun VpnScreen(
                     Text(
                         "Add a deployment and auth key before connecting.",
                         Modifier.weight(1f).padding(vertical = 16.dp),
-                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                     InfoButton(
                         "Deployment required",
@@ -510,8 +598,9 @@ private fun VpnScreen(
         ) {
             Card(
                 colors = CardDefaults.cardColors(
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
+                    containerColor = MaterialTheme.colorScheme.surface,
                 ),
+                border = BorderStroke(1.dp, WarningContent),
                 shape = CardShape,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -808,154 +897,7 @@ private fun VpnScreen(
             }
         }
 
-        // SNI test (config export/import lives in Settings).
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val (sniSource, sniScale) = rememberPressScale()
-            FilledTonalButton(
-                interactionSource = sniSource,
-                onClick = { showSniTest = true },
-                shape = PillShape,
-                modifier = Modifier.weight(1f).height(48.dp)
-                    .then(sniScale),
-            ) {
-                Text("SNI test", fontWeight = FontWeight.SemiBold)
-            }
-            InfoButton(
-                "SNI test",
-                "TLS handshake to ${settings.googleIp} per domain. " +
-                    "Tap a domain to pin it as the SNI.",
-            )
-        }
-
         Spacer(Modifier.height(16.dp))
-    }
-
-    if (showSniTest) {
-        val fastest = sniResults.values.filter { it.ok }
-            .minByOrNull { it.latencyMs }
-        AlertDialog(
-            onDismissRequest = { showSniTest = false },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("SNI test", Modifier.weight(1f))
-                    InfoButton(
-                        "SNI test",
-                        "TLS handshake to ${settings.googleIp} per " +
-                            "domain. Tap a domain to pin it as the SNI.",
-                    )
-                }
-            },
-            text = {
-                Column(
-                    Modifier.verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    settings.sniPool.forEachIndexed { index, domain ->
-                        val result = sniResults[cleanSniDomain(domain)]
-                        AnimatedAppear(
-                            delayMillis = (index * 25).coerceAtMost(200),
-                        ) {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .clickable {
-                                    vm.update {
-                                        it.copy(selectedSni = domain)
-                                    }
-                                }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                domain,
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            // Selected mark sits left of the other tags.
-                            if (settings.selectedSni == domain) {
-                                SelectedMark()
-                            }
-                            if (fastest != null &&
-                                result?.target == fastest.target
-                            ) {
-                                SmallChip("Fastest")
-                            }
-                            // Clean result only: check/cross + ms.
-                            // Detail text is in Logs.
-                            if (result != null) {
-                                Row(
-                                    verticalAlignment =
-                                        Alignment.CenterVertically,
-                                    horizontalArrangement =
-                                        Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        if (result.ok) {
-                                            Icons.Outlined.Check
-                                        } else {
-                                            Icons.Outlined.Close
-                                        },
-                                        contentDescription =
-                                            if (result.ok) "OK"
-                                            else "Failed",
-                                        modifier = Modifier.size(16.dp),
-                                        tint = if (result.ok) {
-                                            MaterialTheme.colorScheme
-                                                .primary
-                                        } else {
-                                            MaterialTheme.colorScheme.error
-                                        },
-                                    )
-                                    if (result.ok) {
-                                        Text(
-                                            "${result.latencyMs} ms",
-                                            style = MaterialTheme
-                                                .typography.labelMedium,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-                            } else if (sniTesting) {
-                                CircularProgressIndicator(
-                                    Modifier.size(16.dp),
-                                )
-                            }
-                        }
-                        }
-                    }
-                    Button(
-                        onClick = { vm.testSniList(settings.sniPool) },
-                        enabled = !sniTesting,
-                        shape = PillShape,
-                        modifier = Modifier.fillMaxWidth().height(48.dp),
-                    ) {
-                        if (sniTesting) {
-                            CircularProgressIndicator(
-                                Modifier.size(16.dp),
-                                color = MaterialTheme.colorScheme.onPrimary,
-                            )
-                            Spacer(Modifier.size(8.dp))
-                        }
-                        Text(
-                            "Test all",
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showSniTest = false }) {
-                    Text("Close")
-                }
-            },
-        )
     }
 }
 
@@ -1020,7 +962,7 @@ private fun HeroShield(running: Boolean) {
     }
 }
 
-/** Lifetime uploaded/downloaded total. */
+/** Lifetime uploaded/downloaded total (connection card footer). */
 @Composable
 private fun HeroTotalCell(
     icon: ImageVector,
@@ -1028,11 +970,13 @@ private fun HeroTotalCell(
     value: String,
     modifier: Modifier = Modifier,
 ) {
-    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
-        Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
-        Spacer(Modifier.size(10.dp))
-        Column {
-            Text(value, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+    Column(modifier) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                icon, null, Modifier.size(14.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.size(6.dp))
             Text(
                 label,
                 style = MaterialTheme.typography.bodySmall,
@@ -1041,6 +985,14 @@ private fun HeroTotalCell(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        Text(
+            value,
+            style = MaterialTheme.typography.titleLarge,
+            fontFamily = GeistMono,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 4.dp),
+        )
     }
 }
 

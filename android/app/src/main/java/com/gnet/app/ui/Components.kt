@@ -33,7 +33,6 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
-import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
@@ -70,10 +69,13 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.QuotaStore
 import com.gnet.app.data.SiteStats
@@ -481,21 +483,39 @@ fun SelectorField(
     }
 }
 
-/** Small pill chip for short status tags. */
+/** Status-dot colors for tags; fixed (not scheme roles) so green/
+ *  amber/red stay semantic under dynamic/accent themes and read on
+ *  the muted tag background in both light and dark. */
+private val TagDotGreen = Color(0xFF12B76A)
+private val TagDotAmber = Color(0xFFF79009)
+private val TagDotRed = Color(0xFFF04438)
+
+/**
+ * Small Vercel-style tag: 6dp pill, muted surfaceVariant fill, 1dp
+ * outlineVariant hairline, small Geist Mono label. No status dot —
+ * this chip carries no status semantics; see [LatencyChip].
+ */
 @Composable
 fun SmallChip(text: String, modifier: Modifier = Modifier) {
     AnimatedAppear(modifier) {
         Surface(
             shape = PillShape,
-            color = MaterialTheme.colorScheme.secondaryContainer,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(
+                1.dp, MaterialTheme.colorScheme.outlineVariant,
+            ),
         ) {
             Text(
                 text,
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = GeistMono,
+                    fontWeight = FontWeight.Normal,
+                    letterSpacing = 0.sp,
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
             )
         }
     }
@@ -513,22 +533,35 @@ fun InfoBanner(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** Status pill with a dot, used on the navy hero card. */
+/**
+ * Status tag with a dot, used on the navy hero card. Same Vercel tag
+ * language as [SmallChip] (6dp pill, hairline border, Geist Mono
+ * label, status dot), in translucent white since it sits on the hero
+ * gradient rather than a scheme surface. Grey dot = disconnected.
+ */
 @Composable
 fun StatusPill(text: String, connected: Boolean) {
     val dotColor by animateColorAsState(
-        targetValue = if (connected) SuccessOnHero else HeroButtonContainer,
+        targetValue = if (connected) {
+            SuccessOnHero
+        } else {
+            Color.White.copy(alpha = 0.45f)
+        },
         animationSpec = tween(durationMillis = 350),
         label = "statusDot",
     )
-    Surface(shape = PillShape, color = Color.White.copy(alpha = 0.16f)) {
+    Surface(
+        shape = PillShape,
+        color = Color.White.copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+    ) {
         Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             Box(
-                Modifier.size(8.dp).clip(CircleShape).background(dotColor),
+                Modifier.size(7.dp).clip(CircleShape).background(dotColor),
             )
             Crossfade(
                 targetState = text,
@@ -538,7 +571,11 @@ fun StatusPill(text: String, connected: Boolean) {
                 Text(
                     label,
                     color = Color.White,
-                    style = MaterialTheme.typography.labelSmall,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontFamily = GeistMono,
+                        fontWeight = FontWeight.Normal,
+                        letterSpacing = 0.5.sp,
+                    ),
                     maxLines = 1,
                 )
             }
@@ -561,51 +598,51 @@ private val SniDomainRegex =
 fun isValidSniDomain(raw: String): Boolean =
     SniDomainRegex.matches(cleanSniDomain(raw))
 
-/** Clean test-result pill: check/cross icon + ms only (no debug prose;
- *  details go to Logs). Green/amber/red by latency band. */
+/**
+ * Clean test-result tag: status dot + ms only (no debug prose;
+ * details go to Logs). Vercel tag styling like [SmallChip] — muted
+ * fill and hairline border in every band; only the dot carries the
+ * status color (green <300 ms or passed untimed, amber <1000 ms,
+ * red failed/>=1000 ms).
+ */
 @Composable
 fun LatencyChip(ok: Boolean, ms: Long?, modifier: Modifier = Modifier) {
-    val (container, content, label) = when {
-        !ok -> Triple(
-            MaterialTheme.colorScheme.errorContainer,
-            MaterialTheme.colorScheme.onErrorContainer,
-            ms?.let { "$it ms" } ?: "",
-        )
-        ms == null -> Triple(
-            MaterialTheme.colorScheme.tertiaryContainer,
-            MaterialTheme.colorScheme.onTertiaryContainer,
-            "",
-        )
-        ms < 300 -> Triple(
-            MaterialTheme.colorScheme.tertiaryContainer,
-            MaterialTheme.colorScheme.onTertiaryContainer,
-            "$ms ms",
-        )
-        ms < 1000 -> Triple(WarningContainer, WarningContent, "$ms ms")
-        else -> Triple(
-            MaterialTheme.colorScheme.errorContainer,
-            MaterialTheme.colorScheme.onErrorContainer,
-            "$ms ms",
-        )
+    val dotColor = when {
+        !ok -> TagDotRed
+        ms == null || ms < 300 -> TagDotGreen
+        ms < 1000 -> TagDotAmber
+        else -> TagDotRed
     }
+    val label = ms?.let { "$it ms" } ?: ""
     AnimatedAppear(modifier) {
-        Surface(shape = PillShape, color = container) {
+        Surface(
+            shape = PillShape,
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            border = BorderStroke(
+                1.dp, MaterialTheme.colorScheme.outlineVariant,
+            ),
+            modifier = Modifier.semantics {
+                contentDescription = if (ok) "Passed" else "Failed"
+            },
+        ) {
             Row(
-                Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Icon(
-                    if (ok) Icons.Outlined.Check else Icons.Outlined.Close,
-                    contentDescription = if (ok) "Passed" else "Failed",
-                    modifier = Modifier.size(14.dp),
-                    tint = content,
+                Box(
+                    Modifier.size(6.dp).clip(CircleShape)
+                        .background(dotColor),
                 )
                 if (label.isNotEmpty()) {
                     Text(
                         label,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = content,
+                        style = MaterialTheme.typography.labelMedium.copy(
+                            fontFamily = GeistMono,
+                            fontWeight = FontWeight.Normal,
+                            letterSpacing = 0.sp,
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                     )
                 }

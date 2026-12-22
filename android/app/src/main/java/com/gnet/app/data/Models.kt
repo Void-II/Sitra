@@ -166,10 +166,17 @@ data class GNetSettings(
      *  once as Apps Script direct (script fetches, no Worker). */
     val relayFallbackScriptDirect: Boolean = true,
     // ── v0.7.0 appearance ──
-    /** Material You dynamic color (Android 12+; ignored below). */
+    /** Material You dynamic color (Android 12+; ignored below).
+     *  Takes precedence over [accentSeed] when on. */
     val dynamicColor: Boolean = false,
-    /** Accent seed as ARGB long; 0 = default indigo scheme. */
+    /** Legacy accent seed as ARGB long; unread since v0.9.0, kept
+     *  only so old stored JSON round-trips. Use [accentSeed]. */
     val accentColor: Long = 0L,
+    /** Pure-black surfaces in dark theme (AMOLED); no effect in light. */
+    val amoled: Boolean = false,
+    /** Accent seed as "#RRGGBB" hex (preset or custom); "" = default
+     *  monochrome scheme. Ignored while [dynamicColor] is on. */
+    val accentSeed: String = "",
     /** Cloudflare Workers free-plan requests/day assumption. */
     val cfQuotaPerDay: Int = 100_000,
 ) {
@@ -243,6 +250,8 @@ data class GNetSettings(
         put("relayFallbackScriptDirect", relayFallbackScriptDirect)
         put("dynamicColor", dynamicColor)
         put("accentColor", accentColor)
+        put("amoled", amoled)
+        put("accentSeed", accentSeed)
         put("cfQuotaPerDay", cfQuotaPerDay)
         put("scriptLabels", JSONObject().apply {
             scriptLabels.forEach { (k, v) -> put(k, v) }
@@ -368,6 +377,8 @@ data class GNetSettings(
                 relayFallbackScriptDirect = json.optBoolean("relayFallbackScriptDirect", true),
                 dynamicColor = json.optBoolean("dynamicColor", false),
                 accentColor = json.optLong("accentColor", 0L),
+                amoled = json.optBoolean("amoled", false),
+                accentSeed = json.optString("accentSeed"),
                 cfQuotaPerDay = json.optInt("cfQuotaPerDay", 100_000).coerceAtLeast(1),
                 scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
                     obj.keys().asSequence()

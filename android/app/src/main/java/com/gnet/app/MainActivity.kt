@@ -29,6 +29,8 @@ class MainActivity : ComponentActivity() {
             GNetTheme(
                 darkTheme = settings.darkMode ?: isSystemInDarkTheme(),
                 dynamicColor = settings.dynamicColor,
+                amoled = settings.amoled,
+                accentSeed = settings.accentSeed,
             ) {
                 GNetRoot(vm)
             }
