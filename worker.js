@@ -59,17 +59,16 @@
  *   without it tunnel items return a clear "not configured" error and
  *   all phase-1 traffic keeps working. See README "Tunnel mode".
  *
+ * https targets via http-proxy/socks5/vless-ws use a pure-JS TLS 1.3
+ * client (tlsConnect below) over the tunnelled stream, SNI = target.
+ * (connect().startTls() sent SNI = proxy hostname, hanging SNI-requiring
+ * targets.) Cert verification: SAN/validity/EKU/CertificateVerify +
+ * leaf-signed-by-next-cert; no root-store anchoring (see tls-js header).
+ * Outbound def option tlsVerify: "chain" (default) | "none".
+ *
  * Known limitations (see README.md for detail):
- *   - https targets via http-proxy/socks5 use connect() + startTls().
- *     On Cloudflare's production edge the SNI sent by startTls may be
- *     derived from the connect() hostname (the proxy) rather than
- *     expectedServerHostname, so some targets reject the handshake or
- *     serve the wrong cert. http targets via proxy, and https via direct,
- *     are unaffected.
- *   - vless-ws carries plaintext HTTP only. https targets need
- *     TLS-inside-VLESS; they return a clear per-item error, never a
- *     silent fail. (Tunnel mode gives raw TCP direct from the DO, so
- *     the client can run its own TLS end-to-end — but not via VLESS.)
+ *   - JS TLS is TLS 1.3 + AES-GCM only; a target without TLS 1.3 fails
+ *     with a clear tls-js error (use direct/script-direct for those).
  *   - connect() cannot dial Cloudflare IP ranges, so a proxy/VLESS server
  *     hosted behind Cloudflare IPs is unreachable via socks5/http-proxy
  *     outbounds (vless-ws via fetch Upgrade is fine — that's the point).
@@ -91,7 +90,7 @@ const OUTBOUNDS = {
   // Always available. Worker fetch() straight to the target.
   direct: { type: 'direct' },
 
-  // HTTP proxy. For https targets: CONNECT + startTls (see limitation above).
+  // HTTP proxy. For https targets: CONNECT + JS TLS 1.3 (SNI = target).
   // 'my-http': {
   //   type: 'http-proxy',
   //   host: 'proxy.example.com', port: 8080,
@@ -107,7 +106,7 @@ const OUTBOUNDS = {
   // },
 
   // VLESS over WebSocket (e.g. a VLESS-WS inbound on a VPS, or a
-  // Cloudflare-hosted VLESS worker). Phase 1: http targets only.
+  // Cloudflare-hosted VLESS worker). https targets: JS TLS inside WS.
   // 'my-vless': {
   //   type: 'vless-ws',
   //   url: 'wss://vless.example.com/path',  // ws:// or wss://
@@ -578,6 +577,12 @@ function validateOutboundDef(id, def) {
       }
       clean.address = def.address;
     }
+  }
+  if (def.tlsVerify !== undefined) {
+    if (def.tlsVerify !== 'chain' && def.tlsVerify !== 'none') {
+      return { error: 'tlsVerify must be "chain" or "none"' };
+    }
+    if (def.type !== 'direct') clean.tlsVerify = def.tlsVerify;
   }
   return { def: clean };
 }
@@ -1157,6 +1162,990 @@ async function viaDirect(norm, ctx) {
   return envelope(resp.status, headers, buf);
 }
 
+// ── TLS 1.3 client in pure JS (tls-js) ───────────────────────────────────────
+//
+// Why: Cloudflare connect().startTls() derives SNI from the connect()
+// hostname — for proxy outbounds that is the PROXY, not the target — so
+// https targets that require correct SNI (Wikipedia, most CDNs) hang.
+// This is a minimal TLS 1.3 client (RFC 8446) over an already-connected
+// byte stream (post SOCKS5/CONNECT handshake, or inside VLESS-WS), so
+// SNI = target hostname. WebCrypto only, no dependencies.
+//
+// Scope: TLS 1.3 only; AES-128/256-GCM suites (ChaCha20-Poly1305 is not
+// in WebCrypto, so not offered); X25519 + secp256r1 key shares (both
+// offered, avoiding HelloRetryRequest in the common case; HRR handled);
+// ALPN http/1.1. Certificate checks: SAN match, validity, EKU serverAuth,
+// CertificateVerify signature, and leaf signature by the next cert in
+// the presented chain (chain length >= 2 required in "chain" mode).
+// NOT anchored to a root store (none available in a Worker): a proxy
+// presenting any CA-issued (or chain-signed) cert for the right name
+// would pass. Outbound def option tlsVerify: "chain" (default) | "none".
+
+const TLS13_SUITES = {
+  0x1301: { hash: 'SHA-256', hashLen: 32, keyLen: 16 },
+  0x1302: { hash: 'SHA-384', hashLen: 48, keyLen: 32 },
+};
+const TLS_GROUPS = { x25519: 0x001d, secp256r1: 0x0017 };
+const HRR_RANDOM = new Uint8Array([
+  0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02,
+  0x1e, 0x65, 0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e,
+  0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
+]);
+const TLS_ALERTS = {
+  0: 'close_notify', 10: 'unexpected_message', 20: 'bad_record_mac',
+  21: 'decryption_failed', 22: 'record_overflow', 40: 'handshake_failure',
+  42: 'bad_certificate', 43: 'unsupported_certificate',
+  44: 'certificate_revoked', 45: 'certificate_expired',
+  46: 'certificate_unknown', 47: 'illegal_parameter',
+  48: 'unknown_ca', 49: 'access_denied', 50: 'decode_error',
+  51: 'decrypt_error', 70: 'protocol_version', 71: 'insufficient_security',
+  80: 'internal_error', 86: 'inappropriate_fallback', 90: 'user_canceled',
+  109: 'missing_extension', 110: 'unsupported_extension',
+  112: 'unrecognized_name', 113: 'bad_certificate_status_response',
+  115: 'unknown_psk_identity', 116: 'certificate_required',
+  120: 'no_application_protocol',
+};
+
+function tlsError(msg) { return new Error(`tls-js: ${msg}`); }
+
+function u16be(n) { return new Uint8Array([(n >> 8) & 0xff, n & 0xff]); }
+function u24be(n) {
+  return new Uint8Array([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+}
+function readU16(b, off) { return (b[off] << 8) | b[off + 1]; }
+function readU24(b, off) { return (b[off] << 16) | (b[off + 1] << 8) | b[off + 2]; }
+function vec16(bytes) { return concatBytes([u16be(bytes.length), bytes]); }
+function vec8(bytes) { return concatBytes([new Uint8Array([bytes.length]), bytes]); }
+function ext(type, body) { return concatBytes([u16be(type), vec16(body)]); }
+function bytesEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let d = 0;
+  for (let i = 0; i < a.length; i++) d |= a[i] ^ b[i];
+  return d === 0;
+}
+
+async function tlsHash(suite, data) {
+  return new Uint8Array(await crypto.subtle.digest(suite.hash, data));
+}
+async function hmac(suite, keyBytes, data) {
+  const key = await crypto.subtle.importKey(
+    'raw', keyBytes, { name: 'HMAC', hash: suite.hash }, false, ['sign']);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, data));
+}
+/** HKDF-Extract(salt, IKM) per RFC 5869. */
+async function hkdfExtract(suite, salt, ikm) {
+  const s = salt && salt.length ? salt : new Uint8Array(suite.hashLen);
+  return hmac(suite, s, ikm);
+}
+/** HKDF-Expand-Label per RFC 8446 §7.1. */
+async function hkdfExpandLabel(suite, secret, label, context, length) {
+  const labelBytes = new TextEncoder().encode('tls13 ' + label);
+  const info = concatBytes([
+    u16be(length), vec8(labelBytes), vec8(context || new Uint8Array(0)),
+  ]);
+  // HKDF-Expand(PRK, info, L)
+  const out = [];
+  let t = new Uint8Array(0);
+  let produced = 0;
+  for (let counter = 1; produced < length; counter++) {
+    t = await hmac(suite, secret,
+      concatBytes([t, info, new Uint8Array([counter])]));
+    out.push(t);
+    produced += t.length;
+  }
+  return concatBytes(out).slice(0, length);
+}
+async function deriveSecret(suite, secret, label, transcriptHash) {
+  return hkdfExpandLabel(suite, secret, label, transcriptHash, suite.hashLen);
+}
+
+async function tlsTrafficKeys(suite, trafficSecret) {
+  const key = await hkdfExpandLabel(suite, trafficSecret, 'key', null, suite.keyLen);
+  const iv = await hkdfExpandLabel(suite, trafficSecret, 'iv', null, 12);
+  const cryptoKey = await crypto.subtle.importKey(
+    'raw', key, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  return { key: cryptoKey, iv, seq: 0n, secret: trafficSecret };
+}
+function tlsNonce(iv, seq) {
+  const nonce = new Uint8Array(iv);
+  let s = seq;
+  for (let i = 11; i >= 4 && s > 0n; i--) {
+    nonce[i] ^= Number(s & 0xffn);
+    s >>= 8n;
+  }
+  return nonce;
+}
+/** Encrypt one record; returns full record bytes. */
+async function tlsRecordEncrypt(keys, innerType, plaintext) {
+  const inner = concatBytes([plaintext, new Uint8Array([innerType])]);
+  const header = new Uint8Array([23, 0x03, 0x03, 0, 0]);
+  const cipherLen = inner.length + 16; // GCM tag
+  header[3] = (cipherLen >> 8) & 0xff;
+  header[4] = cipherLen & 0xff;
+  const ct = new Uint8Array(await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: tlsNonce(keys.iv, keys.seq), additionalData: header },
+    keys.key, inner));
+  keys.seq += 1n;
+  return concatBytes([header, ct]);
+}
+/** Decrypt one record payload; returns {type, data}. */
+async function tlsRecordDecrypt(keys, header, payload) {
+  let pt;
+  try {
+    pt = new Uint8Array(await crypto.subtle.decrypt(
+      { name: 'AES-GCM', iv: tlsNonce(keys.iv, keys.seq), additionalData: header },
+      keys.key, payload));
+  } catch {
+    throw tlsError('record decryption failed (bad_record_mac)');
+  }
+  keys.seq += 1n;
+  let end = pt.length;
+  while (end > 0 && pt[end - 1] === 0) end--; // strip padding
+  if (end === 0) throw tlsError('empty encrypted record');
+  return { type: pt[end - 1], data: pt.slice(0, end - 1) };
+}
+
+// Key shares ---------------------------------------------------------------
+let x25519Available = null;
+async function genKeyShare(groupName) {
+  if (groupName === 'x25519') {
+    if (x25519Available === false) return null;
+    try {
+      const pair = await crypto.subtle.generateKey(
+        { name: 'X25519' }, true, ['deriveBits']);
+      x25519Available = true;
+      const pub = new Uint8Array(
+        await crypto.subtle.exportKey('raw', pair.publicKey));
+      return { group: TLS_GROUPS.x25519, name: 'x25519', pair, pub };
+    } catch {
+      x25519Available = false;
+      return null;
+    }
+  }
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const pub = new Uint8Array(
+    await crypto.subtle.exportKey('raw', pair.publicKey));
+  return { group: TLS_GROUPS.secp256r1, name: 'secp256r1', pair, pub };
+}
+async function deriveSharedSecret(share, peerPub) {
+  const algo = share.name === 'x25519'
+    ? { name: 'X25519' } : { name: 'ECDH', namedCurve: 'P-256' };
+  let peer;
+  try {
+    peer = await crypto.subtle.importKey('raw', peerPub, algo, false, []);
+  } catch {
+    throw tlsError(`bad server key_share for ${share.name}`);
+  }
+  const bits = await crypto.subtle.deriveBits(
+    { ...algo, public: peer }, share.pair.privateKey, 256);
+  return new Uint8Array(bits);
+}
+
+function buildClientHello({ hostname, random, sessionId, shares, cookie }) {
+  const exts = [];
+  // server_name (skip for IP literals)
+  if (hostname && !isIpLiteral(hostname)) {
+    const name = new TextEncoder().encode(hostname);
+    const entry = concatBytes([new Uint8Array([0]), vec16(name)]);
+    exts.push(ext(0x0000, vec16(entry)));
+  }
+  // supported_versions: TLS 1.3 only
+  exts.push(ext(0x002b, vec8(new Uint8Array([0x03, 0x04]))));
+  // supported_groups
+  exts.push(ext(0x000a, vec16(concatBytes([
+    u16be(TLS_GROUPS.x25519), u16be(TLS_GROUPS.secp256r1),
+  ]))));
+  // ec_point_formats: uncompressed
+  exts.push(ext(0x000b, vec8(new Uint8Array([0]))));
+  // signature_algorithms
+  const sigAlgs = [0x0403, 0x0804, 0x0401, 0x0503, 0x0805, 0x0501];
+  exts.push(ext(0x000d, vec16(concatBytes(sigAlgs.map(u16be)))));
+  // ALPN http/1.1
+  exts.push(ext(0x0010, vec16(vec8(new TextEncoder().encode('http/1.1')))));
+  // psk_key_exchange_modes: psk_dhe_ke (we never send a PSK)
+  exts.push(ext(0x002d, vec8(new Uint8Array([1]))));
+  if (cookie) exts.push(ext(0x002c, vec16(cookie)));
+  // key_share
+  const shareList = shares.map((s) =>
+    concatBytes([u16be(s.group), vec16(s.pub)]));
+  exts.push(ext(0x0033, vec16(concatBytes(shareList))));
+
+  const body = concatBytes([
+    new Uint8Array([0x03, 0x03]),          // legacy_version
+    random,
+    vec8(sessionId),                        // legacy_session_id
+    vec16(concatBytes([u16be(0x1301), u16be(0x1302)])), // cipher_suites
+    vec8(new Uint8Array([0])),              // compression: null
+    vec16(concatBytes(exts)),
+  ]);
+  return concatBytes([new Uint8Array([1]), u24be(body.length), body]);
+}
+
+function parseExtensions(bytes, off, end) {
+  const map = new Map();
+  let p = off;
+  while (p + 4 <= end) {
+    const type = readU16(bytes, p);
+    const len = readU16(bytes, p + 2);
+    p += 4;
+    if (p + len > end) throw tlsError('truncated extension');
+    map.set(type, bytes.slice(p, p + len));
+    p += len;
+  }
+  return map;
+}
+
+function parseServerHello(msg) {
+  // msg includes 4-byte handshake header
+  const body = msg.slice(4);
+  if (body.length < 2 + 32 + 1 + 2 + 1 + 2) throw tlsError('short ServerHello');
+  let p = 0;
+  p += 2; // legacy_version
+  const random = body.slice(p, p + 32); p += 32;
+  const sidLen = body[p]; p += 1 + sidLen;
+  const cipher = readU16(body, p); p += 2;
+  p += 1; // compression
+  const extLen = readU16(body, p); p += 2;
+  const exts = parseExtensions(body, p, Math.min(body.length, p + extLen));
+  const isHrr = bytesEqual(random, HRR_RANDOM);
+  const versions = exts.get(0x002b);
+  if (!versions || readU16(versions, 0) !== 0x0304) {
+    throw tlsError('server did not negotiate TLS 1.3');
+  }
+  const keyShare = exts.get(0x0033);
+  if (!keyShare) throw tlsError('ServerHello without key_share');
+  let group; let peerPub = null;
+  if (isHrr) {
+    group = readU16(keyShare, 0);
+  } else {
+    group = readU16(keyShare, 0);
+    const len = readU16(keyShare, 2);
+    peerPub = keyShare.slice(4, 4 + len);
+  }
+  return { cipher, isHrr, group, peerPub, cookie: exts.get(0x002c) || null };
+}
+
+// Minimal X.509 / DER --------------------------------------------------------
+function derRead(bytes, off) {
+  if (off >= bytes.length) throw tlsError('truncated certificate');
+  const tag = bytes[off];
+  let p = off + 1;
+  if ((tag & 0x1f) === 0x1f) { // multi-byte tag (rare here)
+    while (p < bytes.length && (bytes[p] & 0x80)) p++;
+    p++;
+  }
+  if (p >= bytes.length) throw tlsError('truncated certificate');
+  let len = bytes[p++];
+  if (len & 0x80) {
+    const n = len & 0x7f;
+    if (n === 0 || n > 4) throw tlsError('bad DER length');
+    len = 0;
+    for (let i = 0; i < n; i++) len = (len << 8) | bytes[p++];
+  }
+  if (p + len > bytes.length) throw tlsError('truncated certificate');
+  return {
+    tag, start: off, headerLen: p - off, len,
+    content: bytes.slice(p, p + len),
+    raw: bytes.slice(off, p + len),
+    end: p + len,
+  };
+}
+function derChildren(node) {
+  const out = [];
+  let p = 0;
+  const b = node.content;
+  while (p < b.length) {
+    const child = derRead(b, p);
+    out.push(child);
+    p = child.end;
+  }
+  return out;
+}
+function oidToString(content) {
+  if (!content.length) return '';
+  const parts = [Math.floor(content[0] / 40), content[0] % 40];
+  let val = 0;
+  for (let i = 1; i < content.length; i++) {
+    val = (val << 7) | (content[i] & 0x7f);
+    if (!(content[i] & 0x80)) { parts.push(val); val = 0; }
+  }
+  return parts.join('.');
+}
+function parseCertTime(node) {
+  const s = new TextDecoder().decode(node.content);
+  // UTCTime YYMMDDHHMMSSZ | GeneralizedTime YYYYMMDDHHMMSSZ (offsets rare;
+  // handle Z and ±HHMM by normalizing to ISO)
+  let m = s.match(/^(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?(Z|[+-]\d{4})?$/);
+  let year;
+  if (node.tag === 0x17 && m) { // UTCTime
+    const yy = Number(m[1]);
+    year = yy < 50 ? 2000 + yy : 1900 + yy;
+    return Date.parse(
+      `${year}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}` +
+      tzSuffix(m[7]));
+  }
+  m = s.match(/^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})?(Z|[+-]\d{4})?$/);
+  if (m) {
+    return Date.parse(
+      `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6] || '00'}` +
+      tzSuffix(m[7]));
+  }
+  return NaN;
+}
+function tzSuffix(tz) {
+  if (!tz || tz === 'Z') return 'Z';
+  return `${tz.slice(0, 3)}:${tz.slice(3)}`;
+}
+
+/** Parse the bits of a cert we verify. Throws tlsError on malformed DER. */
+function parseCertificate(der) {
+  const cert = derRead(der, 0);
+  const parts = derChildren(cert);
+  if (parts.length !== 3) throw tlsError('malformed certificate');
+  const [tbs, sigAlgNode, sigBits] = parts;
+  const tbsParts = derChildren(tbs);
+  let i = 0;
+  if (tbsParts[0].tag === 0xa0) i = 1; // [0] version
+  // serial, signature, issuer, validity, subject, SPKI, ...
+  const validity = derChildren(tbsParts[i + 3]);
+  const spki = tbsParts[i + 5];
+  const spkiParts = derChildren(spki);
+  const spkiAlg = derChildren(spkiParts[0]);
+  const spkiOid = oidToString(spkiAlg[0].content);
+  const spkiParams = spkiAlg[1] || null;
+  let sanDns = [];
+  let sanIps = [];
+  let eku = null;
+  for (let j = i + 6; j < tbsParts.length; j++) {
+    if (tbsParts[j].tag !== 0xa3) continue; // [3] extensions
+    const extSeq = derChildren(derChildren(tbsParts[j])[0]);
+    for (const extNode of extSeq) {
+      const fields = derChildren(extNode);
+      const oid = oidToString(fields[0].content);
+      const valueNode = fields[fields.length - 1];
+      if (oid === '2.5.29.17') { // subjectAltName
+        const names = derChildren(derRead(valueNode.content, 0));
+        for (const name of names) {
+          if (name.tag === 0x82) { // dNSName IA5String
+            sanDns.push(new TextDecoder().decode(name.content));
+          } else if (name.tag === 0x87) { // iPAddress
+            sanIps.push([...name.content].join('.'));
+          }
+        }
+      } else if (oid === '2.5.29.37') { // extKeyUsage
+        eku = derChildren(derRead(valueNode.content, 0))
+          .map((n) => oidToString(n.content));
+      }
+    }
+  }
+  const sigAlgParts = derChildren(sigAlgNode);
+  return {
+    der, tbsRaw: tbs.raw,
+    sigAlgOid: oidToString(sigAlgParts[0].content),
+    sigAlgParams: sigAlgParts[1] || null,
+    signature: sigBits.content.slice(1), // drop unused-bits byte
+    notBefore: parseCertTime(validity[0]),
+    notAfter: parseCertTime(validity[1]),
+    spkiRaw: spki.raw, spkiOid, spkiParams,
+    sanDns, sanIps, eku,
+  };
+}
+
+function sanMatches(hostname, leaf) {
+  const host = hostname.toLowerCase();
+  if (isIpLiteral(host)) return leaf.sanIps.includes(host);
+  return leaf.sanDns.some((pattern) => {
+    const p = pattern.toLowerCase();
+    if (p === host) return true;
+    if (p.startsWith('*.')) {
+      const suffix = p.slice(1); // ".example.com"
+      if (!host.endsWith(suffix)) return false;
+      const left = host.slice(0, host.length - suffix.length);
+      return left.length > 0 && !left.includes('.');
+    }
+    return false;
+  });
+}
+
+/** WebCrypto verify params for an SPKI, or null if unsupported. */
+function spkiVerifyParams(cert, hash) {
+  switch (cert.spkiOid) {
+    case '1.2.840.10045.2.1': { // EC public key
+      const curveOid = cert.spkiParams
+        ? oidToString(cert.spkiParams.content) : '';
+      const namedCurve = curveOid === '1.2.840.10045.3.1.7' ? 'P-256'
+        : curveOid === '1.3.132.0.34' ? 'P-384'
+        : curveOid === '1.3.132.0.35' ? 'P-521' : null;
+      if (!namedCurve) return null;
+      return {
+        importAlg: { name: 'ECDSA', namedCurve },
+        verifyAlg: { name: 'ECDSA', hash },
+        ecdsa: true,
+      };
+    }
+    case '1.2.840.113549.1.1.1': // RSA
+      return {
+        importAlg: { name: 'RSASSA-PKCS1-v1_5', hash },
+        verifyAlg: { name: 'RSASSA-PKCS1-v1_5' },
+      };
+    case '1.2.840.113549.1.1.10': // RSA-PSS key
+      return {
+        importAlg: { name: 'RSA-PSS', hash },
+        verifyAlg: { name: 'RSA-PSS', saltLength: hash === 'SHA-384' ? 48 : 32 },
+      };
+    case '1.3.101.112': // Ed25519
+      return { importAlg: { name: 'Ed25519' }, verifyAlg: { name: 'Ed25519' } };
+    default:
+      return null;
+  }
+}
+function ecdsaDerToRaw(der, size) {
+  const seq = derRead(der, 0);
+  const [rNode, sNode] = derChildren(seq);
+  const pad = (node) => {
+    let b = node.content;
+    while (b.length > size && b[0] === 0) b = b.slice(1);
+    const out = new Uint8Array(size);
+    out.set(b.slice(-size), size - Math.min(b.length, size));
+    return out;
+  };
+  return concatBytes([pad(rNode), pad(sNode)]);
+}
+async function verifyWithSpki(cert, hash, signature, data, pssSaltLen) {
+  const params = spkiVerifyParams(cert, hash);
+  if (!params) return false;
+  if (pssSaltLen !== undefined && params.verifyAlg.name === 'RSA-PSS') {
+    params.verifyAlg = { name: 'RSA-PSS', saltLength: pssSaltLen };
+  }
+  let key;
+  try {
+    key = await crypto.subtle.importKey(
+      'spki', cert.spkiRaw, params.importAlg, false, ['verify']);
+  } catch {
+    return false;
+  }
+  let sig = signature;
+  if (params.ecdsa) {
+    const size = params.importAlg.namedCurve === 'P-256' ? 32
+      : params.importAlg.namedCurve === 'P-384' ? 48 : 66;
+    try { sig = ecdsaDerToRaw(signature, size); } catch { return false; }
+  }
+  try {
+    return await crypto.subtle.verify(params.verifyAlg, key, sig, data);
+  } catch {
+    return false;
+  }
+}
+
+/** Verify leaf signature was made by issuer cert's key. */
+async function verifyCertSignature(leaf, issuer) {
+  const oid = leaf.sigAlgOid;
+  const table = {
+    '1.2.840.10045.4.3.2': 'SHA-256', // ecdsa-with-SHA256
+    '1.2.840.10045.4.3.3': 'SHA-384',
+    '1.2.840.10045.4.3.4': 'SHA-512',
+    '1.2.840.113549.1.1.11': 'SHA-256', // sha256WithRSAEncryption
+    '1.2.840.113549.1.1.12': 'SHA-384',
+    '1.2.840.113549.1.1.13': 'SHA-512',
+    '1.3.101.112': 'SHA-256', // Ed25519 (hash unused)
+  };
+  if (oid === '1.2.840.113549.1.1.10') { // RSASSA-PSS: parse params
+    let hash = 'SHA-1'; let saltLen = 20;
+    try {
+      if (leaf.sigAlgParams) {
+        for (const field of derChildren(leaf.sigAlgParams)) {
+          const inner = derChildren(field)[0];
+          if (field.tag === 0xa0) {
+            const hOid = oidToString(derChildren(inner)[0].content);
+            hash = { '2.16.840.1.101.3.4.2.1': 'SHA-256',
+                     '2.16.840.1.101.3.4.2.2': 'SHA-384',
+                     '2.16.840.1.101.3.4.2.3': 'SHA-512' }[hOid] || hash;
+          } else if (field.tag === 0xa2) {
+            saltLen = inner.content.reduce((n, b) => (n << 8) | b, 0);
+          }
+        }
+      }
+    } catch { /* fall through with defaults */ }
+    // RSA-PSS issuer key may be plain RSA SPKI: import as RSA-PSS.
+    const issuerAsPss = { ...issuer, spkiOid: '1.2.840.113549.1.1.10' };
+    return verifyWithSpki(issuerAsPss, hash, leaf.signature, leaf.tbsRaw, saltLen);
+  }
+  const hash = table[oid];
+  if (!hash) return false;
+  return verifyWithSpki(issuer, hash, leaf.signature, leaf.tbsRaw);
+}
+
+const TLS_SIG_SCHEMES = {
+  0x0403: { hash: 'SHA-256' },                    // ecdsa_secp256r1_sha256
+  0x0503: { hash: 'SHA-384' },                    // ecdsa_secp384r1_sha384
+  0x0804: { hash: 'SHA-256', pss: true },         // rsa_pss_rsae_sha256
+  0x0805: { hash: 'SHA-384', pss: true },         // rsa_pss_rsae_sha384
+  0x0806: { hash: 'SHA-512', pss: true },         // rsa_pss_rsae_sha512
+  0x0401: { hash: 'SHA-256' },                    // rsa_pkcs1_sha256
+  0x0501: { hash: 'SHA-384' },                    // rsa_pkcs1_sha384
+  0x0807: { hash: 'SHA-256' },                    // ed25519
+};
+async function verifyCertificateVerify(leaf, scheme, signature, transcriptHash) {
+  const info = TLS_SIG_SCHEMES[scheme];
+  if (!info) throw tlsError(`unsupported CertificateVerify scheme 0x${scheme.toString(16)}`);
+  const content = concatBytes([
+    new Uint8Array(64).fill(0x20),
+    new TextEncoder().encode('TLS 1.3, server CertificateVerify'),
+    new Uint8Array([0]),
+    transcriptHash,
+  ]);
+  let certForVerify = leaf;
+  if (info.pss && leaf.spkiOid === '1.2.840.113549.1.1.1') {
+    certForVerify = { ...leaf, spkiOid: '1.2.840.113549.1.1.10' };
+  }
+  const saltLen = info.hash === 'SHA-384' ? 48 : info.hash === 'SHA-512' ? 64 : 32;
+  const ok = await verifyWithSpki(
+    certForVerify, info.hash, signature, content, info.pss ? saltLen : undefined);
+  if (!ok) throw tlsError('CertificateVerify signature invalid');
+}
+
+async function verifyServerCertificate(certsDer, hostname, mode) {
+  if (mode === 'none') return;
+  if (!certsDer.length) throw tlsError('server sent no certificate');
+  const leaf = parseCertificate(certsDer[0]);
+  const now = Date.now();
+  if (!(leaf.notBefore <= now && now <= leaf.notAfter)) {
+    throw tlsError(`certificate for ${hostname} expired/not yet valid`);
+  }
+  if (!sanMatches(hostname, leaf)) {
+    throw tlsError(
+      `certificate SAN mismatch for ${hostname} ` +
+      `(cert: ${leaf.sanDns.join(', ') || leaf.sanIps.join(', ') || 'no SAN'})`);
+  }
+  if (leaf.eku && !leaf.eku.includes('1.3.6.1.5.5.7.3.1') &&
+      !leaf.eku.includes('2.5.29.37.0')) {
+    throw tlsError('certificate EKU lacks serverAuth');
+  }
+  if (certsDer.length < 2) {
+    throw tlsError(
+      'server presented a single (self-signed?) certificate; ' +
+      'chain mode requires leaf+issuer (set tlsVerify:"none" to allow)');
+  }
+  const issuer = parseCertificate(certsDer[1]);
+  if (!await verifyCertSignature(leaf, issuer)) {
+    throw tlsError('leaf certificate signature does not verify against issuer');
+  }
+  return leaf;
+}
+
+// Buffered byte reader shared by socket / WS / TLS streams ------------------
+class BufferedByteReader {
+  constructor(fillFn) {
+    this.fillFn = fillFn;
+    this.buf = new Uint8Array(0);
+    this.done = false;
+  }
+  get buffered() { return this.buf.length; }
+  async fill() {
+    if (this.done) return false;
+    const chunk = await this.fillFn();
+    if (!chunk || chunk.length === 0) { this.done = true; return false; }
+    const merged = new Uint8Array(this.buf.length + chunk.length);
+    merged.set(this.buf, 0);
+    merged.set(chunk, this.buf.length);
+    this.buf = merged;
+    return true;
+  }
+  async readExact(n) {
+    while (this.buf.length < n) {
+      if (!await this.fill()) throw new Error('socket closed early');
+    }
+    const out = this.buf.slice(0, n);
+    this.buf = this.buf.slice(n);
+    return out;
+  }
+  async readUntilHeaderEnd() {
+    for (;;) {
+      const idx = indexOfHeaderEnd(this.buf);
+      if (idx !== -1) {
+        const out = this.buf.slice(0, idx + 4);
+        this.buf = this.buf.slice(idx + 4);
+        return out;
+      }
+      if (this.buf.length > 128 * 1024) throw new Error('HTTP headers too large');
+      if (!await this.fill()) throw new Error('socket closed before HTTP headers');
+    }
+  }
+  async readLine() {
+    for (;;) {
+      const idx = indexOfCrlf(this.buf, 0);
+      if (idx !== -1) {
+        const line = new TextDecoder().decode(this.buf.slice(0, idx));
+        this.buf = this.buf.slice(idx + 2);
+        return line;
+      }
+      if (!await this.fill()) throw new Error('socket closed mid-line');
+    }
+  }
+  async readToEnd(max) {
+    while (!this.done) {
+      if (this.buf.length > max) throw new Error('response too large');
+      await this.fill();
+    }
+    const out = this.buf;
+    this.buf = new Uint8Array(0);
+    return out;
+  }
+}
+
+/** Byte stream over a WebSocket (VLESS-WS), with read timeout. */
+class WsByteStream extends BufferedByteReader {
+  constructor(ws) {
+    const queue = [];
+    let waiter = null;
+    let closed = false;
+    super(async () => {
+      if (queue.length) return queue.shift();
+      if (closed) return null;
+      return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+          waiter = null;
+          reject(new Error('socket read timeout'));
+        }, SOCKET_TIMEOUT_MS);
+        waiter = (chunk) => { clearTimeout(timer); resolve(chunk); };
+      });
+    });
+    this.ws = ws;
+    this.closeCode = null;
+    this.closeReason = '';
+    this.totalRead = 0;
+    ws.addEventListener('message', (event) => {
+      const data = event.data instanceof ArrayBuffer
+        ? new Uint8Array(event.data)
+        : new TextEncoder().encode(String(event.data));
+      this.totalRead += data.length;
+      if (waiter) { const w = waiter; waiter = null; w(data); }
+      else queue.push(data);
+    });
+    const onClose = (event) => {
+      closed = true;
+      if (event && typeof event.code === 'number') this.closeCode = event.code;
+      if (event && event.reason) this.closeReason = String(event.reason);
+      if (waiter) { const w = waiter; waiter = null; w(null); }
+    };
+    ws.addEventListener('close', onClose);
+    ws.addEventListener('error', onClose);
+  }
+  write(bytes) { this.ws.send(bytes); }
+  close() { try { this.ws.close(); } catch { /* ignore */ } }
+}
+
+async function readTlsRecord(transport) {
+  const header = await transport.readExact(5);
+  const len = readU16(header, 3);
+  if (len > 16640 + 256) throw tlsError(`record too large (${len})`);
+  const payload = len ? await transport.readExact(len) : new Uint8Array(0);
+  return { type: header[0], header, payload };
+}
+function alertError(data) {
+  const desc = data.length >= 2 ? data[1] : -1;
+  return tlsError(`server alert ${TLS_ALERTS[desc] || desc}`);
+}
+
+/** Application-data stream after handshake; reader + write(). */
+class TlsStream extends BufferedByteReader {
+  constructor(transport, suite, clientKeys, serverKeys) {
+    const self = { stream: null };
+    super(async () => self.stream.readAppRecord());
+    self.stream = this;
+    this.transport = transport;
+    this.suite = suite;
+    this.clientKeys = clientKeys;
+    this.serverKeys = serverKeys;
+    this.handshakeBuf = new Uint8Array(0);
+  }
+  async write(plaintext) {
+    // Split into <=16KiB records.
+    for (let off = 0; off < plaintext.length || off === 0; off += 16384) {
+      const chunk = plaintext.slice(off, off + 16384);
+      const record = await tlsRecordEncrypt(this.clientKeys, 23, chunk);
+      await this.transport.write(record);
+      if (plaintext.length === 0) break;
+    }
+  }
+  async updateKeys(which) {
+    const keys = which === 'server' ? this.serverKeys : this.clientKeys;
+    const nextSecret = await hkdfExpandLabel(
+      this.suite, keys.secret, 'traffic upd', null, this.suite.hashLen);
+    const fresh = await tlsTrafficKeys(this.suite, nextSecret);
+    if (which === 'server') this.serverKeys = fresh;
+    else this.clientKeys = fresh;
+  }
+  /** Returns next plaintext chunk, or null on close_notify/EOF. */
+  async readAppRecord() {
+    for (;;) {
+      let record;
+      try {
+        record = await readTlsRecord(this.transport);
+      } catch (e) {
+        if (/socket closed early/.test(e.message)) return null;
+        throw e;
+      }
+      if (record.type === 20) continue; // ChangeCipherSpec: ignore
+      if (record.type === 21) { // plaintext alert
+        if (record.payload[1] === 0) return null;
+        throw alertError(record.payload);
+      }
+      if (record.type !== 23) {
+        throw tlsError(`unexpected record type ${record.type} after handshake`);
+      }
+      const { type, data } = await tlsRecordDecrypt(
+        this.serverKeys, record.header, record.payload);
+      if (type === 23) return data;
+      if (type === 21) {
+        if (data[1] === 0) return null; // close_notify
+        throw alertError(data);
+      }
+      if (type === 22) {
+        // Post-handshake handshake messages (tickets, KeyUpdate).
+        this.handshakeBuf = concatBytes([this.handshakeBuf, data]);
+        await this.handlePostHandshake();
+        continue;
+      }
+      throw tlsError(`unexpected inner content type ${type}`);
+    }
+  }
+  async handlePostHandshake() {
+    for (;;) {
+      if (this.handshakeBuf.length < 4) return;
+      const len = readU24(this.handshakeBuf, 1);
+      if (this.handshakeBuf.length < 4 + len) return;
+      const msgType = this.handshakeBuf[0];
+      const body = this.handshakeBuf.slice(4, 4 + len);
+      this.handshakeBuf = this.handshakeBuf.slice(4 + len);
+      if (msgType === 4) continue; // NewSessionTicket: skip
+      if (msgType === 24) { // KeyUpdate
+        const requested = body[0] === 1;
+        await this.updateKeys('server');
+        if (requested) {
+          const ku = new Uint8Array([24, 0, 0, 1, 0]);
+          const record = await tlsRecordEncrypt(this.clientKeys, 22, ku);
+          await this.transport.write(record);
+          await this.updateKeys('client');
+        }
+        continue;
+      }
+      throw tlsError(`unexpected post-handshake message ${msgType}`);
+    }
+  }
+}
+
+/**
+ * TLS 1.3 handshake over transport {readExact(n), write(bytes)}.
+ * Returns a TlsStream (BufferedByteReader + write) for app data.
+ */
+async function tlsConnect(transport, hostname, opts = {}) {
+  const verifyMode = opts.tlsVerify === 'none' ? 'none' : 'chain';
+  const deadline = Date.now() + SOCKET_TIMEOUT_MS;
+  const checkDeadline = () => {
+    if (Date.now() > deadline) throw tlsError('handshake timeout');
+  };
+
+  const shares = [];
+  const x = await genKeyShare('x25519');
+  if (x) shares.push(x);
+  shares.push(await genKeyShare('secp256r1'));
+  const random = crypto.getRandomValues(new Uint8Array(32));
+  const sessionId = crypto.getRandomValues(new Uint8Array(32));
+
+  let transcript = []; // handshake message bytes, in order
+  const transcriptHash = async (suite) =>
+    tlsHash(suite, concatBytes(transcript));
+
+  let clientHello = buildClientHello(
+    { hostname, random, sessionId, shares });
+  transcript.push(clientHello);
+  await transport.write(concatBytes([
+    new Uint8Array([22, 0x03, 0x01]), u16be(clientHello.length), clientHello,
+    // Middlebox-compat ChangeCipherSpec.
+    new Uint8Array([20, 0x03, 0x03, 0x00, 0x01, 0x01]),
+  ]));
+
+  // ServerHello (possibly after HelloRetryRequest).
+  let serverHello = null;
+  let suite = null;
+  let chosenShare = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    checkDeadline();
+    let record = await readTlsRecord(transport);
+    while (record.type === 20) record = await readTlsRecord(transport);
+    if (record.type === 21) throw alertError(record.payload);
+    if (record.type !== 22) {
+      throw tlsError(`expected ServerHello, got record type ${record.type}`);
+    }
+    const msg = record.payload;
+    if (msg[0] !== 2) throw tlsError(`expected ServerHello, got handshake ${msg[0]}`);
+    const parsed = parseServerHello(msg);
+    suite = TLS13_SUITES[parsed.cipher];
+    if (!suite) {
+      throw tlsError(
+        `server chose unsupported cipher 0x${parsed.cipher.toString(16)} ` +
+        '(only AES-GCM suites offered)');
+    }
+    if (!parsed.isHrr) {
+      transcript.push(msg);
+      serverHello = parsed;
+      chosenShare = shares.find((s) => s.group === parsed.group);
+      if (!chosenShare) {
+        throw tlsError(`server key_share group 0x${parsed.group.toString(16)} not offered`);
+      }
+      break;
+    }
+    // HelloRetryRequest: synthetic transcript + new ClientHello.
+    if (attempt === 1) throw tlsError('second HelloRetryRequest');
+    const ch1Hash = await tlsHash(suite, concatBytes(transcript));
+    transcript = [concatBytes([
+      new Uint8Array([254]), u24be(ch1Hash.length), ch1Hash,
+    ]), msg];
+    const groupName = parsed.group === TLS_GROUPS.x25519 ? 'x25519'
+      : parsed.group === TLS_GROUPS.secp256r1 ? 'secp256r1' : null;
+    if (!groupName) {
+      throw tlsError(`HelloRetryRequest for unsupported group 0x${parsed.group.toString(16)}`);
+    }
+    let share = shares.find((s) => s.group === parsed.group);
+    if (!share) {
+      share = await genKeyShare(groupName);
+      if (!share) throw tlsError(`cannot generate ${groupName} key share`);
+      shares.push(share);
+    }
+    clientHello = buildClientHello({
+      hostname, random, sessionId, shares: [share],
+      cookie: parsed.cookie ? parsed.cookie.slice(2) : null,
+    });
+    transcript.push(clientHello);
+    await transport.write(concatBytes([
+      new Uint8Array([22, 0x03, 0x01]), u16be(clientHello.length), clientHello,
+    ]));
+  }
+
+  const shared = await deriveSharedSecret(chosenShare, serverHello.peerPub);
+  const zeros = new Uint8Array(suite.hashLen);
+  const early = await hkdfExtract(suite, null, zeros);
+  const derived1 = await deriveSecret(
+    suite, early, 'derived', await tlsHash(suite, new Uint8Array(0)));
+  const handshakeSecret = await hkdfExtract(suite, derived1, shared);
+  const hsHash = await transcriptHash(suite); // CH..SH
+  const clientHsSecret = await deriveSecret(
+    suite, handshakeSecret, 'c hs traffic', hsHash);
+  const serverHsSecret = await deriveSecret(
+    suite, handshakeSecret, 's hs traffic', hsHash);
+  const clientHsKeys = await tlsTrafficKeys(suite, clientHsSecret);
+  const serverHsKeys = await tlsTrafficKeys(suite, serverHsSecret);
+  const derived2 = await deriveSecret(
+    suite, handshakeSecret, 'derived', await tlsHash(suite, new Uint8Array(0)));
+  const masterSecret = await hkdfExtract(suite, derived2, zeros);
+
+  // Encrypted server flight until Finished.
+  let hsBuf = new Uint8Array(0);
+  let certsDer = null;
+  let leaf = null;
+  let certRequest = false;
+  let serverFinished = false;
+  while (!serverFinished) {
+    checkDeadline();
+    const record = await readTlsRecord(transport);
+    if (record.type === 20) continue; // CCS
+    if (record.type === 21) throw alertError(record.payload);
+    if (record.type !== 23) {
+      throw tlsError(`expected encrypted handshake, got record type ${record.type}`);
+    }
+    const { type, data } = await tlsRecordDecrypt(
+      serverHsKeys, record.header, record.payload);
+    if (type === 21) throw alertError(data);
+    if (type !== 22) throw tlsError(`unexpected inner type ${type} in handshake`);
+    hsBuf = concatBytes([hsBuf, data]);
+    while (hsBuf.length >= 4) {
+      const len = readU24(hsBuf, 1);
+      if (hsBuf.length < 4 + len) break;
+      const msg = hsBuf.slice(0, 4 + len);
+      const msgType = msg[0];
+      const body = msg.slice(4);
+      hsBuf = hsBuf.slice(4 + len);
+      if (msgType === 8) { // EncryptedExtensions: nothing required
+        transcript.push(msg);
+      } else if (msgType === 13) { // CertificateRequest
+        certRequest = true;
+        transcript.push(msg);
+      } else if (msgType === 11) { // Certificate
+        transcript.push(msg);
+        certsDer = [];
+        let p = 0;
+        const ctxLen = body[p]; p += 1 + ctxLen;
+        const listLen = readU24(body, p); p += 3;
+        const listEnd = Math.min(body.length, p + listLen);
+        while (p + 3 <= listEnd) {
+          const certLen = readU24(body, p); p += 3;
+          certsDer.push(body.slice(p, p + certLen));
+          p += certLen;
+          const extLen = readU16(body, p); p += 2 + extLen;
+        }
+        leaf = await verifyServerCertificate(certsDer, hostname, verifyMode);
+        if (!leaf && certsDer.length) {
+          try { leaf = parseCertificate(certsDer[0]); } catch { leaf = null; }
+        }
+      } else if (msgType === 15) { // CertificateVerify
+        if (!leaf) throw tlsError('CertificateVerify without certificate');
+        const scheme = readU16(body, 0);
+        const sigLen = readU16(body, 2);
+        const signature = body.slice(4, 4 + sigLen);
+        await verifyCertificateVerify(
+          leaf, scheme, signature, await transcriptHash(suite));
+        transcript.push(msg);
+      } else if (msgType === 20) { // Finished
+        const finishedKey = await hkdfExpandLabel(
+          suite, serverHsSecret, 'finished', null, suite.hashLen);
+        const expected = await hmac(
+          suite, finishedKey, await transcriptHash(suite));
+        if (!bytesEqual(expected, body)) {
+          throw tlsError('server Finished MAC mismatch');
+        }
+        transcript.push(msg);
+        serverFinished = true;
+      } else {
+        throw tlsError(`unexpected handshake message ${msgType}`);
+      }
+    }
+  }
+
+  // Application traffic secrets: transcript through server Finished.
+  const appHash = await transcriptHash(suite);
+  const clientAppSecret = await deriveSecret(
+    suite, masterSecret, 'c ap traffic', appHash);
+  const serverAppSecret = await deriveSecret(
+    suite, masterSecret, 's ap traffic', appHash);
+  const clientAppKeys = await tlsTrafficKeys(suite, clientAppSecret);
+  const serverAppKeys = await tlsTrafficKeys(suite, serverAppSecret);
+
+  // Client flight: [empty Certificate if requested] + Finished,
+  // encrypted with client handshake keys.
+  if (certRequest) {
+    const emptyCert = new Uint8Array([11, 0, 0, 4, 0, 0, 0, 0]);
+    transcript.push(emptyCert);
+    await transport.write(
+      await tlsRecordEncrypt(clientHsKeys, 22, emptyCert));
+  }
+  const clientFinishedKey = await hkdfExpandLabel(
+    suite, clientHsSecret, 'finished', null, suite.hashLen);
+  const verifyData = await hmac(
+    suite, clientFinishedKey, await transcriptHash(suite));
+  const finishedMsg = concatBytes([
+    new Uint8Array([20]), u24be(verifyData.length), verifyData,
+  ]);
+  await transport.write(
+    await tlsRecordEncrypt(clientHsKeys, 22, finishedMsg));
+
+  const stream = new TlsStream(
+    transport, suite, clientAppKeys, serverAppKeys);
+  if (hsBuf.length) stream.handshakeBuf = hsBuf;
+  return stream;
+}
+
 // ── http-proxy / socks5 via cloudflare:sockets ───────────────────────────────
 
 /** "Basic ..." Proxy-Authorization value, or null when no username. */
@@ -1176,9 +2165,12 @@ async function viaSocketProxy(norm, outbound, ctx, redirectDepth) {
     return { e: 'loop guard: target is the proxy itself' };
   }
 
-  let socket = connect(
+  // Plain TCP always: https targets get TLS from our JS TLS 1.3 client
+  // (tlsConnect) so SNI = target, not the proxy (startTls sends the
+  // connect() hostname as SNI, which hangs SNI-requiring targets).
+  const socket = connect(
     { hostname: outbound.host, port: Number(outbound.port) },
-    { allowHalfOpen: false, secureTransport: isHttps ? 'starttls' : 'off' },
+    { allowHalfOpen: false, secureTransport: 'off' },
   );
   // Stage label so a bare "socket closed early" becomes actionable.
   let stage = outbound.type === 'socks5' ? 'socks5 handshake'
@@ -1193,35 +2185,30 @@ async function viaSocketProxy(norm, outbound, ctx, redirectDepth) {
       await httpConnectHandshake(reader, writer, outbound, norm.url.hostname, targetPort);
     }
     // http-proxy + http target needs no handshake: absolute-URI request line.
-    writer.releaseLock();
-
+    let stream = reader;
+    let write = (bytes) => writer.write(bytes);
     if (isHttps) {
-      // Upgrade the tunnelled TCP connection to TLS to the TARGET.
-      // ⚠ Known prod-edge limitation: startTls SNI may be taken from the
-      // connect() hostname (the proxy) instead of expectedServerHostname,
-      // so the target may reject the handshake / present a mismatched
-      // cert. If https-via-proxy fails while http-via-proxy works, this
-      // is why — use direct for https, or phase-2 tunnel mode.
-      stage = 'target TLS';
-      socket = socket.startTls({ expectedServerHostname: norm.url.hostname });
-      reader = new SocketReader(socket.readable);
+      stage = 'target TLS (JS)';
+      const tls = await tlsConnect(
+        { readExact: (n) => reader.readExact(n), write },
+        norm.url.hostname, { tlsVerify: outbound.tlsVerify });
+      stream = tls;
+      write = (bytes) => tls.write(bytes);
     }
 
     stage = 'HTTP response';
-    const w2 = socket.writable.getWriter();
     const absoluteUri = outbound.type === 'http-proxy' && !isHttps;
-    await w2.write(buildHttpRequest(
+    await write(buildHttpRequest(
       norm, absoluteUri, absoluteUri ? proxyAuthValue(outbound) : null));
-    w2.releaseLock();
 
-    const resp = await readHttpResponse(reader, norm.method);
+    const resp = await readHttpResponse(stream, norm.method);
     return await maybeRedirect(resp, norm, outbound, ctx, redirectDepth,
       (next) => viaSocketProxy(next, outbound, ctx, redirectDepth + 1));
   } catch (err) {
     const msg = err && err.message ? err.message : String(err);
     // Already-labeled protocol errors pass through; transport failures
     // get the stage they died in.
-    if (/^(socks5|http-proxy):/.test(msg)) throw err;
+    if (/^(socks5|http-proxy|tls-js):/.test(msg)) throw err;
     if (/socket closed|socket read timeout/.test(msg)) {
       throw new Error(
         `${outbound.type}: server closed connection during ${stage} ` +
@@ -1295,13 +2282,8 @@ async function httpConnectHandshake(reader, writer, outbound, targetHost, target
   if (status !== 200) {
     throw new Error(`http-proxy: CONNECT failed (${statusLine.trim()})`);
   }
-  // Any bytes buffered past the CONNECT headers belong to the TLS stream;
-  // a well-behaved proxy sends none before the client speaks. SocketReader
-  // keeps leftovers in its buffer, but startTls replaces the socket, so
-  // leftovers would be lost — fail loudly instead of corrupting TLS.
-  if (reader.buffered > 0) {
-    throw new Error('http-proxy: unexpected bytes after CONNECT response');
-  }
+  // Bytes buffered past the CONNECT headers stay in the SocketReader and
+  // are consumed by the JS TLS client as the start of the TLS stream.
 }
 
 // ── Manual HTTP/1.1 client (shared by socket + vless paths) ─────────────────
@@ -1475,86 +2457,30 @@ async function maybeRedirect(resp, norm, outbound, ctx, depth, retry) {
 }
 
 /** Buffered reader over a socket readable stream, with timeout. */
-class SocketReader {
+class SocketReader extends BufferedByteReader {
   constructor(readable) {
-    this.reader = readable.getReader();
-    this.buf = new Uint8Array(0);
-    this.done = false;
-  }
-  get buffered() { return this.buf.length; }
-
-  async fill() {
-    if (this.done) return false;
-    let timer;
-    const timeout = new Promise((_, reject) => {
-      timer = setTimeout(() => reject(new Error('socket read timeout')), SOCKET_TIMEOUT_MS);
+    const reader = readable.getReader();
+    super(async () => {
+      let timer;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error('socket read timeout')), SOCKET_TIMEOUT_MS);
+      });
+      try {
+        const { value, done } = await Promise.race([reader.read(), timeout]);
+        return done ? null : value;
+      } finally {
+        clearTimeout(timer);
+      }
     });
-    let result;
-    try {
-      result = await Promise.race([this.reader.read(), timeout]);
-    } finally {
-      clearTimeout(timer);
-    }
-    const { value, done } = result;
-    if (done) { this.done = true; return false; }
-    const merged = new Uint8Array(this.buf.length + value.length);
-    merged.set(this.buf, 0);
-    merged.set(value, this.buf.length);
-    this.buf = merged;
-    return true;
-  }
-
-  async readExact(n) {
-    while (this.buf.length < n) {
-      if (!await this.fill()) throw new Error('socket closed early');
-    }
-    const out = this.buf.slice(0, n);
-    this.buf = this.buf.slice(n);
-    return out;
-  }
-
-  async readUntilHeaderEnd() {
-    for (;;) {
-      const idx = indexOfHeaderEnd(this.buf);
-      if (idx !== -1) {
-        const out = this.buf.slice(0, idx + 4);
-        this.buf = this.buf.slice(idx + 4);
-        return out;
-      }
-      if (this.buf.length > 128 * 1024) throw new Error('HTTP headers too large');
-      if (!await this.fill()) throw new Error('socket closed before HTTP headers');
-    }
-  }
-
-  async readLine() {
-    for (;;) {
-      const idx = indexOfCrlf(this.buf, 0);
-      if (idx !== -1) {
-        const line = new TextDecoder().decode(this.buf.slice(0, idx));
-        this.buf = this.buf.slice(idx + 2);
-        return line;
-      }
-      if (!await this.fill()) throw new Error('socket closed mid-line');
-    }
-  }
-
-  async readToEnd(max) {
-    while (!this.done) {
-      if (this.buf.length > max) throw new Error('response too large');
-      await this.fill();
-    }
-    const out = this.buf;
-    this.buf = new Uint8Array(0);
-    return out;
   }
 }
 
 // ── vless-ws ─────────────────────────────────────────────────────────────────
 //
-// VLESS over WebSocket to the configured server, then plaintext HTTP to the
-// target inside that TCP stream. https targets would need a TLS client
-// inside the VLESS stream — Workers has no such primitive in phase 1
-// (phase 2: Durable Object tunnel mode), so they error clearly.
+// VLESS over WebSocket to the configured server, then HTTP to the target
+// inside that TCP stream; https targets run the JS TLS 1.3 client inside
+// the stream (SNI = target).
 
 /** True for IPv4/IPv6 literal hostnames (URL.hostname strips []). */
 function isIpLiteral(host) {
@@ -1586,14 +2512,8 @@ function vlessFetchUrl(outbound) {
 }
 
 async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
-  if (norm.url.protocol === 'https:') {
-    return {
-      e: 'vless-ws outbound: https targets need TLS-in-VLESS (raw tunnel), ' +
-         'not available in phase 1 — use direct/http-proxy/socks5 for https, ' +
-         'or wait for phase 2 tunnel mode',
-    };
-  }
-  const targetPort = Number(norm.url.port) || 80;
+  const isHttps = norm.url.protocol === 'https:';
+  const targetPort = Number(norm.url.port) || (isHttps ? 443 : 80);
 
   const { url: wsUrl, rewrittenFrom } = vlessFetchUrl(outbound);
   if (wsUrl.hostname.toLowerCase() === ctx.selfHost) {
@@ -1617,63 +2537,64 @@ async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
   }
   ws.accept();
 
-  // First message: VLESS header + the HTTP request bytes. The server
-  // strips the header and forwards the rest as a TCP stream to the target.
-  const header = buildVlessHeader(outbound.uuid, norm.url.hostname, targetPort);
-  const request = buildHttpRequest(norm, false);
-  const first = new Uint8Array(header.length + request.length);
-  first.set(header, 0);
-  first.set(request, header.length);
-  ws.send(first);
-
-  // Collect the byte stream until we have a complete HTTP response or the
-  // socket closes. VLESS response header is 2 bytes (version + addons len,
-  // then that many addon bytes) and must be skipped once.
-  const collected = await collectWsBytes(ws, (buf) => {
-    const skipped = vlessResponseHeaderLength(buf);
-    if (skipped === -1) return false;
-    try {
-      const parsed = parseHttpResponse(buf.slice(skipped));
-      const cl = parsed.headers['content-length'];
-      if (cl !== undefined) {
-        const headEnd = indexOfHeaderEnd(buf.slice(skipped));
-        return buf.length - skipped >= headEnd + 4 + Number(cl);
+  const stream = new WsByteStream(ws);
+  // VLESS response header (version + addons) precedes target bytes; it
+  // arrives with the first response data, so skip it lazily on first read.
+  let respHeaderSkipped = false;
+  const transport = {
+    async readExact(n) {
+      if (!respHeaderSkipped) {
+        respHeaderSkipped = true;
+        const head = await stream.readExact(2);
+        if (head[1] > 0) await stream.readExact(head[1]);
       }
-      return /chunked/i.test(parsed.headers['transfer-encoding'] || '') &&
-        chunkedComplete(buf.slice(skipped + indexOfHeaderEnd(buf.slice(skipped)) + 4));
-    } catch {
-      return false;
-    }
-  });
-  try { ws.close(); } catch { /* ignore */ }
-  const bytes = collected.bytes;
+      return stream.readExact(n);
+    },
+    write: (bytes) => stream.write(bytes),
+  };
 
-  const skipped = vlessResponseHeaderLength(bytes);
-  if (skipped === -1 || bytes.length <= skipped) {
-    const closeInfo = collected.closeCode !== null
-      ? `, ws closed code=${collected.closeCode}` +
-        (collected.closeReason ? ` (${collected.closeReason})` : '')
-      : collected.timedOut ? ', timed out waiting for response' : '';
-    const hex = [...bytes.slice(0, 16)]
-      .map((b) => b.toString(16).padStart(2, '0')).join(' ');
-    return {
-      e: `vless-ws: empty response from server (${bytes.length} bytes` +
-         `${closeInfo}, upgrade HTTP ${resp.status}` +
-         `${hex ? `, first bytes: ${hex}` : ''}) — check ` +
-         'uuid/path/host of the outbound' +
-         (rewrittenFrom
-           ? ` [dialed ${wsUrl.hostname} for SNI instead of link IP ${rewrittenFrom}]`
-           : ''),
-    };
+  try {
+    const header = buildVlessHeader(outbound.uuid, norm.url.hostname, targetPort);
+    const request = buildHttpRequest(norm, false);
+    let reader = stream;
+    if (isHttps) {
+      // JS TLS 1.3 inside the VLESS stream, SNI = target.
+      stream.write(header);
+      const tls = await tlsConnect(transport, norm.url.hostname,
+        { tlsVerify: outbound.tlsVerify });
+      await tls.write(request);
+      reader = tls;
+    } else {
+      stream.write(concatBytes([header, request]));
+      // Skip the VLESS response header before HTTP parsing.
+      const head = await stream.readExact(2);
+      if (head[1] > 0) await stream.readExact(head[1]);
+      respHeaderSkipped = true;
+    }
+    const httpResp = await readHttpResponse(reader, norm.method);
+    return await maybeRedirect(httpResp, norm, outbound, ctx, redirectDepth,
+      (next) => viaVlessWs(next, outbound, ctx, redirectDepth + 1));
+  } catch (err) {
+    const msg = err && err.message ? err.message : String(err);
+    if (/^tls-js:/.test(msg)) throw err;
+    if (/socket closed|socket read timeout/.test(msg)) {
+      const closeInfo = stream.closeCode !== null
+        ? `, ws closed code=${stream.closeCode}` +
+          (stream.closeReason ? ` (${stream.closeReason})` : '')
+        : /timeout/.test(msg) ? ', timed out waiting for response' : '';
+      return {
+        e: `vless-ws: empty response from server (${stream.totalRead} bytes` +
+           `${closeInfo}, upgrade HTTP ${resp.status}) — check ` +
+           'uuid/path/host of the outbound' +
+           (rewrittenFrom
+             ? ` [dialed ${wsUrl.hostname} for SNI instead of link IP ${rewrittenFrom}]`
+             : ''),
+      };
+    }
+    throw err;
+  } finally {
+    stream.close();
   }
-  const parsed = parseHttpResponse(bytes.slice(skipped));
-  const respHeaders = { ...parsed.headers };
-  delete respHeaders['transfer-encoding'];
-  delete respHeaders['connection'];
-  return maybeRedirect(
-    { status: parsed.status, headers: respHeaders, bodyBytes: parsed.bodyBytes },
-    norm, outbound, ctx, redirectDepth,
-    (next) => viaVlessWs(next, outbound, ctx, redirectDepth + 1));
 }
 
 /** Length of the VLESS response header in buf, or -1 if not yet complete. */
@@ -1936,5 +2857,11 @@ if (typeof module !== 'undefined' && module.exports) {
     clearOutboundsCache, validateOutboundDef, maskOutbound, maskSecret,
     handleApiRequest, dispatchOp, isAdmin, adminKeyFor, handleRequest,
     processOne, processTunnel, validateTunnelItem, TunnelSession,
+    viaSocketProxy, viaVlessWs,
+    _tls: {
+      tlsConnect, buildClientHello, hkdfExpandLabel, hkdfExtract,
+      tlsTrafficKeys, tlsRecordEncrypt, tlsRecordDecrypt,
+      parseCertificate, sanMatches, TLS13_SUITES,
+    },
   };
 }

@@ -369,8 +369,15 @@ class RelayClient(
      * ([items] batch items; admin ops pass 1) and log 80%/95% threshold
      * crossings once per script per Pacific day.
      */
-    private fun recordQuota(scriptId: String, items: Int) {
+    private fun recordQuota(
+        scriptId: String,
+        items: Int,
+        cloudflare: Boolean = false,
+    ) {
         QuotaStore.record(scriptId, items, calls = 1)
+        // One Worker fetch per envelope POST that reaches the Worker
+        // (batch included); script-direct-only batches never touch it.
+        if (cloudflare) QuotaStore.recordCloudflare(1)
         for (threshold in QuotaStore.newlyCrossedThresholds(
             scriptId, settings.quotaPerDay,
         )) {
@@ -424,7 +431,13 @@ class RelayClient(
 
                 // Quota is consumed by the execution attempt: record as
                 // the POST goes out, whatever the outcome.
-                recordQuota(scriptId, items.size)
+                recordQuota(
+                    scriptId, items.size,
+                    cloudflare = items.any {
+                        it.outboundIsInline ||
+                            it.outbound != SCRIPT_DIRECT_ID
+                    },
+                )
                 val startedNs = System.nanoTime()
                 val trace = RelayTrace()
                 val responseBody = try {
@@ -878,7 +891,7 @@ class RelayClient(
         repeat(minOf(ids.size, 3)) {
             val id = nextScript(ids)
             try {
-                recordQuota(id, items = 1)
+                recordQuota(id, items = 1, cloudflare = true)
                 val body = withContext(Dispatchers.IO) { postToAppsScript(id, payload) }
                 val json = JSONObject(String(body, Charsets.UTF_8))
                 json.optString("e").takeIf { it.isNotBlank() }?.let {
@@ -912,7 +925,7 @@ class RelayClient(
             put("q", org.json.JSONArray().put(item))
         }.withPadding()
         val id = nextScript(ids)
-        recordQuota(id, items = 1)
+        recordQuota(id, items = 1, cloudflare = true)
         val body = withContext(Dispatchers.IO) {
             postToAppsScript(id, envelope.toString().toByteArray(Charsets.UTF_8))
         }

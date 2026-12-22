@@ -80,7 +80,11 @@ private val FieldShape = RoundedCornerShape(14.dp)
  * sent in relay envelopes; per-domain rules override it.
  */
 @Composable
-fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
+fun OutboundsScreen(
+    vm: GNetViewModel,
+    settings: GNetSettings,
+    embedded: Boolean = false,
+) {
     val remote by vm.remoteOutbounds.collectAsState()
     val syncState by vm.syncState.collectAsState()
     val busy by vm.busy.collectAsState()
@@ -99,11 +103,20 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
     }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+        if (embedded) {
+            Modifier.fillMaxWidth()
+        } else {
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        },
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader("Outbounds", "Manage the routes available to Relay.")
+        if (!embedded) {
+            PageHeader(
+                "Outbounds",
+                "Manage the routes available to G-net.",
+            )
+        }
 
         // Sync card.
         RelayCard(containerColor = MaterialTheme.colorScheme.secondaryContainer) {
@@ -263,6 +276,17 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
         val remoteList = remote.orEmpty()
         RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
             Column {
+                if (remoteList.none { it.id == "direct" }) {
+                    DirectRow(
+                        vm = vm,
+                        settings = settings,
+                        test = tests["direct"],
+                    )
+                    HorizontalDivider(
+                        Modifier.padding(start = 70.dp, end = 16.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant,
+                    )
+                }
                 ScriptDirectRow(
                     vm = vm,
                     settings = settings,
@@ -433,12 +457,12 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
                             tests[outbound.id]?.let { result ->
                                 Text(
                                     if (result.ok) {
-                                        "✓ reachable" +
+                                        "Reachable" +
                                             (result.status?.let { " · HTTP $it" }
                                                 ?: "") +
                                             (result.ms?.let { " · $it ms" } ?: "")
                                     } else {
-                                        "✗ ${result.error ?: "test failed"}" +
+                                        "Failed: ${result.error ?: "test failed"}" +
                                             (result.ms?.let { " · $it ms" } ?: "")
                                     },
                                     style = MaterialTheme.typography.bodySmall,
@@ -468,7 +492,7 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
         // Local-only entries.
         // script-direct is pinned under Saved outbounds, never local.
         val localOnly = settings.outbounds.filter { local ->
-            local.id != SCRIPT_DIRECT_ID &&
+            local.id != SCRIPT_DIRECT_ID && local.id != "direct" &&
                 remoteList.none { it.id == local.id }
         }
         if (localOnly.isNotEmpty()) {
@@ -826,6 +850,113 @@ fun OutboundsScreen(vm: GNetViewModel, settings: GNetSettings) {
     }
 }
 
+
+/** Pinned built-in route: Worker fetch() direct. Always shown, even
+ *  before/without KV sync (v0.6.x bug hid it after sync). */
+@Composable
+private fun DirectRow(
+    vm: GNetViewModel,
+    settings: GNetSettings,
+    test: OutboundTestResult?,
+) {
+    val isCurrent = settings.selectedOutboundId == "direct"
+    AnimatedAppear {
+        Column(
+            Modifier.clickable {
+                vm.update { it.copy(selectedOutboundId = "direct") }
+            }.padding(horizontal = 16.dp, vertical = 12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                IconCircle(Icons.Outlined.Public)
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "direct",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "direct · Worker fetch · built-in",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                test?.let { result -> LatencyChip(result.ok, result.ms) }
+                if (isCurrent) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.Check, null,
+                            Modifier.size(14.dp),
+                            tint = MaterialTheme.colorScheme.primary,
+                        )
+                        SmallChip("Selected")
+                    }
+                }
+                var menu by remember { mutableStateOf(false) }
+                Box {
+                    IconButton(onClick = { menu = true }) {
+                        Icon(
+                            Icons.Outlined.MoreVert,
+                            "Direct outbound options",
+                        )
+                    }
+                    DropdownMenu(
+                        expanded = menu,
+                        onDismissRequest = { menu = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Use") },
+                            onClick = {
+                                vm.update {
+                                    it.copy(selectedOutboundId = "direct")
+                                }
+                                menu = false
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Test") },
+                            onClick = {
+                                vm.testOutbound("direct")
+                                menu = false
+                            },
+                        )
+                    }
+                }
+            }
+            test?.let { result ->
+                Text(
+                    if (result.ok) {
+                        "Reachable" +
+                            (result.status?.let { " · HTTP $it" } ?: "") +
+                            (result.ms?.let { " · $it ms" } ?: "")
+                    } else {
+                        "Failed: ${result.error ?: "test failed"}" +
+                            (result.ms?.let { " · $it ms" } ?: "")
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (result.ok) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.error
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 54.dp),
+                )
+            }
+        }
+    }
+}
+
 /** Pinned built-in route: Apps Script fetches the target itself
  *  (UrlFetchApp), bypassing the Worker. Selectable and testable, but
  *  not editable/deletable, and excluded from Test all / Use fastest. */
@@ -914,11 +1045,11 @@ private fun ScriptDirectRow(
             test?.let { result ->
                 Text(
                     if (result.ok) {
-                        "✓ reachable" +
+                        "Reachable" +
                             (result.status?.let { " · HTTP $it" } ?: "") +
                             (result.ms?.let { " · $it ms" } ?: "")
                     } else {
-                        "✗ ${result.error ?: "test failed"}" +
+                        "Failed: ${result.error ?: "test failed"}" +
                             (result.ms?.let { " · $it ms" } ?: "")
                     },
                     style = MaterialTheme.typography.bodySmall,

@@ -28,6 +28,8 @@ class MainActivity : ComponentActivity() {
             val settings by vm.settings.collectAsState()
             GNetTheme(
                 darkTheme = settings.darkMode ?: isSystemInDarkTheme(),
+                dynamicColor = settings.dynamicColor,
+                accentColor = settings.accentColor,
             ) {
                 GNetRoot(vm)
             }

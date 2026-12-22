@@ -23,7 +23,7 @@ const sandbox = {
   console,
   TextEncoder, TextDecoder, URL, Set, Map, Promise, Uint8Array, ArrayBuffer,
   ReadableStream, WritableStream,
-  btoa, atob, setTimeout, clearTimeout, AbortSignal,
+  btoa, atob, setTimeout, clearTimeout, AbortSignal, crypto: globalThis.crypto,
   fetch: async () => { throw new Error('fetch not stubbed in this test'); },
   Response: class {
     constructor(body, init) { this.body = body; this.status = init?.status ?? 200; }
@@ -807,4 +807,197 @@ test('validateOutboundDef keeps vless address (display only)', () => {
   assert.equal(v.error, undefined);
   assert.equal(v.def.address, '203.0.113.7');
   assert.equal(v.def.url, 'wss://edge.example.app/ws/abc');
+});
+
+// ── TLS-in-JS (tls-js) ───────────────────────────────────────────────────────
+import https from 'node:https';
+import net from 'node:net';
+import { execSync } from 'node:child_process';
+import { mkdtempSync, readFileSync as readFs } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { Readable, Writable } from 'node:stream';
+
+test('tls-js: ClientHello carries SNI + ALPN http/1.1', async () => {
+  const share = {
+    group: 0x001d, name: 'x25519', pair: null, pub: new Uint8Array(32).fill(7),
+  };
+  const hello = h._tls.buildClientHello({
+    hostname: 'en.wikipedia.org',
+    random: new Uint8Array(32), sessionId: new Uint8Array(32),
+    shares: [share],
+  });
+  const text = Buffer.from(hello).toString('latin1');
+  assert.ok(text.includes('en.wikipedia.org'), 'SNI present');
+  assert.ok(text.includes('http/1.1'), 'ALPN present');
+  assert.equal(hello[0], 1); // client_hello
+});
+
+test('tls-js: record encrypt/decrypt round-trip', async () => {
+  const suite = h._tls.TLS13_SUITES[0x1301];
+  const secret = new Uint8Array(32).fill(3);
+  const encKeys = await h._tls.tlsTrafficKeys(suite, secret);
+  const decKeys = await h._tls.tlsTrafficKeys(suite, secret);
+  const record = await h._tls.tlsRecordEncrypt(
+    encKeys, 23, new TextEncoder().encode('hello tls'));
+  const { type, data } = await h._tls.tlsRecordDecrypt(
+    decKeys, record.slice(0, 5), record.slice(5));
+  assert.equal(type, 23);
+  assert.equal(new TextDecoder().decode(data), 'hello tls');
+});
+
+test('tls-js: HKDF-Expand-Label deterministic + label-sensitive', async () => {
+  const suite = h._tls.TLS13_SUITES[0x1301];
+  const secret = new Uint8Array(32).fill(9);
+  const a = await h._tls.hkdfExpandLabel(suite, secret, 'key', null, 16);
+  const b = await h._tls.hkdfExpandLabel(suite, secret, 'key', null, 16);
+  const c = await h._tls.hkdfExpandLabel(suite, secret, 'iv', null, 16);
+  assert.deepEqual(a, b);
+  assert.notDeepEqual(a, c);
+  assert.equal(a.length, 16);
+});
+
+test('validateOutboundDef tlsVerify option', () => {
+  const ok = h.validateOutboundDef('s', {
+    type: 'socks5', host: '127.0.0.1', port: 1080, tlsVerify: 'none',
+  });
+  assert.equal(ok.def.tlsVerify, 'none');
+  const bad = h.validateOutboundDef('s', {
+    type: 'socks5', host: '127.0.0.1', port: 1080, tlsVerify: 'bogus',
+  });
+  assert.ok(bad.error);
+});
+
+function makeTestCerts(ec = false) {
+  const dir = mkdtempSync(join(tmpdir(), 'gnet-tls-'));
+  const run = (cmd) => execSync(cmd, { cwd: dir, stdio: 'pipe' });
+  const caKey = ec ? 'ec -pkeyopt ec_paramgen_curve:P-256' : 'rsa:2048';
+  const leafKey = ec ? 'ec -pkeyopt ec_paramgen_curve:P-256' : 'rsa:2048';
+  run(`openssl req -x509 -newkey ${caKey} -keyout ca.key -out ca.crt ` +
+      '-days 2 -nodes -subj "/CN=G-net Test CA" ' +
+      '-addext basicConstraints=critical,CA:TRUE ' +
+      '-addext keyUsage=critical,keyCertSign,cRLSign');
+  run(`openssl req -newkey ${leafKey} -keyout leaf.key -out leaf.csr ` +
+      '-nodes -subj "/CN=localhost"');
+  run('printf "subjectAltName=DNS:localhost,IP:127.0.0.1\\n' +
+      'extendedKeyUsage=serverAuth\\n" > leaf.ext');
+  run('openssl x509 -req -in leaf.csr -CA ca.crt -CAkey ca.key ' +
+      '-CAcreateserial -out leaf.crt -days 2 -extfile leaf.ext');
+  return {
+    key: readFs(join(dir, 'leaf.key')),
+    cert: Buffer.concat([
+      readFs(join(dir, 'leaf.crt')), readFs(join(dir, 'ca.crt'))]),
+  };
+}
+
+test('tls-js: https via SOCKS5 end-to-end, SNI = target', async (t) => {
+  const { key, cert } = makeTestCerts();
+  let seenSni = null;
+  const httpsServer = https.createServer({
+    key, cert,
+    SNICallback: (servername, cb) => { seenSni = servername; cb(null, undefined); },
+  }, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('hello over js tls');
+  });
+  await new Promise((r) => httpsServer.listen(0, '127.0.0.1', r));
+  const httpsPort = httpsServer.address().port;
+  t.after(() => httpsServer.close());
+
+  // Fake SOCKS5: no-auth, CONNECT domain -> dial the https server.
+  const socksServer = net.createServer((client) => {
+    let stage = 0;
+    let buf = Buffer.alloc(0);
+    client.on('data', (chunk) => {
+      if (stage === 2) return; // piping
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 0) {
+        if (buf.length < 2 + buf[1]) return;
+        client.write(Buffer.from([5, 0]));
+        buf = buf.slice(2 + buf[1]);
+        stage = 1;
+      }
+      if (stage === 1 && buf.length >= 4) {
+        const atyp = buf[3];
+        let off = 4;
+        if (atyp === 3) off += 1 + buf[4];
+        else if (atyp === 1) off += 4;
+        else if (atyp === 4) off += 16;
+        if (buf.length < off + 2) return;
+        const rest = buf.slice(off + 2);
+        stage = 2;
+        const upstream = net.connect(httpsPort, '127.0.0.1', () => {
+          client.write(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
+          if (rest.length) upstream.write(rest);
+          client.pipe(upstream);
+          upstream.pipe(client);
+        });
+        upstream.on('error', () => client.destroy());
+      }
+    });
+    client.on('error', () => {});
+  });
+  await new Promise((r) => socksServer.listen(0, '127.0.0.1', r));
+  const socksPort = socksServer.address().port;
+  t.after(() => socksServer.close());
+
+  setConnect(({ hostname, port }) => {
+    const sock = net.connect(port, hostname);
+    return {
+      readable: Readable.toWeb(sock),
+      writable: Writable.toWeb(sock),
+      close: async () => { sock.destroy(); },
+    };
+  });
+  t.after(() => setConnect(null));
+
+  const norm = {
+    url: new URL(`https://localhost:${httpsPort}/`),
+    method: 'GET', headers: {}, bodyBytes: null, follow: true,
+  };
+  const outbound = { type: 'socks5', host: '127.0.0.1', port: socksPort };
+  const result = await h.viaSocketProxy(
+    norm, outbound, { selfHost: 'worker.example' }, 0);
+  assert.equal(result.s, 200);
+  assert.equal(
+    Buffer.from(result.b, 'base64').toString(), 'hello over js tls');
+  assert.equal(seenSni, 'localhost');
+
+  // SAN mismatch must fail in chain mode.
+  const badNorm = {
+    ...norm, url: new URL(`https://wrong.local:${httpsPort}/`),
+  };
+  await assert.rejects(
+    h.viaSocketProxy(badNorm, outbound, { selfHost: 'worker.example' }, 0),
+    /tls-js: certificate SAN mismatch/);
+});
+
+test('tls-js: ECDSA cert chain + CertificateVerify', async (t) => {
+  const { key, cert } = makeTestCerts(true);
+  const server = https.createServer({ key, cert }, (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('ec ok');
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => server.close());
+  const port = server.address().port;
+  // Direct transport (no proxy): tlsConnect over a plain TCP socket.
+  const sock = net.connect(port, '127.0.0.1');
+  await new Promise((r) => sock.once('connect', r));
+  const reader = new (class {
+    constructor() { this.buf = Buffer.alloc(0); this.waiters = []; 
+      sock.on('data', (c) => { this.buf = Buffer.concat([this.buf, c]); this.pump(); }); }
+    pump() { while (this.waiters.length && this.buf.length >= this.waiters[0].n) {
+      const w = this.waiters.shift(); const out = this.buf.slice(0, w.n);
+      this.buf = this.buf.slice(w.n); w.resolve(new Uint8Array(out)); } }
+    readExact(n) { return new Promise((resolve) => { this.waiters.push({ n, resolve }); this.pump(); }); }
+  })();
+  const tls = await h._tls.tlsConnect(
+    { readExact: (n) => reader.readExact(n),
+      write: async (b) => { sock.write(b); } },
+    'localhost', {});
+  await tls.write(new TextEncoder().encode(
+    'GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n'));
+  const body = await tls.readToEnd(1024 * 1024);
+  assert.match(new TextDecoder().decode(body), /ec ok/);
+  sock.destroy();
 });

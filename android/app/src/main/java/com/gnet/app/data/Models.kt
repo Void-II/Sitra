@@ -165,6 +165,13 @@ data class GNetSettings(
     /** On relay failure/timeout via a Worker outbound, retry GET/HEAD
      *  once as Apps Script direct (script fetches, no Worker). */
     val relayFallbackScriptDirect: Boolean = true,
+    // ── v0.7.0 appearance ──
+    /** Material You dynamic color (Android 12+; ignored below). */
+    val dynamicColor: Boolean = false,
+    /** Accent seed as ARGB long; 0 = default indigo scheme. */
+    val accentColor: Long = 0L,
+    /** Cloudflare Workers free-plan requests/day assumption. */
+    val cfQuotaPerDay: Int = 100_000,
 ) {
     /** Display name for a deployment: custom label or "Account NN". */
     fun scriptLabel(id: String, index: Int): String =
@@ -184,14 +191,19 @@ data class GNetSettings(
         if (id == SCRIPT_DIRECT_ID) "Apps Script direct"
         else outbounds.firstOrNull { it.id == id }?.label ?: id
 
-    /** Selector list: synced outbounds with script-direct always present. */
+    /**
+     * Selector list: built-ins ("direct" Worker fetch and Apps Script
+     * direct) are ALWAYS pinned first, even if a KV sync dropped them
+     * from [outbounds] (v0.6.x bug: KV containing "direct" made the
+     * merge filter it out entirely).
+     */
     fun selectorOutbounds(): List<Outbound> {
-        val base = outbounds.filter { it.id != SCRIPT_DIRECT_ID }
-        val directIdx = base.indexOfFirst { it.id == "direct" }
-        val insertAt = if (directIdx >= 0) directIdx + 1 else 0
-        return base.toMutableList().apply {
-            add(insertAt, SCRIPT_DIRECT_OUTBOUND)
+        val rest = outbounds.filter {
+            it.id != SCRIPT_DIRECT_ID && it.id != "direct"
         }
+        val direct = outbounds.firstOrNull { it.id == "direct" }
+            ?: Outbound("direct", "Direct (Worker fetch)")
+        return listOf(direct, SCRIPT_DIRECT_OUTBOUND) + rest
     }
 
     fun frontingGroupFor(host: String): FrontingGroup? =
@@ -229,6 +241,9 @@ data class GNetSettings(
         put("normalizeXGraphql", normalizeXGraphql)
         put("tunnelEnabled", tunnelEnabled)
         put("relayFallbackScriptDirect", relayFallbackScriptDirect)
+        put("dynamicColor", dynamicColor)
+        put("accentColor", accentColor)
+        put("cfQuotaPerDay", cfQuotaPerDay)
         put("scriptLabels", JSONObject().apply {
             scriptLabels.forEach { (k, v) -> put(k, v) }
         })
@@ -351,6 +366,9 @@ data class GNetSettings(
                 normalizeXGraphql = json.optBoolean("normalizeXGraphql", true),
                 tunnelEnabled = json.optBoolean("tunnelEnabled", false),
                 relayFallbackScriptDirect = json.optBoolean("relayFallbackScriptDirect", true),
+                dynamicColor = json.optBoolean("dynamicColor", false),
+                accentColor = json.optLong("accentColor", 0L),
+                cfQuotaPerDay = json.optInt("cfQuotaPerDay", 100_000).coerceAtLeast(1),
                 scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
                     obj.keys().asSequence()
                         .map { it to obj.optString(it) }
@@ -365,6 +383,11 @@ data class GNetSettings(
                             o.optString("inlineJson").ifBlank { null },
                         )
                     }.filter { it.id.isNotBlank() }
+                }?.let { parsed ->
+                    // Built-ins must survive any stored/synced list.
+                    val ids = parsed.map { it.id }.toSet()
+                    val builtIns = d.outbounds.filter { it.id !in ids }
+                    builtIns + parsed
                 }?.ifEmpty { d.outbounds } ?: d.outbounds,
                 domainRules = json.optJSONArray("domainRules")?.let { arr ->
                     List(arr.length()) { i ->

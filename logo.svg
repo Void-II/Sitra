@@ -1,10 +1,9 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Relay logo">
-  <!-- Relay minimal logo: white shield outline + G on navy. -->
-  <rect width="512" height="512" rx="112" fill="#202d64"/>
-  <path fill="none" stroke="#ffffff" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"
-        d="M256 128 L356 168 L356 256 C356 325 312 370 256 394 C200 370 156 325 156 256 L156 168 Z"/>
-  <path fill="none" stroke="#ffffff" stroke-width="28" stroke-linecap="round"
-        d="M296 225 A52 52 0 1 0 308 275"/>
-  <path fill="none" stroke="#ffffff" stroke-width="28" stroke-linecap="round"
-        d="M256 275 L308 275"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="G-net logo">
+  <!-- G-net B3 logo: periwinkle loop-G, orange node on the bar, dark tile. -->
+  <rect width="512" height="512" rx="112" fill="#12162c"/>
+  <path fill="none" stroke="#8ca5ff" stroke-width="64" stroke-linecap="round"
+        d="M354 130 A160 160 0 1 0 416 256"/>
+  <path fill="none" stroke="#8ca5ff" stroke-width="64" stroke-linecap="round" stroke-linejoin="round"
+        d="M256 256 L416 256 L416 356"/>
+  <circle cx="416" cy="256" r="34" fill="#ff8a3d" stroke="#ffffff" stroke-width="12"/>
 </svg>

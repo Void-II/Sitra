@@ -2,6 +2,7 @@ package com.gnet.app.core
 
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
+import com.gnet.app.data.QuotaStore
 import com.gnet.app.data.RemoteOutbound
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -123,6 +124,8 @@ class OutboundApi(
         val base = settings.workerUrl.trim().trimEnd('/')
         require(base.isNotBlank()) { "Worker URL not configured (Settings)" }
         require(settings.adminKey.isNotBlank()) { "Admin key not configured (Settings)" }
+        // Direct Worker API call: counts against Cloudflare quota.
+        QuotaStore.recordCloudflare(1)
         val conn = URL(base + path).openConnection() as HttpURLConnection
         conn.requestMethod = method
         conn.connectTimeout = 15_000

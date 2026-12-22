@@ -15,6 +15,18 @@ and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-R
 > v0.6.0 — see [Tunnel mode](#tunnel-mode-v060-raw-tcp-via-durable-objects).
 > The Android app is native Kotlin (per-user random CA, Material UI).
 
+
+> **v0.7.0 (app only, no backend redeploy):** Mahdi's Figma redesign —
+> G-net branding with B3 loop-G logo, bottom nav VPN / Downloader /
+> Telegram / Settings / About, logs icon in the top bar, VPN tab with
+> hero + Ping, dual Google/Cloudflare quota card, Routing and Setup
+> (CA Certificate / Deployments / Outbounds) accordions, dynamic color
+> + accent picker, About tab with embedded Code.gs / worker.js /
+> wrangler.toml. Downloader and Telegram are shells (features next).
+> Cloudflare quota is counted on-device: each relay batch or admin
+> call that reaches the Worker = 1 request (script-direct batches
+> excluded), resetting midnight Pacific.
+
 ## Architecture
 
 ```
@@ -352,18 +364,17 @@ not a bulk-download or gaming pipe. Apps Script executions cap at
 
 ## Known limitations
 
-- **https via http-proxy/socks5** uses `connect()` + `startTls()`. On
-  Cloudflare's production edge the SNI sent by `startTls` may be derived
-  from the `connect()` hostname (the proxy) rather than
-  `expectedServerHostname` (the target), so some targets reject the
-  handshake or serve a mismatched cert. http targets via proxy and https
-  via `direct` are unaffected. If https-via-proxy fails while
-  http-via-proxy works, this is why.
-- **vless-ws is http-only.** https targets need a TLS client inside the
-  VLESS TCP stream, which Workers doesn't offer as a primitive. They
-  return a clear per-item error. Tunnel mode (raw TCP direct from the
-  DO, client terminates TLS) covers https end-to-end, but not *via* a
-  VLESS outbound — tunnel + outbound chaining is future work.
+- **https via http-proxy/socks5/vless-ws** uses a pure-JS TLS 1.3 client
+  in the Worker (`tlsConnect`, SNI = target), because
+  `connect().startTls()` sends SNI = proxy hostname and SNI-requiring
+  targets (Wikipedia, CDNs) hang. TLS 1.3 + AES-GCM only; targets
+  without TLS 1.3 fail with a clear `tls-js:` error (use
+  direct/script-direct there). Certificate verification checks SAN,
+  validity, EKU, CertificateVerify, and leaf-signed-by-next-cert, but
+  is **not anchored to a root store** (none in a Worker) — a proxy
+  presenting any chain-signed cert for the right name would pass.
+  Outbound option `tlsVerify: "chain"` (default) | `"none"`.
+  Worker-only change: no app rebuild, just redeploy `worker.js`.
 - **`connect()` cannot dial Cloudflare IP ranges.** A SOCKS5/HTTP proxy
   hosted behind Cloudflare IPs is unreachable as an outbound. VLESS-WS via
   `fetch` Upgrade works fine against Cloudflare-hosted servers — that's

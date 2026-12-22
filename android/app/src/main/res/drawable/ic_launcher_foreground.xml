@@ -1,26 +1,30 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Relay minimal logo: white shield outline + G on navy,
-     matching ../../../../logo.svg. -->
+<!-- G-net B3 logo: periwinkle loop-G + orange node on dark.
+     Matches ../../../../logo.svg. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Open ring of the G (gap at upper right). -->
     <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="6"
+        android:strokeColor="#8CA5FF"
+        android:strokeWidth="11"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"
+        android:pathData="M69.4,35.6 A24,24 0 1,0 78,54" />
+    <!-- Bar + down stem. -->
+    <path
+        android:strokeColor="#8CA5FF"
+        android:strokeWidth="11"
         android:strokeLineCap="round"
         android:strokeLineJoin="round"
-        android:pathData="M54,27 L75,35.5 L75,54 C75,68.5 65.5,78 54,83 C42.5,78 33,68.5 33,54 L33,35.5 Z" />
-    <!-- Letter G in the middle: arc + bar. -->
+        android:fillColor="#00000000"
+        android:pathData="M54,54 L78,54 L78,71" />
+    <!-- Orange node on the bar end, white ring. -->
     <path
+        android:fillColor="#FF8A3D"
         android:strokeColor="#FFFFFF"
-        android:strokeWidth="6"
-        android:strokeLineCap="round"
-        android:pathData="M62.5,47.5 A11,11 0 1,0 65,58" />
-    <path
-        android:strokeColor="#FFFFFF"
-        android:strokeWidth="6"
-        android:strokeLineCap="round"
-        android:pathData="M54,58 L65,58" />
+        android:strokeWidth="2.5"
+        android:pathData="M78,47.5 a6.5,6.5 0 1,0 0.001,0 Z" />
 </vector>

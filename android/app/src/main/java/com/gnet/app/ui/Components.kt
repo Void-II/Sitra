@@ -15,6 +15,7 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -53,7 +54,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -125,6 +131,144 @@ fun rememberPressScale(): Pair<MutableInteractionSource, Modifier> {
         label = "pressScale",
     )
     return interactionSource to Modifier.scale(scale)
+}
+
+
+/**
+ * B3 loop-G logo drawn on Canvas: open ring + bar/stem in periwinkle
+ * (or [loopColor]), orange node with white ring on the bar end.
+ * [onDarkTile] draws the dark rounded tile behind it (launcher look);
+ * otherwise transparent for top-bar use in light/dark themes.
+ */
+@Composable
+fun GNetLogo(
+    modifier: Modifier = Modifier,
+    onDarkTile: Boolean = true,
+    loopColor: Color = LogoPeriwinkle,
+) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val u = minOf(w, h)
+        if (onDarkTile) {
+            drawRoundRect(
+                color = LogoDark,
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(
+                    u * 0.24f, u * 0.24f,
+                ),
+                size = Size(w, h),
+            )
+        }
+        val cx = w / 2f
+        val cy = h / 2f
+        val r = u * 0.30f
+        val stroke = u * 0.13f
+        // Open ring: gap at upper right (start -52deg, sweep -308deg
+        // going counterclockwise in canvas coords = negative sweep).
+        drawArc(
+            color = loopColor,
+            startAngle = -52f,
+            sweepAngle = -308f,
+            useCenter = false,
+            topLeft = Offset(cx - r, cy - r),
+            size = Size(r * 2, r * 2),
+            style = Stroke(width = stroke, cap = StrokeCap.Round),
+        )
+        val barEndX = cx + r
+        drawLine(
+            color = loopColor,
+            start = Offset(cx, cy),
+            end = Offset(barEndX, cy),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        drawLine(
+            color = loopColor,
+            start = Offset(barEndX, cy),
+            end = Offset(barEndX, cy + r * 0.72f),
+            strokeWidth = stroke,
+            cap = StrokeCap.Round,
+        )
+        // Orange node on the bar end.
+        drawCircle(
+            color = Color.White,
+            radius = u * 0.085f,
+            center = Offset(barEndX, cy),
+        )
+        drawCircle(
+            color = LogoNodeOrange,
+            radius = u * 0.068f,
+            center = Offset(barEndX, cy),
+        )
+    }
+}
+
+/**
+ * Collapsible accordion section (Mahdi's v0.7 frames): pill header
+ * with title + chevron, animated expand/collapse. State is owned by
+ * the caller so it survives recomposition in-session.
+ */
+@Composable
+fun Accordion(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Column(modifier.fillMaxWidth()) {
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.fillMaxWidth()
+                .clickable(role = Role.Button) { onToggle() },
+        ) {
+            Row(
+                Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                val rotation by animateFloatAsState(
+                    targetValue = if (expanded) 180f else 0f,
+                    animationSpec = tween(durationMillis = 250),
+                    label = "accordionChevron",
+                )
+                Icon(
+                    Icons.Outlined.KeyboardArrowDown,
+                    contentDescription = if (expanded) {
+                        "Collapse $title"
+                    } else {
+                        "Expand $title"
+                    },
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.graphicsLayer {
+                        rotationZ = rotation
+                    },
+                )
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = fadeIn(tween(durationMillis = 250)) +
+                expandVertically(tween(durationMillis = 280)),
+            exit = fadeOut(tween(durationMillis = 180)) +
+                shrinkVertically(tween(durationMillis = 220)),
+        ) {
+            Column(
+                Modifier.padding(top = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                content()
+            }
+        }
+    }
 }
 
 /** Big page title + subtitle shown at the top of every tab. */
@@ -264,7 +408,7 @@ fun SmallChip(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** Light info banner with an ⓘ icon. */
+/** Light info banner with an info icon. */
 @Composable
 fun InfoBanner(text: String, modifier: Modifier = Modifier) {
     Surface(
@@ -540,6 +684,99 @@ fun QuotaCard(settings: GNetSettings, modifier: Modifier = Modifier) {
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+
+/**
+ * Dual quota card (v0.7 frames): Google quota per account, then
+ * Cloudflare quota (Worker requests today vs free-plan ceiling).
+ * Both reset at midnight Pacific.
+ */
+@Composable
+fun DualQuotaCard(settings: GNetSettings, modifier: Modifier = Modifier) {
+    var tick by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            tick++
+        }
+    }
+    val entries = remember(tick, settings.scriptIds, settings.quotaPerDay) {
+        runCatching { QuotaStore.snapshot() }.getOrDefault(emptyList())
+    }
+    val cfToday = remember(tick) {
+        runCatching { QuotaStore.cloudflareToday() }.getOrDefault(0L)
+    }
+    val resetMs = remember(tick) {
+        runCatching { QuotaStore.resetCountdownMs() }.getOrDefault(0L)
+    }
+    val hours = (resetMs / 3_600_000).coerceAtLeast(0)
+    val minutes = ((resetMs % 3_600_000) / 60_000).coerceAtLeast(0)
+    val quota = settings.quotaPerDay.toLong().coerceAtLeast(1)
+    RelayCard(modifier) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Google quota",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "resets in ${hours}h ${minutes}m",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (settings.scriptIds.isEmpty()) {
+                Text(
+                    "No accounts yet — add a deployment under Setup to " +
+                        "track its daily quota.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            settings.scriptIds.forEachIndexed { index, id ->
+                val entry = entries.firstOrNull { it.scriptId == id }
+                QuotaBarRow(
+                    label = settings.scriptLabel(id, index),
+                    items = entry?.items ?: 0L,
+                    quota = quota,
+                    calls = entry?.calls ?: 0L,
+                )
+            }
+            HorizontalDivider(
+                color = MaterialTheme.colorScheme.outlineVariant,
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Cloudflare quota",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    "resets in ${hours}h ${minutes}m",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            QuotaBarRow(
+                label = "Outbounds",
+                items = cfToday,
+                quota = settings.cfQuotaPerDay.toLong().coerceAtLeast(1),
+                calls = cfToday,
+            )
+            Text(
+                "Counted on-device: each relay batch or admin call " +
+                    "that reaches the Worker = 1 request. " +
+                    "Apps Script direct batches do not count.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

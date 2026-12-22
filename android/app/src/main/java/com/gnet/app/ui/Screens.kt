@@ -12,6 +12,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -159,7 +161,12 @@ private val FieldShape = RoundedCornerShape(14.dp)
 // ── Script ───────────────────────────────────────────────────────────────
 
 @Composable
-fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
+fun ScriptsScreen(
+    vm: GNetViewModel,
+    settings: GNetSettings,
+    stats: Stats,
+    embedded: Boolean = false,
+) {
     var newId by remember { mutableStateOf("") }
     var authKey by remember(settings.authKey) { mutableStateOf(settings.authKey) }
     var authVisible by remember { mutableStateOf(false) }
@@ -170,11 +177,20 @@ fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
     var renameText by remember { mutableStateOf("") }
 
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
+        if (embedded) {
+            Modifier.fillMaxWidth()
+        } else {
+            Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 8.dp)
+        },
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader("Script", "Manage deployment IDs and their auth keys.")
+        if (!embedded) {
+            PageHeader(
+                "Deployments",
+                "Manage deployment IDs and their auth keys.",
+            )
+        }
 
         // Add deployment card.
         RelayCard {
@@ -419,8 +435,10 @@ fun ScriptsScreen(vm: GNetViewModel, settings: GNetSettings, stats: Stats) {
             }
         }
 
-        SectionLabel("Daily quota")
-        QuotaCard(settings)
+        if (!embedded) {
+            SectionLabel("Daily quota")
+            QuotaCard(settings)
+        }
 
         SectionLabel("Relay")
         SwitchCard(
@@ -595,8 +613,124 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             }
         }
         SwitchCard(
+            "Dynamic color (Material You)",
+            "Use colors from your wallpaper (Android 12+). " +
+                "Overrides the accent color below.",
+            settings.dynamicColor,
+        ) { v -> vm.update { it.copy(dynamicColor = v) } }
+        RelayCard {
+            Column(
+                Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    "Accent color",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "Recolors the whole app, hero included. " +
+                        "Dynamic color takes precedence when on.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                AccentPresets.chunked(5).forEach { rowPresets ->
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        rowPresets.forEach { (name, argb) ->
+                            val selected = settings.accentColor == argb
+                            Column(
+                                horizontalAlignment =
+                                    Alignment.CenterHorizontally,
+                                modifier = Modifier.weight(1f),
+                            ) {
+                                Box(
+                                    Modifier.size(44.dp)
+                                        .clip(
+                                            androidx.compose.foundation
+                                                .shape.CircleShape,
+                                        )
+                                        .background(
+                                            if (argb == 0L) {
+                                                MaterialTheme.colorScheme
+                                                    .primary
+                                            } else {
+                                                androidx.compose.ui.graphics
+                                                    .Color(argb)
+                                            },
+                                        )
+                                        .clickable {
+                                            vm.update {
+                                                it.copy(accentColor = argb)
+                                            }
+                                        },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    if (selected) {
+                                        Icon(
+                                            Icons.Outlined.Check, name,
+                                            Modifier.size(20.dp),
+                                            tint = androidx.compose.ui
+                                                .graphics.Color.White,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    name,
+                                    style = MaterialTheme.typography
+                                        .bodySmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                        repeat(5 - rowPresets.size) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
+                }
+                var customHex by remember(settings.accentColor) {
+                    mutableStateOf(
+                        if (settings.accentColor == 0L) ""
+                        else "#%06X".format(
+                            settings.accentColor and 0xFFFFFF,
+                        ),
+                    )
+                }
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        customHex, { customHex = it },
+                        label = { Text("Custom accent (#RRGGBB)") },
+                        placeholder = { Text("#FF8A3D") },
+                        singleLine = true, shape = FieldShape,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Button(
+                        shape = PillShape,
+                        onClick = {
+                            val hex = customHex.trim()
+                                .removePrefix("#")
+                            val rgb = hex.toLongOrNull(16)
+                            if (rgb != null && hex.length == 6) {
+                                vm.update {
+                                    it.copy(
+                                        accentColor =
+                                            0xFF000000L or rgb,
+                                    )
+                                }
+                            }
+                        },
+                    ) { Text("Apply") }
+                }
+            }
+        }
+        SwitchCard(
             "Auto-connect on app start",
-            "Start the VPN/proxy as soon as Relay opens.",
+            "Start the VPN/proxy as soon as G-net opens.",
             settings.autoConnect,
         ) { v -> vm.update { it.copy(autoConnect = v) } }
         SwitchCard(
@@ -615,7 +749,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             ) {
                 SwitchRow(
                     "Block DNS-over-HTTPS (DoH)",
-                    "Reject known DoH hosts so browsers use Relay's " +
+                    "Reject known DoH hosts so browsers use G-net's " +
                         "DNS instead of leaking queries around it.",
                     settings.blockDoh,
                 ) { v -> vm.update { it.copy(blockDoh = v) } }
@@ -625,7 +759,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 SwitchRow(
                     "Block QUIC (UDP/443)",
                     "Drop QUIC in VPN mode; apps fall back to " +
-                        "TCP/443, which Relay can route.",
+                        "TCP/443, which G-net can route.",
                     settings.blockQuic,
                 ) { v -> vm.update { it.copy(blockQuic = v) } }
                 HorizontalDivider(
@@ -1067,7 +1201,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     "VPN mode routes device traffic through the tunnel. " +
                         "Proxy mode uses the local ports below. If DNS " +
                         "is slow, set Android Private DNS to " +
-                        "Automatic/Off — Relay handles DNS in VPN mode.",
+                        "Automatic/Off — G-net handles DNS in VPN mode.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -1152,7 +1286,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 "On the other device set HTTP proxy " +
                     "${lanIp ?: "<this phone IP>"}:${settings.httpPort} or " +
                     "SOCKS5 ${lanIp ?: "<this phone IP>"}:${settings.socksPort}. " +
-                    "Restart Relay after toggling.",
+                    "Restart G-net after toggling.",
             )
         }
 
@@ -1440,130 +1574,6 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             }
         }
 
-        // Certificate authority.
-        SectionLabel("Certificate authority")
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    "Your personal CA was generated randomly on this device " +
-                        "and never leaves it. Android does not let apps " +
-                        "install a CA directly, so save the certificate file " +
-                        "first, then install it from system settings. Never " +
-                        "install a CA from anyone else.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    when (caInstalled) {
-                        true -> SmallChip("Installed ✓")
-                        false -> SmallChip("Not installed yet")
-                        null -> SmallChip("Checking…")
-                    }
-                    TextButton(onClick = { vm.refreshCaInstalled() }) {
-                        Text("Check again")
-                    }
-                }
-                AnimatedVisibility(
-                    visible = caInstalled == false,
-                    enter = fadeIn(tween(durationMillis = 250)) +
-                        expandVertically(tween(durationMillis = 250)),
-                    exit = fadeOut(tween(durationMillis = 180)) +
-                        shrinkVertically(tween(durationMillis = 180)),
-                ) {
-                    Text(
-                        "Until the CA is installed, HTTPS fails in Chrome " +
-                            "and only plain HTTP works.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                fingerprint?.let {
-                    Text(
-                        "SHA-256: $it",
-                        style = MaterialTheme.typography.bodySmall,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Text(
-                    "1. Tap \"Save CA file\" and choose a location " +
-                        "(e.g. Downloads).\n" +
-                        "2. Tap \"Open CA settings\".\n" +
-                        "3. Go to Encryption & credentials → Install a " +
-                        "certificate → CA certificate, and pick the saved " +
-                        "relay-ca.crt file.\n" +
-                        "On Samsung: Biometrics and security → Other " +
-                        "security settings → Install from device storage → " +
-                        "CA certificate.\n" +
-                        "Tip: search 'CA certificate' in the Settings " +
-                        "search bar to jump straight to the installer. " +
-                        "A screen lock (PIN/pattern/password) is " +
-                        "required — Android refuses CA installs " +
-                        "without one.\n" +
-                        "Important: choose \"CA certificate\" when " +
-                        "installing — not Wi-Fi or VPN/app certificate. " +
-                        "Chrome trusts user CAs, but most apps don't; " +
-                        "Google domains now pipe directly, so they work " +
-                        "either way.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                AnimatedVisibility(
-                    visible = caSaveError != null,
-                    enter = fadeIn(tween(durationMillis = 250)) +
-                        expandVertically(tween(durationMillis = 250)),
-                    exit = fadeOut(tween(durationMillis = 180)) +
-                        shrinkVertically(tween(durationMillis = 180)),
-                ) {
-                    Text(
-                        caSaveError ?: "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        shape = PillShape,
-                        onClick = { caExportLauncher.launch("relay-ca.crt") },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Save CA file") }
-                    OutlinedButton(
-                        onClick = openCaSettings,
-                        shape = PillShape,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Open CA settings") }
-                }
-                OutlinedButton(
-                    onClick = { vm.testMitm() },
-                    shape = PillShape,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Test MITM") }
-                caSelfTest?.let {
-                    Text(
-                        it,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (it.startsWith("Leaf chain OK")) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.error
-                        },
-                    )
-                }
-                OutlinedButton(
-                    onClick = { confirmRegen = true },
-                    shape = PillShape,
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("Regenerate CA") }
-            }
-        }
-
         // Config.
         SectionLabel("Config")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -1584,34 +1594,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             ) { Text("Copy") }
         }
 
-        // About + reset.
-        SectionLabel("About")
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    "Relay 0.6.4",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    "${settings.scriptIds.size} account(s) · " +
-                        "${settings.outbounds.size} outbound(s) · " +
-                        "${settings.sniPool.size} SNI domains",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    "App → Apps Script → Cloudflare Worker → outbound.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
+        // Reset (About moved to its own tab in v0.7).
         var confirmReset by remember { mutableStateOf(false) }
         OutlinedButton(
             onClick = { confirmReset = true },
@@ -1671,7 +1654,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     results.forEach { r ->
                         Text(
-                            "${if (r.ok) "✓" else "✗"} ${r.target} — " +
+                            "${if (r.ok) "OK" else "FAIL"} ${r.target} — " +
                                 "${r.latencyMs}ms",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
@@ -1752,55 +1735,6 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     }
                     editingFronting = null
                 }
-            },
-        )
-    }
-
-    if (showCaSaved) {
-        AlertDialog(
-            onDismissRequest = { showCaSaved = false },
-            title = { Text("CA certificate saved") },
-            text = {
-                Text(
-                    "Now install it from system settings:\n\n" +
-                        "Encryption & credentials → Install a certificate " +
-                        "→ CA certificate → pick relay-ca.crt where you " +
-                        "saved it.\n\n" +
-                        "On Samsung: Biometrics and security → Other " +
-                        "security settings → Install from device storage " +
-                        "→ CA certificate.",
-                )
-            },
-            confirmButton = {
-                Button(
-                    shape = PillShape,
-                    onClick = { showCaSaved = false; openCaSettings() },
-                ) { Text("Open CA settings") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCaSaved = false }) { Text("Later") }
-            },
-        )
-    }
-
-    if (confirmRegen) {
-        AlertDialog(
-            onDismissRequest = { confirmRegen = false },
-            title = { Text("Regenerate CA?") },
-            text = {
-                Text(
-                    "A new random CA replaces the current one. You'll need " +
-                        "to install the new certificate; the old one stops working.",
-                )
-            },
-            confirmButton = {
-                Button(
-                    shape = PillShape,
-                    onClick = { vm.regenerateCa(); confirmRegen = false },
-                ) { Text("Regenerate") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmRegen = false }) { Text("Cancel") }
             },
         )
     }
@@ -2101,7 +2035,7 @@ private val LogPrefixRegex = Regex("""^\d{2}:\d{2}:\d{2} \[[^\]]*] """)
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun LogsScreen() {
+fun LogsScreen(showHeader: Boolean = true) {
     val lines by LogStore.lines.collectAsState()
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
@@ -2122,7 +2056,12 @@ fun LogsScreen() {
         Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader("Logs", "Review connection activity and test results.")
+        if (showHeader) {
+            PageHeader(
+                "Logs",
+                "Review connection activity and test results.",
+            )
+        }
 
         TopSitesCard()
 
@@ -2160,7 +2099,7 @@ fun LogsScreen() {
             IconButton(onClick = {
                 val send = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "Relay logs")
+                    putExtra(Intent.EXTRA_SUBJECT, "G-net logs")
                     putExtra(Intent.EXTRA_TEXT, lines.joinToString("\n"))
                 }
                 runCatching {

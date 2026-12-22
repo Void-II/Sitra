@@ -45,6 +45,7 @@ object QuotaStore {
 
     private const val PREFS_NAME = "gnet_quota"
     private const val PREFS_KEY = "quota_json"
+    private const val CF_PREFS_KEY = "cloudflare_quota_json"
     private const val KEEP_DAYS = 7
     private const val PERSIST_THROTTLE_MS = 1_000L
 
@@ -59,6 +60,12 @@ object QuotaStore {
     // "date|scriptId|threshold" already warned; in-memory only, so an app
     // restart re-warns once if still over a threshold (a useful reminder).
     private val warned = mutableSetOf<String>()
+
+    // Pacific date -> Cloudflare Worker requests counted that day.
+    // A relay batch POST that reaches the Worker counts 1 (Code.gs
+    // forwards the whole batch in one Worker fetch); all-script-direct
+    // batches count 0; admin ops and tunnel envelope items count 1.
+    private val cfDays = mutableMapOf<String, Long>()
 
     private var prefs: SharedPreferences? = null
     private var dirty = false
@@ -85,6 +92,12 @@ object QuotaStore {
                 }
             }
             days.clear(); days.putAll(persisted)
+            // Cloudflare ledger: persisted base + in-memory pre-init.
+            val cfPersisted = parseCf(p.getString(CF_PREFS_KEY, null))
+            for ((date, n) in cfDays) {
+                cfPersisted[date] = (cfPersisted[date] ?: 0L) + n
+            }
+            cfDays.clear(); cfDays.putAll(cfPersisted)
             pruneLocked()
             persistLocked(force = true)
         }
@@ -106,6 +119,24 @@ object QuotaStore {
             dirty = true
             persistLocked(force = false)
         }
+    }
+
+    /** Record [requests] Cloudflare Worker requests for today (Pacific). */
+    fun recordCloudflare(requests: Int = 1) {
+        if (requests <= 0) return
+        synchronized(lock) {
+            val today = todayPacific()
+            cfDays[today] = (cfDays[today] ?: 0L) + requests
+            pruneLocked()
+            dirty = true
+            persistLocked(force = false)
+        }
+    }
+
+    /** Cloudflare Worker requests counted today (Pacific). */
+    fun cloudflareToday(): Long = synchronized(lock) {
+        pruneLocked()
+        cfDays[todayPacific()] ?: 0L
     }
 
     /** Today's (Pacific) usage per script, most items first. */
@@ -171,7 +202,7 @@ object QuotaStore {
 
     /** Forget all counts and warnings (UI reset). */
     fun clear() = synchronized(lock) {
-        days.clear(); warned.clear()
+        days.clear(); warned.clear(); cfDays.clear()
         dirty = true
         persistLocked(force = true)
     }
@@ -187,6 +218,11 @@ object QuotaStore {
         }
         val today = todayPacific()
         warned.removeAll { !it.startsWith("$today|") }
+        val cfIt = cfDays.keys.iterator()
+        while (cfIt.hasNext()) {
+            val date = runCatching { LocalDate.parse(cfIt.next()) }.getOrNull()
+            if (date == null || date.isBefore(cutoff)) cfIt.remove()
+        }
     }
 
     private fun persistLocked(force: Boolean) {
@@ -206,7 +242,22 @@ object QuotaStore {
             }
             json.put(date, dayJson)
         }
-        p.edit().putString(PREFS_KEY, json.toString()).apply()
+        val cfJson = JSONObject()
+        for ((date, n) in cfDays) cfJson.put(date, n)
+        p.edit()
+            .putString(PREFS_KEY, json.toString())
+            .putString(CF_PREFS_KEY, cfJson.toString())
+            .apply()
+    }
+
+    private fun parseCf(raw: String?): MutableMap<String, Long> {
+        val out = mutableMapOf<String, Long>()
+        if (raw.isNullOrBlank()) return out
+        runCatching {
+            val root = JSONObject(raw)
+            for (date in root.keys()) out[date] = root.optLong(date)
+        }
+        return out
     }
 
     private fun parse(raw: String?): MutableMap<String, MutableMap<String, LongArray>> {

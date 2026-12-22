@@ -47,7 +47,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Article
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Cloud
-import androidx.compose.material.icons.outlined.Code
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PowerSettingsNew
@@ -110,10 +112,10 @@ import kotlinx.coroutines.delay
 
 enum class Tab(val label: String, val icon: ImageVector) {
     VPN("VPN", Icons.Outlined.Shield),
-    SCRIPT("Script", Icons.Outlined.Code),
-    OUTBOUNDS("Outbounds", Icons.Outlined.SwapHoriz),
-    LOGS("Logs", Icons.Outlined.Article),
+    DOWNLOADER("Downloader", Icons.Outlined.Download),
+    TELEGRAM("Telegram", Icons.Outlined.Send),
     SETTINGS("Settings", Icons.Outlined.Settings),
+    ABOUT("About", Icons.Outlined.Info),
 }
 
 @Composable
@@ -146,9 +148,15 @@ fun GNetRoot(vm: GNetViewModel) {
         }
     }
 
+    var showLogs by remember { mutableStateOf(false) }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        topBar = { RelayTopBar(vpnMode = settings.vpnMode) },
+        topBar = {
+            GNetTopBar(
+                vpnMode = settings.vpnMode,
+                onOpenLogs = { showLogs = true },
+            )
+        },
         bottomBar = {
             NavigationBar(
                 containerColor = MaterialTheme.colorScheme.surfaceVariant,
@@ -195,38 +203,56 @@ fun GNetRoot(vm: GNetViewModel) {
                     Tab.VPN -> VpnScreen(vm, settings, stats) {
                         tab = Tab.SETTINGS
                     }
-                    Tab.SCRIPT -> ScriptsScreen(vm, settings, stats)
-                    Tab.OUTBOUNDS -> OutboundsScreen(vm, settings)
-                    Tab.LOGS -> LogsScreen()
+                    Tab.DOWNLOADER -> DownloaderScreen()
+                    Tab.TELEGRAM -> TelegramScreen()
                     Tab.SETTINGS -> SettingsScreen(vm, settings)
+                    Tab.ABOUT -> AboutScreen(settings)
                 }
+            }
+        }
+    }
+    if (showLogs) {
+        Surface(
+            color = MaterialTheme.colorScheme.background,
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().statusBarsPadding()
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Logs",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    androidx.compose.material3.IconButton(
+                        onClick = { showLogs = false },
+                    ) {
+                        Icon(Icons.Outlined.Close, "Close logs")
+                    }
+                }
+                Box(Modifier.weight(1f)) { LogsScreen(showHeader = false) }
             }
         }
     }
 }
 
-/** Shield tile + "Relay" + mode chip, shown on every tab. */
+/** Logo + "G-net" + mode chip + logs icon, shown on every tab. */
 @Composable
-private fun RelayTopBar(vpnMode: Boolean) {
+private fun GNetTopBar(vpnMode: Boolean, onOpenLogs: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.background) {
         Row(
             Modifier.fillMaxWidth().statusBarsPadding()
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                Modifier.size(36.dp).clip(CircleShape)
-                    .background(MaterialTheme.colorScheme.secondaryContainer),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Outlined.Shield, null, Modifier.size(20.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-            }
+            GNetLogo(Modifier.size(36.dp))
             Spacer(Modifier.size(10.dp))
             Text(
-                "Relay",
+                "G-net",
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
             )
@@ -251,6 +277,14 @@ private fun RelayTopBar(vpnMode: Boolean) {
                     )
                 }
             }
+            Spacer(Modifier.size(4.dp))
+            androidx.compose.material3.IconButton(onClick = onOpenLogs) {
+                Icon(
+                    Icons.Outlined.Article,
+                    contentDescription = "Open logs",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
@@ -272,6 +306,12 @@ private fun VpnScreen(
     val sniTesting by vm.sniTesting.collectAsState()
     val caInstalled by vm.caInstalled.collectAsState()
     var showSniTest by remember { mutableStateOf(false) }
+    // Accordion state (in-session).
+    var routingExpanded by remember { mutableStateOf(false) }
+    var setupExpanded by remember { mutableStateOf(false) }
+    var caExpanded by remember { mutableStateOf(false) }
+    var deploymentsExpanded by remember { mutableStateOf(false) }
+    var outboundsExpanded by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { vm.refreshCaInstalled() }
 
     // Session timer + live speed, sampled once a second while running.
@@ -352,7 +392,7 @@ private fun VpnScreen(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
                 .background(
                     Brush.linearGradient(
-                        listOf(HeroNavyStart, HeroNavyMid, HeroNavyEnd),
+                        heroGradient(MaterialTheme.colorScheme.primary),
                     ),
                 ),
         ) {
@@ -369,18 +409,44 @@ private fun VpnScreen(
                 }
             }
             Column(Modifier.padding(20.dp)) {
+                val relayLatencyTop = probeResults
+                    .firstOrNull { it.target == "relay" && it.ok }
                 Row(
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.Top,
                 ) {
-                    StatusPill(
-                        if (stats.running) "CONNECTED" else "DISCONNECTED",
-                        connected = stats.running,
-                    )
                     Spacer(Modifier.weight(1f))
-                    HeroShield(running = stats.running)
+                    if (relayLatencyTop != null) {
+                        Surface(
+                            shape = PillShape,
+                            color = Color.Black.copy(alpha = 0.35f),
+                        ) {
+                            Row(
+                                Modifier.padding(
+                                    horizontal = 10.dp, vertical = 4.dp,
+                                ),
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(6.dp),
+                            ) {
+                                Box(
+                                    Modifier.size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(SuccessOnHero),
+                                )
+                                Text(
+                                    "${relayLatencyTop.latencyMs} ms",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography
+                                        .labelMedium,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
                 }
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(4.dp))
                 Crossfade(
                     targetState = stats.running,
                     animationSpec = tween(durationMillis = 300),
@@ -397,11 +463,15 @@ private fun VpnScreen(
                 Spacer(Modifier.height(4.dp))
                 Crossfade(
                     targetState = when {
-                        stats.running && stats.vpnActive ->
-                            "VPN active · all apps routed"
                         stats.running ->
-                            "Proxy only · HTTP ${settings.httpPort} / " +
-                                "SOCKS5 ${settings.socksPort}"
+                            "via " + settings.outboundLabel(
+                                settings.selectedOutboundId,
+                            ) + if (stats.vpnActive) {
+                                " · VPN active"
+                            } else {
+                                " · proxy HTTP ${settings.httpPort} / " +
+                                    "SOCKS5 ${settings.socksPort}"
+                            }
                         settings.vpnMode ->
                             "Connect to start your VPN session."
                         else -> "Connect to start the local proxy."
@@ -438,8 +508,9 @@ private fun VpnScreen(
                                 color = Color.White.copy(alpha = 0.16f),
                             ) {
                                 Text(
-                                    "⏱ $sessionText · ↓ ${formatBytes(downRate)}/s" +
-                                        " ↑ ${formatBytes(upRate)}/s",
+                                    "$sessionText · Down " +
+                                        "${formatBytes(downRate)}/s · Up " +
+                                        "${formatBytes(upRate)}/s",
                                     color = Color.White,
                                     style = MaterialTheme.typography.labelMedium,
                                     maxLines = 1,
@@ -529,7 +600,7 @@ private fun VpnScreen(
                             )
                         }
                         Spacer(Modifier.size(8.dp))
-                        Text("Test", fontWeight = FontWeight.SemiBold)
+                        Text("Ping", fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
@@ -562,19 +633,6 @@ private fun VpnScreen(
             )
         }
 
-        // SNI test.
-        val (sniSource, sniScale) = rememberPressScale()
-        FilledTonalButton(
-            interactionSource = sniSource,
-            onClick = { showSniTest = true },
-            shape = PillShape,
-            modifier = Modifier.fillMaxWidth().height(48.dp).then(sniScale),
-        ) {
-            Icon(Icons.Outlined.Timeline, null, Modifier.size(18.dp))
-            Spacer(Modifier.size(8.dp))
-            Text("SNI test", fontWeight = FontWeight.SemiBold)
-        }
-
         AnimatedVisibility(
             visible = settings.mode == Mode.APPS_SCRIPT &&
                 (settings.scriptIds.isEmpty() || settings.authKey.isBlank()),
@@ -591,8 +649,8 @@ private fun VpnScreen(
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(
-                    "Add your Apps Script deployment ID and auth key in the " +
-                        "Script tab before connecting.",
+                    "Add your Apps Script deployment ID and auth key under " +
+                        "Setup, then Deployments, before connecting.",
                     Modifier.padding(16.dp),
                     color = MaterialTheme.colorScheme.onErrorContainer,
                 )
@@ -626,13 +684,25 @@ private fun VpnScreen(
                         color = MaterialTheme.colorScheme.onErrorContainer,
                     )
                     Button(
-                        onClick = onOpenSettings,
+                        onClick = {
+                            setupExpanded = true
+                            caExpanded = true
+                        },
                         shape = PillShape,
-                    ) { Text("Open CA settings in Relay") }
+                    ) { Text("Open CA settings") }
                 }
             }
         }
 
+        // Dual quota (Google + Cloudflare).
+        DualQuotaCard(settings)
+
+        // Routing accordion.
+        Accordion(
+            title = "Routing",
+            expanded = routingExpanded,
+            onToggle = { routingExpanded = !routingExpanded },
+        ) {
         // Relay mode chips.
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             FilterChip(
@@ -665,7 +735,6 @@ private fun VpnScreen(
         }
 
         // Routing selectors.
-        SectionLabel("Routing")
         var outboundMenu by remember { mutableStateOf(false) }
         Box {
             SelectorField(
@@ -744,7 +813,7 @@ private fun VpnScreen(
             ) {
                 if (settings.scriptIds.isEmpty()) {
                     DropdownMenuItem(
-                        text = { Text("Add one in the Script tab") },
+                        text = { Text("Add one under Setup, then Deployments") },
                         onClick = { accountMenu = false },
                     )
                 }
@@ -866,16 +935,62 @@ private fun VpnScreen(
             }
         }
 
-        // Configuration import/export.
-        SectionLabel("Configuration")
+        }
+
+        // Setup accordion: CA / Deployments / Outbounds.
+        Accordion(
+            title = "Setup",
+            expanded = setupExpanded,
+            onToggle = { setupExpanded = !setupExpanded },
+        ) {
+            Accordion(
+                title = "CA Certificate",
+                expanded = caExpanded,
+                onToggle = { caExpanded = !caExpanded },
+            ) {
+                CaSection(vm, settings)
+            }
+            Accordion(
+                title = "Deployments",
+                expanded = deploymentsExpanded,
+                onToggle = {
+                    deploymentsExpanded = !deploymentsExpanded
+                },
+            ) {
+                ScriptsScreen(vm, settings, stats, embedded = true)
+            }
+            Accordion(
+                title = "Outbounds",
+                expanded = outboundsExpanded,
+                onToggle = { outboundsExpanded = !outboundsExpanded },
+            ) {
+                OutboundsScreen(vm, settings, embedded = true)
+            }
+        }
+
+        // SNI test + config upload/download.
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            val (sniSource, sniScale) = rememberPressScale()
+            FilledTonalButton(
+                interactionSource = sniSource,
+                onClick = { showSniTest = true },
+                shape = PillShape,
+                modifier = Modifier.weight(1f).height(48.dp)
+                    .then(sniScale),
+            ) {
+                Text("SNI test", fontWeight = FontWeight.SemiBold)
+            }
             OutlinedButton(
-                onClick = { importLauncher.launch(arrayOf("application/json", "*/*")) },
+                onClick = {
+                    importLauncher.launch(
+                        arrayOf("application/json", "*/*"),
+                    )
+                },
                 shape = PillShape,
                 modifier = Modifier.weight(1f).height(48.dp),
             ) {
                 Icon(Icons.Outlined.Upload, null, Modifier.size(18.dp))
-                Spacer(Modifier.size(8.dp))
+                Spacer(Modifier.size(6.dp))
                 Text("Upload", fontWeight = FontWeight.SemiBold)
             }
             OutlinedButton(
@@ -884,15 +999,10 @@ private fun VpnScreen(
                 modifier = Modifier.weight(1f).height(48.dp),
             ) {
                 Icon(Icons.Outlined.Download, null, Modifier.size(18.dp))
-                Spacer(Modifier.size(8.dp))
+                Spacer(Modifier.size(6.dp))
                 Text("Download", fontWeight = FontWeight.SemiBold)
             }
         }
-        Text(
-            "Import or export your configuration.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
 
         // Stats.
         SectionLabel("Session")
@@ -917,10 +1027,6 @@ private fun VpnScreen(
                 }
             }
         }
-
-        // Daily quota (P4).
-        SectionLabel("Daily quota")
-        QuotaCard(settings)
 
         Spacer(Modifier.height(16.dp))
     }

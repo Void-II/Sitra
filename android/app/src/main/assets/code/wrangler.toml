@@ -1,0 +1,42 @@
+# G-net Worker — wrangler deploy config (required for tunnel mode).
+#
+# Dashboard paste-deploy still works for phase-1 relay traffic, but it
+# CANNOT create the Durable Object binding, so tunnel items return
+# "tunnel not configured" until the Worker is deployed with wrangler:
+#
+#   npm install -g wrangler
+#   wrangler login
+#   wrangler kv namespace create OUTBOUNDS_KV   # paste the id below
+#   wrangler secret put AUTH_KEY                # same value as Code.gs
+#   wrangler secret put ADMIN_KEY               # management API key
+#   wrangler deploy
+#
+# Secrets are NOT stored in this file. Do not add AUTH_KEY/ADMIN_KEY
+# under [vars] — use `wrangler secret put` (or dashboard secrets).
+
+name = "g-net"                # placeholder: your Worker name
+main = "worker.js"
+compatibility_date = "2025-01-01"
+workers_dev = true            # keep the *.workers.dev URL for Code.gs
+
+# Outbound definitions (managed from the app). Replace the id with the
+# one printed by `wrangler kv namespace create OUTBOUNDS_KV`.
+[[kv_namespaces]]
+binding = "OUTBOUNDS_KV"
+id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# Tunnel mode: one TunnelSession Durable Object per client session id.
+[[durable_objects.bindings]]
+name = "TUNNEL"
+class_name = "TunnelSession"
+
+# Free plan only supports SQLite-backed Durable Objects, hence
+# new_sqlite_classes (not new_classes). Tunnel state itself is
+# in-memory; storage is only used for the idle-timeout alarm.
+[[migrations]]
+tag = "v1-tunnel"
+new_sqlite_classes = ["TunnelSession"]
+
+# Optional plain vars (non-secret), e.g.:
+# [vars]
+# ALLOW_INLINE_OUTBOUNDS = "false"

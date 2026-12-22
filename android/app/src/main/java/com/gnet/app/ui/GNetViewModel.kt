@@ -15,6 +15,7 @@ import com.gnet.app.data.LogStore
 import com.gnet.app.data.Outbound
 import com.gnet.app.data.RemoteOutbound
 import com.gnet.app.data.SCRIPT_DIRECT_ID
+import com.gnet.app.data.SCRIPT_DIRECT_OUTBOUND
 import com.gnet.app.data.SettingsStore
 import org.json.JSONObject
 import com.gnet.app.service.ProxyService
@@ -394,10 +395,18 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         val remoteIds = remote.map { it.id }.toSet()
         update { s ->
             val localOnly = s.outbounds.filter {
-                it.id !in remoteIds && (it.id == "direct" || it.inlineJson != null)
+                it.id !in remoteIds && it.id != "direct" &&
+                    it.id != SCRIPT_DIRECT_ID && it.inlineJson != null
             }
-            val merged = localOnly + remote
-                .filter { it.id != "direct" }
+            // Built-ins are pinned regardless of KV contents. The old
+            // merge dropped "direct" when KV contained it (excluded
+            // from localOnly as remote, then filtered from remote).
+            val builtIns = listOf(
+                Outbound("direct", "Direct (Worker fetch)"),
+                SCRIPT_DIRECT_OUTBOUND,
+            )
+            val merged = builtIns + localOnly + remote
+                .filter { it.id != "direct" && it.id != SCRIPT_DIRECT_ID }
                 .map { Outbound(it.id, "${it.id} (${it.type})") }
             s.copy(
                 outbounds = merged.ifEmpty { s.outbounds },
