@@ -12,8 +12,8 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.6.2"
+        versionCode = 14
+        versionName = "0.6.4"
     }
 
     buildTypes {

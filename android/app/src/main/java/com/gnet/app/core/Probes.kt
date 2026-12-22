@@ -3,6 +3,7 @@ package com.gnet.app.core
 import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
+import com.gnet.app.data.SCRIPT_DIRECT_ID
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -173,6 +174,69 @@ object Probes {
         },
         onProgress,
     )
+
+    /**
+     * Relay self-test isolating script vs worker vs target: fetches
+     * example.com over https AND http, via (a) the current outbound
+     * and (b) Apps Script direct, bypassing MITM and the response
+     * cache. Each path reports status/bytes/ms or the stage error.
+     * Sequential so timings are comparable and quota cost is 4 items.
+     */
+    suspend fun testRelayPaths(
+        settings: GNetSettings,
+        relay: RelayClient,
+    ): List<ProbeResult> {
+        val outbound = settings.outboundFor("example.com")
+        val sni = settings.selectedSni.ifBlank { "(rotate pool)" }
+        LogStore.log(
+            "self-test",
+            "relay self-test start sni=$sni ip=${settings.googleIp} " +
+                "outbound=${outbound.id}",
+        )
+        val paths = listOf(
+            Triple("https via ${outbound.id}", "https://example.com/",
+                outbound.inlineJson ?: outbound.id),
+            Triple("http via ${outbound.id}", "http://example.com/",
+                outbound.inlineJson ?: outbound.id),
+            Triple("https via script-direct", "https://example.com/",
+                SCRIPT_DIRECT_ID),
+            Triple("http via script-direct", "http://example.com/",
+                SCRIPT_DIRECT_ID),
+        )
+        return paths.map { (label, url, ob) ->
+            val start = System.currentTimeMillis()
+            val r = try {
+                val result = relay.fetch(
+                    RelayItem(
+                        url = url, method = "GET",
+                        headers = mapOf("User-Agent" to "G-net self-test"),
+                        body = null, contentType = null,
+                        outbound = ob,
+                        outboundIsInline = ob != SCRIPT_DIRECT_ID &&
+                            outbound.inlineJson != null,
+                    ),
+                    useCache = false,
+                )
+                ProbeResult(
+                    label, result.status in 200..399,
+                    System.currentTimeMillis() - start,
+                    "HTTP ${result.status}, ${result.body.size}B, " +
+                        "sni=$sni ip=${settings.googleIp}",
+                )
+            } catch (e: Exception) {
+                ProbeResult(
+                    label, false, System.currentTimeMillis() - start,
+                    "${e.message} (sni=$sni ip=${settings.googleIp})",
+                )
+            }
+            LogStore.log(
+                "self-test",
+                "${r.target}: ${if (r.ok) "OK" else "FAIL"} " +
+                    "${r.latencyMs}ms ${r.detail}",
+            )
+            r
+        }
+    }
 
     /** End-to-end relay test through Apps Script -> Worker -> outbound. */
     suspend fun testRelay(settings: GNetSettings, relay: RelayClient): ProbeResult {

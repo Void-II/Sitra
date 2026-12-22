@@ -154,7 +154,17 @@ class OutboundApi(
          * vless://uuid@host:port?security=tls&type=ws&host=cdn.example&path=/ws#name
          * -> {url: "wss://cdn.example:port/ws", uuid, suggestedId: name}
          */
-        fun parseVlessLink(link: String): Triple<String, String, String?>? {
+        data class VlessLink(
+            val url: String,
+            val uuid: String,
+            val name: String?,
+            /** WS Host header override (host/sni param), if any. */
+            val host: String?,
+            /** Link address (often a CDN anycast IP), kept for display. */
+            val address: String? = null,
+        )
+
+        fun parseVlessLink(link: String): VlessLink? {
             return try {
                 val uri = URI(link.trim())
                 if (!uri.scheme.equals("vless", true)) return null
@@ -166,16 +176,30 @@ class OutboundApi(
                         else it.substring(0, i) to
                             java.net.URLDecoder.decode(it.substring(i + 1), "UTF-8")
                     }.toMap()
-                val wsHost = query["host"]?.ifBlank { null } ?: uri.host ?: return null
+                // Worker fetch() cannot set TLS SNI separately from
+                // the URL host. Xray dials the link address (often a
+                // CDN anycast IP) with SNI/Host = host param, but a
+                // Worker fetching wss://<IP>/... sends SNI=<IP> and
+                // the edge (e.g. Vercel) cannot route it. So when a
+                // host/sni domain is present the stored URL dials
+                // that domain; the link address is kept separately
+                // for display/fallback only.
+                val address = uri.host ?: return null
+                val wsHost = query["host"]?.ifBlank { null }
+                    ?: query["sni"]?.ifBlank { null }
+                val dialHost = wsHost ?: address
                 val port = if (uri.port > 0) uri.port else 443
-                val path = query["path"]?.ifBlank { null } ?: "/"
+                val rawPath = query["path"]?.ifBlank { null } ?: "/"
+                val path = if (rawPath.startsWith("/")) rawPath
+                    else "/$rawPath"
                 val scheme = if (query["security"] == "none" && port == 80) "ws" else "wss"
-                val url = "$scheme://$wsHost" +
-                    (if (port == 443 && scheme == "wss") "" else ":$port") + path
+                val url = "$scheme://$dialHost" +
+                    (if (port == 443 && scheme == "wss") "" else ":$port") +
+                    path.replace(" ", "%20")
                 val name = uri.fragment?.let {
                     java.net.URLDecoder.decode(it, "UTF-8")
                 }?.ifBlank { null }
-                Triple(url, uuid, name)
+                VlessLink(url, uuid, name, wsHost, address)
             } catch (e: Exception) {
                 null
             }

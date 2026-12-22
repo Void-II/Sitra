@@ -21,6 +21,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.zip.GZIPInputStream
 import java.net.URI
 import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
@@ -133,6 +135,7 @@ class RelayClient(
     private class ScriptState(val id: String) {
         val requests = AtomicLong()
         val errors = AtomicLong()
+        val consecutiveTimeouts = AtomicInteger(0)
         @Volatile var blacklistedUntilMs: Long = 0
     }
 
@@ -180,9 +183,9 @@ class RelayClient(
         }
     }
 
-    suspend fun fetch(item: RelayItem): RelayResult {
+    suspend fun fetch(item: RelayItem, useCache: Boolean = true): RelayResult {
         val host = hostOf(item.url)
-        if (settings.cacheEnabled && item.method == "GET") {
+        if (useCache && settings.cacheEnabled && item.method == "GET") {
             val key = item.cacheKey(settings.normalizeXGraphql)
             synchronized(cache) {
                 val hit = cache[key]
@@ -327,10 +330,13 @@ class RelayClient(
         }
 
         var lastError: Exception? = null
-        repeat(minOf(ids.size, 3)) {
+        // Fail over across scripts; with a single script, retry once
+        // on a forced-fresh connection (timeout/stale are retryable).
+        val attempts = if (ids.size == 1) 2 else minOf(ids.size, 3)
+        repeat(attempts) { attempt ->
             val id = nextScript(ids)
             try {
-                return executeOn(id, items)
+                return executeOn(id, items, forceFresh = attempt > 0)
             } catch (e: Exception) {
                 lastError = e
                 LogStore.log("relay", "script ${mask(id)} failed: ${e.message}")
@@ -395,7 +401,11 @@ class RelayClient(
         }
     }
 
-    private suspend fun executeOn(scriptId: String, items: List<RelayItem>): List<RelayResult> =
+    private suspend fun executeOn(
+        scriptId: String,
+        items: List<RelayItem>,
+        forceFresh: Boolean = false,
+    ): List<RelayResult> =
         withContext(Dispatchers.IO) {
             val state = scriptStates.getOrPut(scriptId) { ScriptState(scriptId) }
             state.requests.incrementAndGet()
@@ -416,8 +426,31 @@ class RelayClient(
                 // the POST goes out, whatever the outcome.
                 recordQuota(scriptId, items.size)
                 val startedNs = System.nanoTime()
-                val responseBody = postToAppsScript(scriptId, payload)
-                onRttSample((System.nanoTime() - startedNs) / 1_000_000)
+                val trace = RelayTrace()
+                val responseBody = try {
+                    postToAppsScript(scriptId, payload, trace, forceFresh)
+                } catch (e: Exception) {
+                    LogStore.log(
+                        "relay",
+                        "trace script ${mask(scriptId)} " +
+                            "sni=${trace.sni} ip=${settings.googleIp} " +
+                            "payload=${payload.size}B ${trace.summary()} " +
+                            "FAILED: ${e.message}",
+                    )
+                    throw e
+                }
+                val elapsedMs = (System.nanoTime() - startedNs) / 1_000_000
+                if (elapsedMs > SLOW_RELAY_LOG_MS) {
+                    LogStore.log(
+                        "relay",
+                        "trace script ${mask(scriptId)} " +
+                            "sni=${trace.sni} ip=${settings.googleIp} " +
+                            "payload=${payload.size}B " +
+                            "resp=${responseBody.size}B ${trace.summary()}",
+                    )
+                }
+                state.consecutiveTimeouts.set(0)
+                onRttSample(elapsedMs)
                 StatsStore.onBytes(down = responseBody.size.toLong())
 
                 val json = JSONObject(String(responseBody, Charsets.UTF_8))
@@ -433,6 +466,22 @@ class RelayClient(
             } catch (e: Exception) {
                 state.errors.incrementAndGet()
                 val msg = e.message.orEmpty().lowercase()
+                if (e is SocketTimeoutException || "timeout" in msg ||
+                    "timed out" in msg
+                ) {
+                    // Repeated timeouts: brief blacklist so failover
+                    // prefers other scripts (2 min, not quota's 10).
+                    if (state.consecutiveTimeouts.incrementAndGet() >= 2) {
+                        state.blacklistedUntilMs =
+                            System.currentTimeMillis() + 2 * 60 * 1000
+                        state.consecutiveTimeouts.set(0)
+                        LogStore.log(
+                            "relay",
+                            "script ${mask(scriptId)} blacklisted 2m " +
+                                "(repeated relay timeouts)",
+                        )
+                    }
+                }
                 if ("429" in msg || "quota" in msg || "too many" in msg) {
                     blacklist(state, msg.take(60))
                 }
@@ -510,6 +559,7 @@ class RelayClient(
                     val sni = nextSni()
                     runCatching {
                         val socket = TlsUtil.connectPinned(ip, 443, sni)
+                        socket.soTimeout = RELAY_READ_TIMEOUT_MS
                         offerIdle(
                             PooledConn(
                                 socket, BufferedInputStream(socket.inputStream),
@@ -548,8 +598,10 @@ class RelayClient(
         val it = idlePool.iterator()
         while (it.hasNext()) {
             val conn = it.next()
+            val pinned = settings.selectedSni.trim().lowercase()
             if (now - conn.idleSinceMs > POOL_TTL_MS ||
-                conn.ip != ip || conn.socket.isClosed
+                conn.ip != ip || conn.socket.isClosed ||
+                (pinned.isNotBlank() && conn.sni != pinned)
             ) {
                 runCatching { conn.socket.close() }
                 it.remove()
@@ -576,11 +628,16 @@ class RelayClient(
                 val idx = idlePool.indexOfFirst {
                     it.sni == sni && it.hostKey == hostKey
                 }
-                if (idx >= 0) return idlePool.removeAt(idx) to true
+                if (idx >= 0) {
+                    val conn = idlePool.removeAt(idx)
+                    runCatching { conn.socket.soTimeout = RELAY_READ_TIMEOUT_MS }
+                    return conn to true
+                }
             }
         }
         val ip = settings.googleIp
         val socket = TlsUtil.connectPinned(ip, 443, sni)
+        socket.soTimeout = RELAY_READ_TIMEOUT_MS
         return PooledConn(
             socket, BufferedInputStream(socket.inputStream),
             sni, ip, hostKey, System.currentTimeMillis(),
@@ -636,16 +693,27 @@ class RelayClient(
         method: String,
         head: String,
         payload: ByteArray?,
+        trace: RelayTrace? = null,
+        forceFreshFirst: Boolean = false,
     ): HttpResponse {
         var retried = false
-        var forceFresh = false
+        var forceFresh = forceFreshFirst
+        val stageLabel = if (method == "POST") "POST response"
+            else "redirect GET response"
         while (true) {
+            val borrowStart = System.nanoTime()
             val (conn, wasPooled) = borrow(sni, hostKey, forceFresh)
+            trace?.mark(
+                if (wasPooled) "borrow-pooled" else "connect/TLS",
+                borrowStart,
+            )
+            val exchangeStart = System.nanoTime()
             try {
                 val out = conn.socket.outputStream
                 out.write(head.toByteArray(Charsets.ISO_8859_1))
                 if (payload != null) out.write(payload)
                 out.flush()
+                trace?.mark("$method sent", exchangeStart)
                 val resp = HttpUtil.readResponse(conn.input, method)
                 if (resp == null) {
                     // EOF before any response byte: classic stale
@@ -661,8 +729,26 @@ class RelayClient(
                             if (wasPooled) " (pooled conn)" else " (fresh conn)",
                     )
                 }
+                trace?.mark(
+                    "$stageLabel HTTP ${resp.status} ${resp.body.size}B",
+                    exchangeStart,
+                )
                 release(conn, resp)
                 return resp
+            } catch (e: SocketTimeoutException) {
+                runCatching { conn.socket.close() }
+                val waitedMs = (System.nanoTime() - exchangeStart) / 1_000_000
+                trace?.mark("$stageLabel TIMEOUT", exchangeStart)
+                // Do not retry here: the request reached the server
+                // (script/worker still working). execute() fails over
+                // to the next script / fresh retry, ProxyCore may
+                // fall back to script-direct.
+                throw SocketTimeoutException(
+                    "relay timeout at $stageLabel " +
+                        "(script execution/worker fetch slow) " +
+                        "after ${waitedMs}ms sni=$sni " +
+                        "ip=${settings.googleIp} host=$hostKey",
+                )
             } catch (e: IOException) {
                 runCatching { conn.socket.close() }
                 // Stale pooled conns also fail as reset/SSL errors on
@@ -684,8 +770,17 @@ class RelayClient(
      * POST the envelope to Apps Script over the SNI-fronted tunnel and
      * follow the googleusercontent redirect. Returns the final body.
      */
-    private fun postToAppsScript(scriptId: String, payload: ByteArray): ByteArray {
+    private fun postToAppsScript(
+        scriptId: String,
+        payload: ByteArray,
+        trace: RelayTrace? = null,
+        forceFresh: Boolean = false,
+    ): ByteArray {
+        // Pinned SNI (e.g. www.google.com) is used for BOTH the POST
+        // and the redirect GET: nextSni() returns the pin, and the
+        // same value is threaded through followRedirect below.
         val sni = nextSni()
+        trace?.sni = sni
         val head = buildString {
             append("POST /macros/s/").append(scriptId).append("/exec HTTP/1.1\r\n")
             append("Host: script.google.com\r\n")
@@ -694,21 +789,26 @@ class RelayClient(
             append("Accept: application/json\r\n")
             append("Connection: keep-alive\r\n\r\n")
         }
-        val resp = exchange(sni, SCRIPT_HOST, "POST", head, payload)
+        val resp = exchange(sni, SCRIPT_HOST, "POST", head, payload, trace, forceFresh)
         if (resp.status in 301..308) {
             val location = HttpUtil.headerOf(resp.headers, "location")
                 ?: throw IllegalStateException("redirect without Location")
             // Same fronted SNI, but a DIFFERENT pool host key: the
             // POST connection is never reused cross-host.
-            return followRedirect(location, sni)
+            trace?.mark("redirect HTTP ${resp.status}", System.nanoTime())
+            return followRedirect(location, sni, trace)
         }
         if (resp.status !in 200..299) {
             throw IllegalStateException("Apps Script HTTP ${resp.status}")
         }
-        return resp.body
+        return maybeGunzip(resp)
     }
 
-    private fun followRedirect(location: String, sni: String): ByteArray {
+    private fun followRedirect(
+        location: String,
+        sni: String,
+        trace: RelayTrace? = null,
+    ): ByteArray {
         val uri = URI(location)
         val host = uri.host ?: throw IllegalStateException("bad redirect host")
         val port = if (uri.port > 0) uri.port else 443
@@ -723,7 +823,7 @@ class RelayClient(
             append("\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n")
         }
         val resp = try {
-            exchange(sni, host, "GET", head, payload = null)
+            exchange(sni, host, "GET", head, payload = null, trace = trace)
         } catch (e: Exception) {
             LogStore.log(
                 "relay",
@@ -738,7 +838,22 @@ class RelayClient(
             )
             throw IllegalStateException("redirect target HTTP ${resp.status}")
         }
-        return resp.body
+        return maybeGunzip(resp)
+    }
+
+    /** Apps Script/Google may gzip the envelope JSON even though we
+     *  send no Accept-Encoding; decompress before JSON parsing. */
+    private fun maybeGunzip(resp: HttpResponse): ByteArray {
+        val enc = HttpUtil.headerOf(resp.headers, "content-encoding")
+            ?.lowercase().orEmpty()
+        val gzipped = "gzip" in enc ||
+            (resp.body.size >= 2 &&
+                resp.body[0] == 0x1f.toByte() &&
+                resp.body[1] == 0x8b.toByte())
+        if (!gzipped) return resp.body
+        return runCatching {
+            GZIPInputStream(resp.body.inputStream()).readBytes()
+        }.getOrDefault(resp.body)
     }
 
     /**
@@ -833,8 +948,29 @@ class RelayClient(
         private const val MAX_IDLE_CONNS = 4
         private const val POOL_TTL_MS = 45_000L
         private const val SCRIPT_HOST = "script.google.com"
+        /** Read timeout on relay sockets only (raw pipe unaffected). */
+        const val RELAY_READ_TIMEOUT_MS = 25_000
+        private const val SLOW_RELAY_LOG_MS = 5_000L
         private val secureRandom = SecureRandom()
     }
+}
+
+/** Per-attempt stage timings for relay diagnostics. */
+class RelayTrace {
+    @Volatile var sni: String = ""
+    private val startNs = System.nanoTime()
+    private val stages = mutableListOf<String>()
+
+    @Synchronized
+    fun mark(stage: String, sinceNs: Long) {
+        val stageMs = (System.nanoTime() - sinceNs) / 1_000_000
+        val totalMs = (System.nanoTime() - startNs) / 1_000_000
+        stages += "$stage ${stageMs}ms (+${totalMs}ms)"
+    }
+
+    @Synchronized
+    fun summary(): String =
+        "stages[" + stages.joinToString(" -> ") + "]"
 }
 
 /** Host of [url] lowercased, "" if unparseable (SiteStats ignores ""). */

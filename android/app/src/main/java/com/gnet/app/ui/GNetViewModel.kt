@@ -105,6 +105,32 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
 
     fun exportConfig(): String = settings.value.toJson().toString(2)
 
+    /** Relay self-test results (Settings diagnostics dialog). */
+    private val _relaySelfTest =
+        MutableStateFlow<List<ProbeResult>?>(null)
+    val relaySelfTest: StateFlow<List<ProbeResult>?> = _relaySelfTest
+    private val _relaySelfTesting = MutableStateFlow(false)
+    val relaySelfTesting: StateFlow<Boolean> = _relaySelfTesting
+
+    fun testRelayPaths() {
+        if (_relaySelfTesting.value) return
+        _relaySelfTesting.value = true
+        _relaySelfTest.value = null
+        viewModelScope.launch {
+            val relay = ProxyService.core?.relay
+                ?: RelayClient(settings.value)
+            _relaySelfTest.value = runCatching {
+                Probes.testRelayPaths(settings.value, relay)
+            }.getOrElse {
+                listOf(ProbeResult("self-test", false, 0,
+                    it.message ?: "failed"))
+            }
+            _relaySelfTesting.value = false
+        }
+    }
+
+    fun dismissRelaySelfTest() { _relaySelfTest.value = null }
+
     fun testRelay() = runProbe("Testing relay…") {
         val relay = ProxyService.core?.relay ?: RelayClient(settings.value)
         listOf(Probes.testRelay(settings.value, relay))

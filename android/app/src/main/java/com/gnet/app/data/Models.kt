@@ -51,10 +51,13 @@ data class RemoteOutbound(
     val passwordMasked: String? = null,
     val url: String? = null,
     val uuidMasked: String? = null,
+    /** Original vless link address (display only; URL dials host). */
+    val address: String? = null,
 ) {
     val summary: String
         get() = when (type) {
-            "vless-ws" -> url ?: "vless-ws"
+            "vless-ws" -> (url ?: "vless-ws") +
+                (address?.let { " via $it" } ?: "")
             "direct" -> "Worker fetch"
             else -> buildString {
                 username?.takeIf { it.isNotBlank() }?.let { append(it).append('@') }
@@ -73,6 +76,7 @@ data class RemoteOutbound(
             passwordMasked = o.optString("password").ifBlank { null },
             url = o.optString("url").ifBlank { null },
             uuidMasked = o.optString("uuid").ifBlank { null },
+            address = o.optString("address").ifBlank { null },
         )
     }
 }
@@ -158,6 +162,9 @@ data class GNetSettings(
     val normalizeXGraphql: Boolean = true,
     /** Experimental full tunnel via Worker Durable Objects (no MITM). */
     val tunnelEnabled: Boolean = false,
+    /** On relay failure/timeout via a Worker outbound, retry GET/HEAD
+     *  once as Apps Script direct (script fetches, no Worker). */
+    val relayFallbackScriptDirect: Boolean = true,
 ) {
     /** Display name for a deployment: custom label or "Account NN". */
     fun scriptLabel(id: String, index: Int): String =
@@ -221,6 +228,7 @@ data class GNetSettings(
         put("envelopePadding", envelopePadding)
         put("normalizeXGraphql", normalizeXGraphql)
         put("tunnelEnabled", tunnelEnabled)
+        put("relayFallbackScriptDirect", relayFallbackScriptDirect)
         put("scriptLabels", JSONObject().apply {
             scriptLabels.forEach { (k, v) -> put(k, v) }
         })
@@ -342,6 +350,7 @@ data class GNetSettings(
                 envelopePadding = json.optBoolean("envelopePadding", false),
                 normalizeXGraphql = json.optBoolean("normalizeXGraphql", true),
                 tunnelEnabled = json.optBoolean("tunnelEnabled", false),
+                relayFallbackScriptDirect = json.optBoolean("relayFallbackScriptDirect", true),
                 scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
                     obj.keys().asSequence()
                         .map { it to obj.optString(it) }

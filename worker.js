@@ -119,6 +119,7 @@ const OUTBOUNDS = {
 const MAX_BATCH_ITEMS = 200;
 const MAX_RESPONSE_BYTES = 32 * 1024 * 1024; // Apps Script caps ~50 MB
 const SOCKET_TIMEOUT_MS = 25000;
+const FETCH_TIMEOUT_MS = 20000; // direct fetch + probe ceiling
 const MAX_REDIRECTS = 5;
 const KV_KEY = 'outbounds';
 const KV_CACHE_TTL_MS = 10000; // in-isolate cache; saves KV read quota
@@ -566,6 +567,16 @@ function validateOutboundDef(id, def) {
         return { error: 'host override must be a hostname' };
       }
       clean.host = def.host;
+    }
+    // Original link address (often a CDN anycast IP): display /
+    // fallback only — fetch() dials the URL host for correct SNI.
+    if (def.address !== undefined && def.address !== null &&
+        def.address !== '') {
+      if (typeof def.address !== 'string' ||
+          /[\s/]/.test(def.address) || def.address.length > 255) {
+        return { error: 'address must be a hostname or IP' };
+      }
+      clean.address = def.address;
     }
   }
   return { def: clean };
@@ -1110,13 +1121,31 @@ export class TunnelSession {
 // ── direct ───────────────────────────────────────────────────────────────────
 
 async function viaDirect(norm, ctx) {
-  const resp = await fetch(norm.url.toString(), {
-    method: norm.method,
-    headers: norm.headers,
-    body: norm.bodyBytes || undefined,
-    redirect: norm.follow ? 'follow' : 'manual',
-  });
-  const buf = new Uint8Array(await resp.arrayBuffer());
+  let resp;
+  let buf;
+  try {
+    resp = await fetch(norm.url.toString(), {
+      method: norm.method,
+      headers: norm.headers,
+      body: norm.bodyBytes || undefined,
+      redirect: norm.follow ? 'follow' : 'manual',
+      // Hard ceiling: a hanging target must not stall the whole
+      // Apps Script execution (app read timeout is 25 s).
+      signal: (typeof AbortSignal !== 'undefined' &&
+        AbortSignal.timeout)
+        ? AbortSignal.timeout(FETCH_TIMEOUT_MS) : undefined,
+    });
+    buf = new Uint8Array(await resp.arrayBuffer());
+  } catch (err) {
+    if (err && (err.name === 'TimeoutError' ||
+        err.name === 'AbortError')) {
+      return {
+        e: `direct fetch timed out after ${FETCH_TIMEOUT_MS / 1000}s: ` +
+          norm.url.hostname,
+      };
+    }
+    throw err;
+  }
   if (buf.length > MAX_RESPONSE_BYTES) return { e: 'response too large' };
   const headers = {};
   resp.headers.forEach((value, name) => { headers[name] = value; });
@@ -1527,6 +1556,35 @@ class SocketReader {
 // inside the VLESS stream — Workers has no such primitive in phase 1
 // (phase 2: Durable Object tunnel mode), so they error clearly.
 
+/** True for IPv4/IPv6 literal hostnames (URL.hostname strips []). */
+function isIpLiteral(host) {
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(':');
+}
+
+/**
+ * URL the Worker actually fetches for a vless-ws outbound.
+ * Xray dials the link address (often a CDN anycast IP) with TLS
+ * SNI + WS Host = host param, but fetch() cannot set SNI apart
+ * from the URL host — fetching wss://<IP>/... sends SNI=<IP> and
+ * edges like Vercel cannot route it. So when the stored URL host
+ * is an IP literal and outbound.host is a domain, rewrite the
+ * fetch hostname to that domain (correct SNI + Host). Returns
+ * {url, rewrittenFrom} — rewrittenFrom is the original IP or null.
+ */
+function vlessFetchUrl(outbound) {
+  const url = new URL(outbound.url);
+  if (url.protocol === 'wss:') url.protocol = 'https:';
+  else if (url.protocol === 'ws:') url.protocol = 'http:';
+  const host = typeof outbound.host === 'string' ? outbound.host.trim() : '';
+  let rewrittenFrom = null;
+  if (isIpLiteral(url.hostname) && host && !isIpLiteral(host) &&
+      /^[a-z0-9.-]+$/i.test(host)) {
+    rewrittenFrom = url.hostname.replace(/^\[|\]$/g, '');
+    url.hostname = host;
+  }
+  return { url, rewrittenFrom };
+}
+
 async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
   if (norm.url.protocol === 'https:') {
     return {
@@ -1537,19 +1595,25 @@ async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
   }
   const targetPort = Number(norm.url.port) || 80;
 
-  const wsUrl = new URL(outbound.url);
-  if (wsUrl.protocol === 'wss:') wsUrl.protocol = 'https:';
-  else if (wsUrl.protocol === 'ws:') wsUrl.protocol = 'http:';
+  const { url: wsUrl, rewrittenFrom } = vlessFetchUrl(outbound);
   if (wsUrl.hostname.toLowerCase() === ctx.selfHost) {
     return { e: 'loop guard: vless server is this worker' };
   }
 
   const headers = { Upgrade: 'websocket' };
   if (outbound.host) headers.Host = outbound.host;
-  const resp = await fetch(wsUrl.toString(), { headers });
+  const resp = await fetch(wsUrl.toString(), {
+    headers,
+    signal: (typeof AbortSignal !== 'undefined' &&
+      AbortSignal.timeout)
+      ? AbortSignal.timeout(FETCH_TIMEOUT_MS) : undefined,
+  });
   const ws = resp.webSocket;
   if (!ws) {
-    return { e: `vless-ws: server did not upgrade (HTTP ${resp.status})` };
+    return { e: `vless-ws: server did not upgrade (HTTP ${resp.status})` +
+      (rewrittenFrom
+        ? ` [dialed ${wsUrl.hostname} for SNI instead of link IP ${rewrittenFrom}]`
+        : '') };
   }
   ws.accept();
 
@@ -1590,9 +1654,16 @@ async function viaVlessWs(norm, outbound, ctx, redirectDepth) {
       ? `, ws closed code=${collected.closeCode}` +
         (collected.closeReason ? ` (${collected.closeReason})` : '')
       : collected.timedOut ? ', timed out waiting for response' : '';
+    const hex = [...bytes.slice(0, 16)]
+      .map((b) => b.toString(16).padStart(2, '0')).join(' ');
     return {
       e: `vless-ws: empty response from server (${bytes.length} bytes` +
-         `${closeInfo}) — check uuid/path/host of the outbound`,
+         `${closeInfo}, upgrade HTTP ${resp.status}` +
+         `${hex ? `, first bytes: ${hex}` : ''}) — check ` +
+         'uuid/path/host of the outbound' +
+         (rewrittenFrom
+           ? ` [dialed ${wsUrl.hostname} for SNI instead of link IP ${rewrittenFrom}]`
+           : ''),
     };
   }
   const parsed = parseHttpResponse(bytes.slice(skipped));
@@ -1673,7 +1744,7 @@ function collectWsBytes(ws, isComplete) {
  */
 function buildVlessHeader(uuid, targetHost, targetPort) {
   const uuidBytes = uuidToBytes(uuid);
-  const addr = encodeAddress(targetHost); // {type, bytes}
+  const addr = encodeVlessAddress(targetHost); // {type, bytes}
   const out = new Uint8Array(1 + 16 + 1 + 1 + 2 + 1 + addr.bytes.length);
   let p = 0;
   out[p++] = 0x00;
@@ -1687,20 +1758,40 @@ function buildVlessHeader(uuid, targetHost, targetPort) {
   return out;
 }
 
-function encodeAddress(host) {
+/**
+ * Address encoding differs per protocol — do NOT share the type byte:
+ *   VLESS:  1=IPv4, 2=domain, 3=IPv6
+ *   SOCKS5: 1=IPv4, 3=domain, 4=IPv6   (ATYP, RFC 1928)
+ * Reusing VLESS types for SOCKS sent ATYP=2 for domain targets,
+ * which servers reject by closing during CONNECT.
+ */
+function encodeAddressWith(host, domainType, ipv6Type) {
   const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (v4 && v4.slice(1).every((n) => Number(n) <= 255)) {
     return { type: 0x01, bytes: new Uint8Array(v4.slice(1).map(Number)) };
   }
   if (host.includes(':')) {
-    return { type: 0x03, bytes: ipv6ToBytes(host) };
+    return { type: ipv6Type, bytes: ipv6ToBytes(host) };
   }
   const name = new TextEncoder().encode(host);
   if (name.length > 255) throw new Error('target hostname too long');
   const bytes = new Uint8Array(1 + name.length);
   bytes[0] = name.length;
   bytes.set(name, 1);
-  return { type: 0x02, bytes };
+  return { type: domainType, bytes };
+}
+
+function encodeVlessAddress(host) {
+  return encodeAddressWith(host, 0x02, 0x03);
+}
+
+function encodeSocksAddress(host) {
+  return encodeAddressWith(host, 0x03, 0x04);
+}
+
+/** Back-compat alias: VLESS encoding. */
+function encodeAddress(host) {
+  return encodeVlessAddress(host);
 }
 
 function ipv6ToBytes(host) {
@@ -1761,7 +1852,7 @@ function buildSocks5Auth(username, password) {
 }
 
 function buildSocks5Connect(targetHost, targetPort) {
-  const addr = encodeAddress(targetHost); // same ATYP encoding as VLESS
+  const addr = encodeSocksAddress(targetHost); // SOCKS ATYP 1/3/4
   const out = new Uint8Array(3 + 1 + addr.bytes.length + 2);
   out[0] = 0x05; // VER
   out[1] = 0x01; // CMD = CONNECT
@@ -1839,7 +1930,8 @@ if (typeof module !== 'undefined' && module.exports) {
     buildSocks5Connect, buildHttpRequest, parseHttpResponse, parseHttpHead,
     proxyAuthValue, collectWsBytes,
     decodeChunked, bytesToBase64, base64ToBytes, uuidToBytes, isValidUuid,
-    encodeAddress, resolveOutbound, normalizeItem, vlessResponseHeaderLength,
+    encodeAddress, encodeVlessAddress, encodeSocksAddress, vlessFetchUrl,
+    resolveOutbound, normalizeItem, vlessResponseHeaderLength,
     loadOutbounds, loadOutboundsWithSources, readKvOutbounds,
     clearOutboundsCache, validateOutboundDef, maskOutbound, maskSecret,
     handleApiRequest, dispatchOp, isAdmin, adminKeyFor, handleRequest,

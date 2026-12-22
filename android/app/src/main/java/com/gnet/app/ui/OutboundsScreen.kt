@@ -1013,6 +1013,7 @@ private fun OutboundFormDialog(
     var username by remember { mutableStateOf(existing?.username ?: "") }
     var password by remember { mutableStateOf("") }
     var url by remember { mutableStateOf(existing?.url ?: "") }
+    var address by remember { mutableStateOf(existing?.address ?: "") }
     var uuid by remember { mutableStateOf("") }
     var pasteLink by remember { mutableStateOf("") }
     var linkError by remember { mutableStateOf<String?>(null) }
@@ -1089,6 +1090,7 @@ private fun OutboundFormDialog(
                             parsed.password?.let { password = it }
                             parsed.url?.let { url = it }
                             parsed.uuid?.let { uuid = it }
+                            parsed.address?.let { address = it }
                             if (id.isBlank() || isDuplicate) {
                                 parsed.name?.let { id = slugifyId(it) }
                             }
@@ -1151,6 +1153,18 @@ private fun OutboundFormDialog(
                     modifier = Modifier.fillMaxWidth(),
                         )
                         OutlinedTextField(
+                            address, { address = it },
+                            label = { Text("Link address (optional, display only)") },
+                            singleLine = true, shape = FieldShape,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            host, { host = it },
+                            label = { Text("Host header (optional, from link host/sni)") },
+                            singleLine = true, shape = FieldShape,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
                             uuid, { uuid = it },
                             label = {
                                 Text(
@@ -1202,6 +1216,8 @@ private fun OutboundFormDialog(
                                         .replaceFirst("https://", "wss://")
                                         .replaceFirst("http://", "ws://"),
                                 )
+                                if (host.isNotBlank()) put("host", host.trim())
+                                if (address.isNotBlank()) put("address", address.trim())
                                 if (uuid.isNotBlank()) put("uuid", uuid.trim())
                             }
                         }
@@ -1226,6 +1242,7 @@ private data class ParsedProxyLink(
     val url: String? = null,
     val uuid: String? = null,
     val name: String? = null,
+    val address: String? = null,
 )
 
 private fun slugifyId(name: String): String = name.lowercase()
@@ -1240,9 +1257,11 @@ private fun parseProxyLink(link: String): ParsedProxyLink? {
         val parsed = OutboundApi.parseVlessLink(trimmed) ?: return null
         return ParsedProxyLink(
             type = "vless-ws",
-            url = parsed.first,
-            uuid = parsed.second,
-            name = parsed.third,
+            host = parsed.host,
+            url = parsed.url,
+            uuid = parsed.uuid,
+            name = parsed.name,
+            address = parsed.address,
         )
     }
     return runCatching {

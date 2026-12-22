@@ -6,12 +6,14 @@ import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.Mode
+import com.gnet.app.data.SCRIPT_DIRECT_ID
 import com.gnet.app.data.StatsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -698,10 +700,26 @@ class ProxyCore(
         } catch (e: Exception) {
             StatsStore.onError("$method $host: ${e.message}")
             LogStore.log("proxy", "$method $url failed: ${e.message}")
+            // Rendered HTML error page (never blank/hang): Chrome
+            // shows exactly which stage failed.
+            val msg = (e.message ?: e.javaClass.simpleName)
+                .replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;")
             HttpResponse(
                 502, "Bad Gateway",
-                linkedMapOf("Content-Type" to "text/plain; charset=utf-8"),
-                "G-net error: ${e.message}".toByteArray(),
+                linkedMapOf(
+                    "Content-Type" to "text/html; charset=utf-8",
+                    "Cache-Control" to "no-store",
+                ),
+                ("<!doctype html><html><head><meta charset=utf-8>" +
+                    "<title>Relay error</title></head><body " +
+                    "style='font-family:sans-serif;padding:24px'>" +
+                    "<h2>Relay could not load this page</h2>" +
+                    "<p>$method $host</p><pre style='white-space:" +
+                    "pre-wrap'>$msg</pre><p>Check Relay &rarr; Logs " +
+                    "for the relay trace line, or run Settings " +
+                    "&rarr; Diagnostics &rarr; Test relay.</p>" +
+                    "</body></html>").toByteArray(Charsets.UTF_8),
             )
         }
     }
@@ -721,7 +739,35 @@ class ProxyCore(
             outbound = outbound.inlineJson ?: outbound.id,
             outboundIsInline = outbound.inlineJson != null,
         )
-        val result = runBlocking { relay.fetch(item) }
+        // Overall item deadline: dispatch never blocks indefinitely.
+        // Socket reads are bounded at 25s per exchange; this caps
+        // failover + fallback so Chrome gets a rendered 502 instead
+        // of hanging. Cancellation abandons the await; the batch
+        // may still complete in the background (at-least-once).
+        val result = runBlocking {
+            withTimeout(ITEM_DEADLINE_MS) {
+                try {
+                    relay.fetch(item)
+                } catch (e: Exception) {
+                    val canFallback = settings.relayFallbackScriptDirect &&
+                        (method == "GET" || method == "HEAD") &&
+                        outbound.id != SCRIPT_DIRECT_ID
+                    if (!canFallback) throw e
+                    LogStore.log(
+                        "relay",
+                        "fallback to Apps Script direct for $host " +
+                            "(outbound '${outbound.id}' failed: " +
+                            "${e.message})",
+                    )
+                    relay.fetch(
+                        item.copy(
+                            outbound = SCRIPT_DIRECT_ID,
+                            outboundIsInline = false,
+                        ),
+                    )
+                }
+            }
+        }
         // Diagnostic: did a body actually arrive from script/worker?
         // (LogStore dedupes repeats.) Blank page + body>0 here means
         // local framing/encoding; body=0 means upstream/script.
@@ -979,6 +1025,8 @@ class ProxyCore(
 
     companion object {
         private const val DOT_FAIL_CACHE_MS = 5 * 60_000L
+        /** Overall relay item deadline incl. failover + fallback. */
+        private const val ITEM_DEADLINE_MS = 45_000L
         private const val FRONT_IP_CACHE_MS = 10 * 60_000L
 
         /** Known DoH endpoint suffixes blocked when blockDoh is on. */

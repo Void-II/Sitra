@@ -484,6 +484,8 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
     val fingerprint by vm.caFingerprint.collectAsState()
     val caInstalled by vm.caInstalled.collectAsState()
     val caSelfTest by vm.caSelfTest.collectAsState()
+    val relaySelfTest by vm.relaySelfTest.collectAsState()
+    val relaySelfTesting by vm.relaySelfTesting.collectAsState()
     LaunchedEffect(Unit) { vm.refreshCaInstalled() }
     val clipboard = LocalClipboardManager.current
 
@@ -665,6 +667,16 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         "Costs extra bandwidth on every call.",
                     settings.envelopePadding,
                 ) { v -> vm.update { it.copy(envelopePadding = v) } }
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                SwitchRow(
+                    "Fallback to Apps Script direct",
+                    "If the Worker outbound fails or times out, " +
+                        "retry GET/HEAD once with Apps Script " +
+                        "fetching directly (no Worker).",
+                    settings.relayFallbackScriptDirect,
+                ) { v -> vm.update { it.copy(relayFallbackScriptDirect = v) } }
                 HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
@@ -976,6 +988,38 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     onClick = { showSniEditor = true },
                     shape = PillShape,
                 ) { Text("Edit list", fontWeight = FontWeight.SemiBold) }
+            }
+        }
+        RelayCard {
+            Row(
+                Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Relay self-test",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    Text(
+                        "Fetch example.com over https + http via " +
+                            "the current outbound and via Apps " +
+                            "Script direct. Isolates script vs " +
+                            "Worker vs target.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Button(
+                    onClick = { vm.testRelayPaths() },
+                    enabled = !relaySelfTesting,
+                    shape = PillShape,
+                ) {
+                    Text(
+                        if (relaySelfTesting) "Testing…" else "Test relay",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
         SwitchCard(
@@ -1548,7 +1592,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 Text(
-                    "Relay 0.6.2",
+                    "Relay 0.6.4",
                     style = MaterialTheme.typography.bodyLarge,
                     fontWeight = FontWeight.SemiBold,
                 )
@@ -1619,6 +1663,35 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         Spacer(Modifier.height(16.dp))
     }
 
+    relaySelfTest?.let { results ->
+        AlertDialog(
+            onDismissRequest = { vm.dismissRelaySelfTest() },
+            title = { Text("Relay self-test") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    results.forEach { r ->
+                        Text(
+                            "${if (r.ok) "✓" else "✗"} ${r.target} — " +
+                                "${r.latencyMs}ms",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            r.detail,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { vm.dismissRelaySelfTest() }) {
+                    Text("Close")
+                }
+            },
+        )
+    }
     if (showSniEditor) {
         SniEditorDialog(
             vm = vm,

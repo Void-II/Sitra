@@ -23,7 +23,7 @@ const sandbox = {
   console,
   TextEncoder, TextDecoder, URL, Set, Map, Promise, Uint8Array, ArrayBuffer,
   ReadableStream, WritableStream,
-  btoa, atob, setTimeout, clearTimeout,
+  btoa, atob, setTimeout, clearTimeout, AbortSignal,
   fetch: async () => { throw new Error('fetch not stubbed in this test'); },
   Response: class {
     constructor(body, init) { this.body = body; this.status = init?.status ?? 200; }
@@ -88,9 +88,9 @@ test('SOCKS5 greeting / auth / connect bytes', () => {
   assert.equal(hex(h.buildSocks5Auth('user', 'pass')),
     '01' + '04' + Buffer.from('user').toString('hex') +
     '04' + Buffer.from('pass').toString('hex'));
-  // CONNECT example.com:443
+  // CONNECT example.com:443 (SOCKS ATYP domain = 0x03, not VLESS 0x02)
   assert.equal(hex(h.buildSocks5Connect('example.com', 443)),
-    '050100' + '02' + '0b' + Buffer.from('example.com').toString('hex') + '01bb');
+    '050100' + '03' + '0b' + Buffer.from('example.com').toString('hex') + '01bb');
   // CONNECT 10.0.0.1:1080
   assert.equal(hex(h.buildSocks5Connect('10.0.0.1', 1080)),
     '050100' + '01' + '0a000001' + '0438');
@@ -720,4 +720,91 @@ test('TunnelSession: read chunk cap, connect failure, idle expiry', async () => 
   } finally {
     setConnect(null);
   }
+});
+
+test('direct fetch timeout returns clear error + signal passed', async () => {
+  let sawSignal = false;
+  setFetch(async (url, init) => {
+    sawSignal = !!init.signal;
+    const err = new Error('The operation timed out');
+    err.name = 'TimeoutError';
+    throw err;
+  });
+  try {
+    const ctx = {
+      env: {}, selfHost: 'worker.example',
+      outbounds: { direct: { type: 'direct' } }, allowInline: false,
+    };
+    const r = await h.processOne(
+      { u: 'https://slow.example/', m: 'GET', o: 'direct' }, ctx);
+    assert.equal(sawSignal, true);
+    assert.match(r.e, /direct fetch timed out after 20s: slow\.example/);
+  } finally {
+    setFetch(async () => { throw new Error('fetch not stubbed in this test'); });
+  }
+});
+
+test('SOCKS5 CONNECT ATYP: domain=3, IPv4=1, IPv6=4 (not VLESS types)', () => {
+  // Domain target: VER CMD RSV ATYP=3 len name port
+  assert.equal(hex(h.buildSocks5Connect('example.com', 80)),
+    '050100' + '03' + '0b' + Buffer.from('example.com').toString('hex') + '0050');
+  assert.equal(hex(h.buildSocks5Connect('1.2.3.4', 443)),
+    '050100' + '01' + '01020304' + '01bb');
+  assert.equal(hex(h.buildSocks5Connect('2001:db8::1', 8080)),
+    '050100' + '04' + '20010db8000000000000000000000001' + '1f90');
+  assert.equal(h.encodeSocksAddress('example.com').type, 0x03);
+  assert.equal(h.encodeSocksAddress('2001:db8::1').type, 0x04);
+});
+
+test('VLESS address types stay domain=2, IPv6=3', () => {
+  assert.equal(h.encodeVlessAddress('example.com').type, 0x02);
+  assert.equal(h.encodeVlessAddress('2001:db8::1').type, 0x03);
+  assert.equal(h.encodeVlessAddress('1.2.3.4').type, 0x01);
+  const hdr = h.buildVlessHeader(
+    '00000000-0000-4000-8000-000000000001', 'example.com', 80);
+  assert.equal(hdr[21], 0x02);
+});
+
+test('vlessFetchUrl: IP url + domain host rewrites to domain for SNI', () => {
+  const r = h.vlessFetchUrl({
+    url: 'wss://203.0.113.7:443/ws/abc/cf-direct',
+    host: 'edge.example.app',
+  });
+  assert.equal(r.url.toString(), 'https://edge.example.app/ws/abc/cf-direct');
+  assert.equal(r.rewrittenFrom, '203.0.113.7');
+  // IPv6 literal too
+  const r6 = h.vlessFetchUrl({
+    url: 'wss://[2001:db8::1]/ws', host: 'edge.example.app',
+  });
+  assert.equal(r6.url.hostname, 'edge.example.app');
+  assert.equal(r6.rewrittenFrom, '2001:db8::1');
+});
+
+test('vlessFetchUrl: domain url unchanged, IP without host unchanged', () => {
+  const d = h.vlessFetchUrl({
+    url: 'wss://edge.example.app/ws', host: 'edge.example.app',
+  });
+  assert.equal(d.url.toString(), 'https://edge.example.app/ws');
+  assert.equal(d.rewrittenFrom, null);
+  const ip = h.vlessFetchUrl({ url: 'wss://203.0.113.7/ws' });
+  assert.equal(ip.url.hostname, '203.0.113.7');
+  assert.equal(ip.rewrittenFrom, null);
+  const ipHost = h.vlessFetchUrl({
+    url: 'wss://203.0.113.7/ws', host: '198.51.100.9',
+  });
+  assert.equal(ipHost.url.hostname, '203.0.113.7');
+  assert.equal(ipHost.rewrittenFrom, null);
+});
+
+test('validateOutboundDef keeps vless address (display only)', () => {
+  const v = h.validateOutboundDef('ro', {
+    type: 'vless-ws',
+    url: 'wss://edge.example.app/ws/abc',
+    uuid: '12345678-1234-4000-8000-123456789abc',
+    host: 'edge.example.app',
+    address: '203.0.113.7',
+  });
+  assert.equal(v.error, undefined);
+  assert.equal(v.def.address, '203.0.113.7');
+  assert.equal(v.def.url, 'wss://edge.example.app/ws/abc');
 });

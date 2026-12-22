@@ -597,3 +597,53 @@ therealaleph (mhrv-rs, MIT). G-net is an independent implementation.
 - Settings → Certificate authority gains **Test MITM**: mints a leaf
   through the production path and PKIX-validates the chain locally.
 - App-only update; no Worker/Code.gs redeploy needed.
+
+## v0.6.3 (relay timeout, stage traces, fallback, self-test)
+
+- **Stage traces:** relay failures and slow (>5 s) successes log a
+  trace line: script, SNI used (pinned SNI such as www.google.com is
+  used for both POST and redirect GET; pool entries with a different
+  SNI are pruned), googleIp, payload/response sizes, and per-stage
+  timings (connect/TLS or borrow-pooled -> POST sent -> POST response
+  -> redirect -> redirect GET response). Timeout errors name the
+  stage, e.g. "relay timeout at POST response (script
+  execution/worker fetch slow) after 25012ms".
+- **Timeouts + failover:** relay socket read timeout is 25 s (relay
+  sockets only; raw pipe unaffected). Failover across script IDs;
+  a single script retries once on a forced-fresh connection;
+  repeated timeouts blacklist a script for 2 minutes. Overall item
+  deadline 45 s including fallback, after which Chrome gets a
+  rendered HTML 502 naming the failing stage (never blank/hang).
+- **Worker direct-fetch timeout:** `AbortSignal.timeout(20s)` on the
+  direct outbound (covers probe); timeouts return
+  `direct fetch timed out after 20s: <host>`. **Redeploy worker.js**
+  (paste over, keep secrets/bindings) for this part.
+- **Script-direct fallback** (Settings -> Traffic shaping, default
+  on): if a GET/HEAD via a Worker outbound fails/times out, retry
+  once with Apps Script fetching directly (`d:1`).
+- **Relay self-test** (Settings -> Diagnostics -> Test relay):
+  fetches example.com over https + http via the current outbound and
+  via Apps Script direct, bypassing MITM/cache; dialog + log report
+  per-path status/bytes/ms/stage error plus SNI + googleIp.
+- Envelope responses with `Content-Encoding: gzip` are decompressed
+  before JSON parsing.
+- **SOCKS5 ATYP bug fixed:** `buildSocks5Connect` reused the VLESS
+  address encoder (domain=2, IPv6=3); SOCKS5 ATYP is domain=3,
+  IPv6=4, so domain targets were rejected by the server closing
+  during CONNECT. Separate `encodeSocksAddress`/`encodeVlessAddress`
+  with byte-exact unit tests. **Worker redeploy required.**
+- **VLESS link import:** dials the link address, stores host/sni
+  params as the WS Host header override (editable in the form);
+  empty-response errors now include upgrade status + first response
+  bytes hex. Re-import existing vless links to pick up address/host.
+
+## v0.6.4 (VLESS SNI correction)
+Worker `fetch()` cannot set TLS SNI separately from the URL host, so
+vless-ws outbounds whose link address is a CDN anycast IP (host/sni =
+domain, e.g. Vercel) must dial the **domain**, not the IP — fetching
+`wss://<IP>/...` sends SNI=<IP> and the edge cannot route it. App
+import now stores `url=wss://<host><path>` and keeps the link address
+in a display-only `address` field. The Worker also rewrites an
+IP-literal URL hostname to `outbound.host` at fetch time, so
+already-imported IP-form outbounds work without re-import. Redeploy
+worker.js + rebuild app; re-import optional.
