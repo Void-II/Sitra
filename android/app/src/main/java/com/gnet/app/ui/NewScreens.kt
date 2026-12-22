@@ -27,7 +27,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -291,74 +290,6 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
     }
 }
 
-/** Downloader tab shell (feature lands in v0.8). */
-@Composable
-fun DownloaderScreen() {
-    var url by remember { mutableStateOf("") }
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        PageHeader(
-            "Downloader",
-            "Download large files the relay cannot carry in one response.",
-        )
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    IconCircle(Icons.Outlined.Download)
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "New download",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        SmallChip("Coming in v0.8")
-                    }
-                    InfoButton(
-                        "Downloader",
-                        "How it will work:\n1. Chunked range " +
-                            "downloads through the relay: the app " +
-                            "requests byte ranges, so huge files " +
-                            "arrive in pieces the relay can carry, " +
-                            "with resume.\n2. GitHub Actions + " +
-                            "Drive pipeline for sources that block " +
-                            "the relay or lack Range support: an " +
-                            "Action downloads the file, encrypts and " +
-                            "splits it, uploads the parts to Drive, " +
-                            "and G-net acts as the download manager " +
-                            "that fetches, verifies, decrypts and " +
-                            "reassembles them.",
-                    )
-                }
-                OutlinedTextField(
-                    url, { url = it },
-                    label = { Text("File URL") },
-                    placeholder = { Text("https://example.com/file.zip") },
-                    singleLine = true,
-                    shape = NewFieldShape,
-                    enabled = false,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                Button(
-                    onClick = {},
-                    enabled = false,
-                    shape = PillShape,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) { Text("Download (v0.8)", fontWeight = FontWeight.SemiBold) }
-            }
-        }
-        EmptyState("No downloads yet")
-        Spacer(Modifier.height(16.dp))
-    }
-}
-
 /** Telegram tab shell (TDLib client lands after v0.8). */
 @Composable
 fun TelegramScreen() {
@@ -432,7 +363,7 @@ fun AboutScreen(settings: GNetSettings) {
             ) {
                 GNetLogo(Modifier.size(72.dp))
                 Text(
-                    "G-net 0.7.2",
+                    "G-net 0.7.3",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
@@ -466,7 +397,7 @@ fun AboutScreen(settings: GNetSettings) {
                     "under VPN, then Setup, then Deployments. Save " +
                     "and install the CA under Setup, then CA " +
                     "Certificate.\n\n" +
-                    "Codes below are as of this app version (0.7.2).",
+                    "Codes below are as of this app version (0.7.3).",
             )
         }
         SectionLabel("Related codes")

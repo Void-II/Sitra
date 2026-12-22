@@ -206,7 +206,7 @@ fun GNetRoot(vm: GNetViewModel) {
                     Tab.VPN -> VpnScreen(vm, settings, stats) {
                         tab = Tab.SETTINGS
                     }
-                    Tab.DOWNLOADER -> DownloaderScreen()
+                    Tab.DOWNLOADER -> DownloaderScreen(settings)
                     Tab.TELEGRAM -> TelegramScreen()
                     Tab.SETTINGS -> SettingsScreen(vm, settings)
                     Tab.ABOUT -> AboutScreen(settings)

@@ -153,7 +153,7 @@ fun OutboundsScreen(
                             } else {
                                 "direct Worker API"
                             }) +
-                            ". Set the admin key in Settings to " +
+                            ". Set the admin key below to " +
                             "manage outbounds. KV is eventually " +
                             "consistent — changes may take ~a minute " +
                             "to apply everywhere. Choose an outbound " +
@@ -281,6 +281,81 @@ fun OutboundsScreen(
                 }
             }
         }
+        // Outbound management.
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel(
+                "Outbound management (Cloudflare KV)",
+                Modifier.weight(1f),
+            )
+            InfoButton(
+                "Outbound management",
+                "No Worker? Leave WORKER_URL empty in Code.gs — " +
+                    "Apps Script then fetches directly (Google " +
+                    "egress, no outbounds/proxy/VLESS). The built-in " +
+                    "Apps Script direct outbound does the same per " +
+                    "route even with a Worker configured: no Worker " +
+                    "hop, Google egress. Outbound management still " +
+                    "needs the Worker. Direct fronting mode (VPN " +
+                    "tab) also works without a Worker for Google " +
+                    "domains.",
+            )
+        }
+        RelayCard {
+            Column(
+                Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                SwitchRow(
+                    "Manage via Apps Script",
+                    "Preferred: admin ops ride the relay envelope " +
+                        "(workers.dev may be filtered). Off = direct HTTPS " +
+                        "to the Worker URL.",
+                    settings.manageViaScript,
+                ) { v -> vm.update { it.copy(manageViaScript = v) } }
+                var workerUrl by remember(settings.workerUrl) {
+                    mutableStateOf(settings.workerUrl)
+                }
+                var adminKey by remember(settings.adminKey) {
+                    mutableStateOf(settings.adminKey)
+                }
+                OutlinedTextField(
+                    workerUrl, { workerUrl = it },
+                    label = { Text("Worker URL (direct path)") },
+                    placeholder = { Text("https://gnet.example.workers.dev") },
+                    singleLine = true, shape = FieldShape,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        adminKey, { adminKey = it },
+                        label = { Text("Admin key") },
+                        singleLine = true, shape = FieldShape,
+                        visualTransformation =
+                            PasswordVisualTransformation(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Admin key",
+                        "Separate from the relay auth key. Stored " +
+                            "encrypted on-device.",
+                    )
+                }
+                Button(
+                    shape = PillShape,
+                    onClick = {
+                        vm.update {
+                            it.copy(
+                                workerUrl = workerUrl.trim(),
+                                adminKey = adminKey.trim(),
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text("Save management settings") }
+            }
+        }
+
+
         // Saved outbounds: built-in Apps Script direct pinned on top,
         // then the Cloudflare KV routes.
         SectionLabel("Saved outbounds")

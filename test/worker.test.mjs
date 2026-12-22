@@ -1001,3 +1001,46 @@ test('tls-js: ECDSA cert chain + CertificateVerify', async (t) => {
   assert.match(new TextDecoder().decode(body), /ec ok/);
   sock.destroy();
 });
+
+test('range forwarding: Range header kept, 206 + Content-Range preserved', async () => {
+  // Downloader path A relies on this end to end.
+  const norm = h.normalizeItem(
+    { u: 'https://example.com/big.zip',
+      h: { Range: 'bytes=4194304-8388607',
+           'Accept-Encoding': 'identity' } },
+    new URL('https://example.com/big.zip'));
+  assert.equal(norm.headers.Range, 'bytes=4194304-8388607');
+
+  let sawRange = null;
+  setFetch(async (url, init) => {
+    sawRange = init.headers.Range;
+    const body = new Uint8Array([1, 2, 3, 4]);
+    return {
+      status: 206,
+      headers: {
+        forEach: (fn) => {
+          fn('bytes 4194304-4194307/10485760', 'content-range');
+          fn('4', 'content-length');
+          fn('bytes', 'accept-ranges');
+        },
+        getSetCookie: () => [],
+      },
+      arrayBuffer: async () => body.buffer,
+    };
+  });
+  try {
+    const ctx = {
+      env: {}, selfHost: 'worker.example',
+      outbounds: { direct: { type: 'direct' } }, allowInline: false,
+    };
+    const r = await h.processOne(
+      { u: 'https://example.com/big.zip', m: 'GET', o: 'direct',
+        h: { Range: 'bytes=4194304-8388607' } }, ctx);
+    assert.equal(sawRange, 'bytes=4194304-8388607');
+    assert.equal(r.s, 206);
+    assert.equal(r.h['content-range'], 'bytes 4194304-4194307/10485760');
+    assert.equal(Buffer.from(r.b, 'base64').length, 4);
+  } finally {
+    setFetch(async () => { throw new Error('fetch not stubbed in this test'); });
+  }
+});

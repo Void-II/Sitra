@@ -16,7 +16,7 @@ and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-R
 > The Android app is native Kotlin (per-user random CA, Material UI).
 
 
-> **v0.7.2 (app only, no backend redeploy):** compile fixes for v0.7.1
+> **v0.7.3 (app only, no backend redeploy):** compile fixes for v0.7.1
 > (literal newlines in strings, bogus matchParentSize import, material3
 > 1.3 *Fixed* color roles removed).
 >
@@ -670,3 +670,73 @@ in a display-only `address` field. The Worker also rewrites an
 IP-literal URL hostname to `outbound.host` at fetch time, so
 already-imported IP-form outbounds work without re-import. Redeploy
 worker.js + rebuild app; re-import optional.
+
+## v0.8.0 Downloader
+
+Two paths, both in the Downloader tab. Downloads run in a foreground
+service (dataSync) with progress notification; job state is persisted,
+so pause/resume survives restarts. Finished files are copied to the
+Downloads folder (Android 10+) and can also be exported via the system
+file picker.
+
+### Path A — chunked range downloads through the relay (no setup)
+
+Paste a URL, tap **Relay ranges**. The app probes with
+`Range: bytes=0-0`, then fetches chunks (default 4 MB, adjustable
+1–16 MB, up to 4 parallel) through the normal relay envelope using the
+selected outbound. Each chunk costs ~1 Apps Script item + ~1
+Cloudflare request against the daily quotas (a 1 GB file at 4 MB
+chunks ≈ 256 of each). Per-chunk retry/backoff and a persisted chunk
+bitmap give resume. Requirements/limits:
+
+- The origin must support Range (206). If it does not, small files
+  (≤24 MB) fall back to a single relay response; larger ones need
+  path B.
+- Use a **Worker outbound**. Apps Script direct (`d:1`) goes through
+  UrlFetchApp, which may drop the Range header — the probe detects
+  this and the job fails with a hint instead of corrupting the file.
+- Optional SHA-256 field is verified on completion.
+
+### Path B — GitHub Actions → encrypt/split → Google Drive
+
+For sources that block the relay or lack Range support. A workflow in
+your own repo downloads the file, optionally encrypts it
+(AES-256-GCM, PBKDF2-HMAC-SHA256 200k, per-part nonce/AAD — format
+`gnet-download-v1`), splits it (default 100 MB parts), uploads parts
+to Drive, and publishes `manifest.json` as a workflow artifact. The
+app polls the run, downloads the parts (directly, or via relay ranges
+if enabled), verifies checksums, decrypts and reassembles.
+
+Setup (one time):
+
+1. Create a **private** GitHub repo for downloads. Copy
+   `.github/workflows/gnet-download.yml` and `scripts/` from this
+   package into it.
+2. Google Cloud: create a service account, download its JSON key,
+   enable the Drive API. Create a Drive folder and share it with the
+   service account's email (Editor). Note the folder id (from its URL).
+3. Repo secrets (Settings → Secrets and variables → Actions):
+   `GDRIVE_SA_JSON` = the service-account key JSON;
+   `GNET_DOWNLOAD_PASSPHRASE` = your encryption passphrase.
+4. Create a **fine-grained personal access token** scoped to that
+   repo only, with **Actions: read and write** (Metadata read is
+   implied). In the app: Downloader → Pipeline settings → repo
+   (`owner/repo`), token, Drive folder id, and the same passphrase.
+   The token/passphrase are stored encrypted on the phone
+   (AndroidKeyStore) and are never part of config export.
+
+Honest caveats:
+
+- Using GitHub Actions as a download proxy is outside GitHub's
+  intended use; keep the repo private and volumes modest — a ban
+  would kill this path. Runner limits apply (~14 GB disk, 6 h job).
+- Drive parts are owned by the service account; the app does not
+  delete them after assembly (clean the folder manually, or the
+  parts accumulate against the service account's storage).
+- The app talks to api.github.com and drive.google.com directly for
+  this path; if those are filtered on your network, enable "Fetch
+  parts via relay" for the parts (dispatch/polling still needs
+  api.github.com).
+- Manifest artifacts expire after 7 days; fetch parts before then
+  (the app stores part ids once the manifest is read, so only the
+  first fetch is time-sensitive).
