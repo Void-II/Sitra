@@ -2,6 +2,7 @@ package com.gnet.app.core
 
 import android.os.Build
 import com.gnet.app.ca.CaManager
+import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.Mode
@@ -36,6 +37,9 @@ import javax.net.ssl.SSLSocket
 class ProxyCore(
     private val caManager: CaManager,
     @Volatile var settings: GNetSettings,
+    /** Persist settings the core itself changed (learned MITM bypass).
+     *  Wired by ProxyService to SettingsStore; null in tests/preview. */
+    private val onSettingsChanged: ((GNetSettings) -> Unit)? = null,
 ) {
     val relay = RelayClient(settings)
 
@@ -47,6 +51,83 @@ class ProxyCore(
     fun updateSettings(new: GNetSettings) {
         settings = new
         relay.settings = new
+    }
+
+    // Learned-bypass session state (log-once guards, CA-trust cache).
+    private val bypassLogged =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // Passthrough log-once guard (per host, per session).
+    private val passthroughLogged =
+        java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    // DoH-block log throttle: host -> last log time (<=1/min/host).
+    private val dohLogAtMs =
+        java.util.concurrent.ConcurrentHashMap<String, Long>()
+    // Resolved front IPs for non-Google fronting groups:
+    // frontSni -> (resolvedAtMs, ip), 10-minute TTL.
+    private val frontIpCache =
+        java.util.concurrent.ConcurrentHashMap<String, Pair<Long, String>>()
+
+    private fun logDohBlocked(host: String, where: String) {
+        val now = System.currentTimeMillis()
+        val last = dohLogAtMs[host.lowercase()] ?: 0L
+        if (now - last < 60_000) return
+        dohLogAtMs[host.lowercase()] = now
+        LogStore.log(
+            "doh",
+            "blocked DoH $host ($where); DNS falls back to TUN resolver",
+        )
+    }
+    @Volatile private var caInstalledCache: Pair<Long, Boolean>? = null
+    @Volatile private var caGuidanceLogged = false
+
+    /** CA trust check, cached 60s (AndroidCAStore scan isn't free and
+     *  rejections can arrive in bursts). */
+    private fun caInstalled(): Boolean {
+        val now = System.currentTimeMillis()
+        caInstalledCache?.let { (at, value) ->
+            if (now - at < 60_000) return value
+        }
+        val value = runCatching { caManager.isCaInstalled() }
+            .getOrDefault(false)
+        caInstalledCache = now to value
+        return value
+    }
+
+    /**
+     * Learn [host] as MITM-bypass: the client rejected our CA while the
+     * CA *is* installed, so this app pins certs / ignores user CAs and
+     * every retry would die the same way. Persisted (exact host only,
+     * FIFO-capped); future TLS raw-pipes. If the CA is NOT installed we
+     * learn nothing — rejection is expected until the user installs it.
+     */
+    @Synchronized
+    private fun learnMitmBypass(host: String) {
+        val h = host.lowercase()
+        if (h in settings.mitmBypassHosts) return
+        if (!caInstalled()) {
+            if (!caGuidanceLogged) {
+                caGuidanceLogged = true
+                LogStore.log(
+                    "mitm",
+                    "CA not installed yet, so HTTPS interception can't " +
+                        "work — install it in Settings → Certificate " +
+                        "authority. Not learning bypasses until then.",
+                )
+            }
+            return
+        }
+        val updated = (settings.mitmBypassHosts + h)
+            .takeLast(GNetSettings.MAX_MITM_BYPASS_HOSTS)
+            .toCollection(LinkedHashSet())
+        val new = settings.copy(mitmBypassHosts = updated)
+        settings = new
+        relay.settings = new
+        runCatching { onSettingsChanged?.invoke(new) }
+        LogStore.log(
+            "mitm",
+            "learned MITM bypass for $h (app rejects user CA); " +
+                "future connections raw-pipe",
+        )
     }
 
     @Synchronized
@@ -112,6 +193,16 @@ class ProxyCore(
             val hostPort = request.target
             val host = hostPort.substringBefore(':')
             val port = hostPort.substringAfter(':', "443").toIntOrNull() ?: 443
+            // Dispatch order: passthrough first (raw-piped inside
+            // handleTlsStream), then DoH block — refused before the
+            // 200 so the client falls back to system DNS immediately.
+            if (!settings.isPassthrough(host) &&
+                settings.blockDoh && isDohHost(host)
+            ) {
+                logDohBlocked(host, "CONNECT")
+                HttpUtil.writeSimple(out, 403, "G-net: DoH blocked")
+                return
+            }
             out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
             out.flush()
             handleTlsStream(client, input, host, port)
@@ -122,6 +213,13 @@ class ProxyCore(
         val uri = runCatching { URI(request.target) }.getOrNull()
         if (uri == null || uri.host == null) {
             HttpUtil.writeSimple(out, 400, "G-net: expected absolute-form URL or CONNECT")
+            return
+        }
+        if (!settings.isPassthrough(uri.host) &&
+            settings.blockDoh && isDohHost(uri.host)
+        ) {
+            logDohBlocked(uri.host, "plain HTTP")
+            HttpUtil.writeSimple(out, 403, "G-net: DoH blocked")
             return
         }
         val response = dispatchHttp(
@@ -176,7 +274,23 @@ class ProxyCore(
             out.write(byteArrayOf(5, 7, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush()
             return
         }
+        // Passthrough first, then DoH block — only matchable here when
+        // the SOCKS target is a domain; IP targets (TUN) are matched
+        // by SNI inside handleTlsStream instead.
+        val passthrough = settings.isPassthrough(host)
+        if (!passthrough && settings.blockDoh && isDohHost(host)) {
+            logDohBlocked(host, "SOCKS")
+            // Reply 2 = connection not allowed by ruleset.
+            out.write(byteArrayOf(5, 2, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush()
+            return
+        }
         out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, 0, 0)); out.flush()
+        if (passthrough) {
+            // Never sniff/MITM/relay: raw-pipe whatever protocol this
+            // is (TLS, HTTP, other) to the resolved host:port.
+            pipeRawTls(client, input, host, port, passthrough = true)
+            return
+        }
 
         // Sniff the first bytes: TLS ClientHello -> MITM path (SNI gives the
         // real domain even when SOCKS target was an IP, e.g. from TUN);
@@ -224,7 +338,21 @@ class ProxyCore(
     private fun handleTlsStream(
         client: Socket, input: BufferedInputStream, host: String, port: Int,
     ) {
-        // Non-HTTP TLS must never be MITM'd: Google push (mtalk, port
+        // 1) Passthrough first: user-listed hosts are never MITM'd or
+        // relayed — raw-pipe the client's own TLS to the resolved
+        // host:port (upstream SOCKS still takes precedence).
+        if (settings.isPassthrough(host)) {
+            pipeRawTls(client, input, host, port, passthrough = true)
+            return
+        }
+        // 2) DoH block: refuse fast so browsers/apps fall back to the
+        // TUN/system resolver instead of resolving around the relay.
+        // (Before googlePipe: dns.google is a Google host.)
+        if (settings.blockDoh && isDohHost(host)) {
+            logDohBlocked(host, "TLS")
+            return // close: client falls back to system DNS
+        }
+        // 3) Non-HTTP TLS must never be MITM'd: Google push (mtalk, port
         // 5228) is a long-lived binary protocol — terminating it with a
         // leaf cert and parsing HTTP breaks it. Same for any TLS on a
         // non-443 port. Raw-pipe the client's own TLS instead.
@@ -233,10 +361,22 @@ class ProxyCore(
         // domains only produces CERTIFICATE_UNKNOWN alerts — and their
         // SNI passes DPI directly, so piping to the pinned Google IP
         // just works.
+        // youtubeViaRelay: YouTube hosts skip googlePipe and take the
+        // MITM path (restricted-mode / relayed playback); other
+        // Google hosts keep piping.
+        val youtubeRelayed = settings.youtubeViaRelay && isYoutubeHost(host)
         if (port != 443 || isGooglePushHost(host) ||
-            (settings.googlePipe && isGoogleHost(host))
+            (settings.googlePipe && isGoogleHost(host) && !youtubeRelayed)
         ) {
             pipeRawTls(client, input, host, port)
+            return
+        }
+        // 4) Learned bypass: this exact host rejected our (installed) CA
+        // before — app pinning / no user-CA trust. Raw-pipe its own TLS
+        // to the resolved host instead of killing every retry.
+        if (host.lowercase() in settings.mitmBypassHosts) {
+            if (settings.tunnelEnabled && tunnelPipe(client, input, host, port)) return
+            pipeRawTls(client, input, host, port, learnedBypass = true)
             return
         }
         val ssl: SSLSocket = try {
@@ -282,6 +422,7 @@ class ProxyCore(
                     "client rejected CA for $host (CA not trusted by " +
                         "this app/browser — check Settings CA status)",
                 )
+                learnMitmBypass(host)
             } else {
                 val short = msg.replace(Regex("\\s+"), " ").take(160)
                 LogStore.log("mitm", "TLS terminate failed for $host: $short")
@@ -337,11 +478,23 @@ class ProxyCore(
             h == "talk.google.com" || h.endsWith(".talk.google.com")
     }
 
-    /** Google-owned host (suffix match on a dot boundary). */
-    private fun isGoogleHost(host: String): Boolean {
+    /** Suffix match on a dot boundary against [suffixes]. */
+    private fun hostMatchesAny(host: String, suffixes: List<String>): Boolean {
         val h = host.lowercase()
-        return GOOGLE_SUFFIXES.any { h == it || h.endsWith(".$it") }
+        return suffixes.any { h == it || h.endsWith(".$it") }
     }
+
+    /** Google-owned host (suffix match on a dot boundary). */
+    private fun isGoogleHost(host: String): Boolean =
+        hostMatchesAny(host, GOOGLE_SUFFIXES)
+
+    /** Known DNS-over-HTTPS endpoint host. */
+    private fun isDohHost(host: String): Boolean =
+        hostMatchesAny(host, DOH_SUFFIXES)
+
+    /** YouTube host (for youtubeViaRelay). */
+    private fun isYoutubeHost(host: String): Boolean =
+        hostMatchesAny(host, YOUTUBE_SUFFIXES)
 
     /** RFC1918 / link-local IPv4 literal (e.g. TUN gateway 10.8.0.1). */
     private fun isPrivateIp(host: String): Boolean {
@@ -373,12 +526,37 @@ class ProxyCore(
      *  - Google hosts: googleIp:port, then resolved host:port.
      *  - other private-IP targets: fail fast instead of hanging.
      */
+    // DoT (853) fast-fail cache: many ISPs block 853 outright; after
+    // one full candidate failure, refuse instantly for 5 minutes so
+    // Android Private DNS falls back to UDP DNS without ~12s stalls.
+    @Volatile private var dotFailedAtMs = 0L
+    @Volatile private var dotLogAtMs = 0L
+
     private fun pipeRawTls(
         client: Socket, input: BufferedInputStream, host: String, port: Int,
+        learnedBypass: Boolean = false,
+        passthrough: Boolean = false,
     ) {
+        if (!passthrough && port == 853 && settings.upstreamSocks.isBlank()) {
+            val sinceFail = System.currentTimeMillis() - dotFailedAtMs
+            if (dotFailedAtMs != 0L && sinceFail < DOT_FAIL_CACHE_MS) {
+                if (System.currentTimeMillis() - dotLogAtMs > 60_000) {
+                    dotLogAtMs = System.currentTimeMillis()
+                    LogStore.log(
+                        "raw",
+                        "DoT blocked on this network — failing fast, " +
+                            "DNS falls back (retry in " +
+                            "${(DOT_FAIL_CACHE_MS - sinceFail) / 1000}s)",
+                    )
+                }
+                return // close client: Private DNS falls back fast
+            }
+        }
         // Private-IP targets are almost always TUN-gateway leaks; there
         // is nothing reachable there. Fail fast (DoT is redirected).
-        if (isPrivateIp(host) && port != 853) {
+        // Passthrough is exempt: the user listed the host explicitly
+        // (e.g. a LAN device), so pipe to it as asked.
+        if (!passthrough && isPrivateIp(host) && port != 853) {
             LogStore.log(
                 "raw",
                 "TLS pipe $host:$port refused: private IP target " +
@@ -401,6 +579,9 @@ class ProxyCore(
                 .getOrNull()
         } else {
             val candidates: List<Pair<String, Int>> = when {
+                // Passthrough: resolved host:port only — no pinned
+                // Google IP, no push/DoT candidate rewriting.
+                passthrough -> listOf(host to port)
                 isGooglePushHost(host) -> listOf(
                     settings.googleIp to 5228,
                     settings.googleIp to 443,
@@ -416,7 +597,11 @@ class ProxyCore(
                 )
                 else -> listOf(host to port)
             }.distinct()
-            val timeoutMs = if (candidates.size > 1) 6_000 else 15_000
+            val timeoutMs = when {
+                port == 853 -> 3_000
+                candidates.size > 1 -> 6_000
+                else -> 15_000
+            }
             var connected: Socket? = null
             for ((dest, destPort) in candidates) {
                 try {
@@ -437,6 +622,9 @@ class ProxyCore(
             connected
         }
         if (remote == null) {
+            if (!passthrough && port == 853 && settings.upstreamSocks.isBlank()) {
+                dotFailedAtMs = System.currentTimeMillis()
+            }
             val hint = if (isGooglePushHost(host)) {
                 " — push unreachable directly; it needs an upstream " +
                     "SOCKS5/VLESS tunnel (phase 2)"
@@ -445,7 +633,23 @@ class ProxyCore(
             StatsStore.onError("TLS pipe $host:$port failed")
             return
         }
-        LogStore.log("raw", "TLS pipe (no MITM) $host:$port via $via")
+        if (port == 853) dotFailedAtMs = 0L
+        if (passthrough) {
+            // Once per host per session; retries stay silent.
+            if (passthroughLogged.add(host.lowercase())) {
+                LogStore.log("raw", "pipe (passthrough) $host:$port via $via")
+            }
+        } else if (learnedBypass) {
+            // Once per host per session; retries stay silent.
+            if (bypassLogged.add(host.lowercase())) {
+                LogStore.log(
+                    "raw",
+                    "TLS pipe (learned bypass) $host:$port via $via",
+                )
+            }
+        } else {
+            LogStore.log("raw", "TLS pipe (no MITM) $host:$port via $via")
+        }
         pipeBothWays(client, remote, clientInput = input)
     }
 
@@ -455,7 +659,7 @@ class ProxyCore(
         val group = settings.frontingGroupFor(host)
         val upstream: Socket = if (group != null) {
             TlsUtil.connectPinned(
-                group.frontIp ?: settings.googleIp, 443, group.frontSni,
+                resolveFrontIp(group), 443, group.frontSni,
             )
         } else {
             TlsUtil.connectHost(host, port)
@@ -472,6 +676,40 @@ class ProxyCore(
 
     // ── Dispatch ─────────────────────────────────────────────────────────
 
+    /**
+     * Answer a CORS preflight locally (204, echoed allow headers)
+     * instead of spending a relay round-trip on it. Returns null when
+     * this is not a preflight or the setting is off. Note: no
+     * Access-Control-Allow-Credentials — credentialed preflights will
+     * still fail in the browser; uncredentialed ones (the common
+     * relay case) pass.
+     */
+    private fun corsPreflightResponse(
+        method: String,
+        headers: Map<String, String>,
+    ): HttpResponse? {
+        if (!settings.corsPreflightLocal) return null
+        if (!method.equals("OPTIONS", ignoreCase = true)) return null
+        val origin = HttpUtil.headerOf(headers, "origin") ?: return null
+        val requestMethod =
+            HttpUtil.headerOf(headers, "access-control-request-method")
+                ?: return null
+        val responseHeaders = linkedMapOf(
+            "Access-Control-Allow-Origin" to origin,
+            "Access-Control-Allow-Methods" to requestMethod.ifBlank { "*" },
+            "Access-Control-Max-Age" to "86400",
+            "Vary" to "Origin, Access-Control-Request-Method, " +
+                "Access-Control-Request-Headers",
+            // writeResponse re-derives Content-Length from the empty
+            // body; kept explicit for shape clarity.
+            "Content-Length" to "0",
+        )
+        HttpUtil.headerOf(headers, "access-control-request-headers")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { responseHeaders["Access-Control-Allow-Headers"] = it }
+        return HttpResponse(204, "No Content", responseHeaders, ByteArray(0))
+    }
+
     /** Route one plaintext HTTP request by mode / fronting group. */
     private fun dispatchHttp(
         method: String,
@@ -480,10 +718,14 @@ class ProxyCore(
         headers: LinkedHashMap<String, String>,
         body: ByteArray,
     ): HttpResponse {
-        val group = settings.frontingGroupFor(host)
+        corsPreflightResponse(method, headers)?.let { return it }
+        // youtubeViaRelay must be literal: skip the Google fronting
+        // group so YouTube really goes through MITM+relay.
+        val group = if (settings.youtubeViaRelay && isYoutubeHost(host)) null
+            else settings.frontingGroupFor(host)
         return try {
             when {
-                group != null -> frontedFetch(method, url, host, headers, body, group.frontSni, group.frontIp)
+                group != null -> frontedFetch(method, url, host, headers, body, group)
                 settings.mode == Mode.DIRECT -> directFetch(method, url, host, headers, body)
                 else -> relayFetch(method, url, host, headers, body)
             }.also {
@@ -522,15 +764,54 @@ class ProxyCore(
         )
     }
 
+    /**
+     * IP to dial for a fronting [group]: the pinned frontIp if set;
+     * else the configured Google IP for the Google group (its front
+     * SNI is a Google host, and DNS may be poisoned); else resolve
+     * the front SNI (cached 10 min) — dialing the Google IP for a
+     * Fastly/Vercel/CloudFront front would land on the wrong edge.
+     */
+    private fun resolveFrontIp(group: FrontingGroup): String {
+        group.frontIp?.takeIf { it.isNotBlank() }?.let { return it }
+        if (isGoogleHost(group.frontSni)) return settings.googleIp
+        val now = System.currentTimeMillis()
+        frontIpCache[group.frontSni.lowercase()]?.let { (at, ip) ->
+            if (now - at < FRONT_IP_CACHE_MS) return ip
+        }
+        val addresses = runCatching {
+            InetAddress.getAllByName(group.frontSni).toList()
+        }.getOrElse {
+            throw IllegalStateException(
+                "fronting ${group.name}: cannot resolve front SNI " +
+                    "${group.frontSni}: ${it.message}",
+            )
+        }
+        // Prefer IPv4 (TUN/relay paths are v4-oriented).
+        val chosen = addresses.firstOrNull { it.address.size == 4 }
+            ?: addresses.firstOrNull()
+            ?: throw IllegalStateException(
+                "fronting ${group.name}: no addresses for ${group.frontSni}",
+            )
+        val ip = chosen.hostAddress
+            ?: throw IllegalStateException(
+                "fronting ${group.name}: no IP for ${group.frontSni}",
+            )
+        frontIpCache[group.frontSni.lowercase()] = now to ip
+        LogStore.log(
+            "front", "${group.name}: front ${group.frontSni} -> $ip",
+        )
+        return ip
+    }
+
     /** SNI-rewrite tunnel: TLS to front IP with front SNI, real Host inside. */
     private fun frontedFetch(
         method: String, url: String, host: String,
         headers: Map<String, String>, body: ByteArray,
-        frontSni: String, frontIp: String?,
+        group: FrontingGroup,
     ): HttpResponse {
         val uri = URI(url)
         val path = (uri.rawPath.ifBlank { "/" }) + (uri.rawQuery?.let { "?$it" } ?: "")
-        TlsUtil.connectPinned(frontIp ?: settings.googleIp, 443, frontSni).use { socket ->
+        TlsUtil.connectPinned(resolveFrontIp(group), 443, group.frontSni).use { socket ->
             return httpOverSocket(socket, method, path, host, headers, body)
         }
     }
@@ -575,9 +856,30 @@ class ProxyCore(
 
     // ── Raw TCP ──────────────────────────────────────────────────────────
 
+    private val tunnelClient by lazy {
+        TunnelClient(
+            send = { item -> relay.sendEnvelopeItem(item) },
+            logger = { LogStore.log("tunnel", it) },
+        )
+    }
+
+    /** Pipe via DO tunnel; false = tunnel failed, caller falls back. */
+    private fun tunnelPipe(
+        client: Socket, input: BufferedInputStream, host: String, port: Int,
+    ): Boolean = try {
+        val conn = tunnelClient.open(host, port)
+        LogStore.log("tunnel", "TCP $host:$port via DO tunnel")
+        pipeBothWays(client, conn.asSocket(), clientInput = input)
+        true
+    } catch (e: Exception) {
+        LogStore.log("tunnel", "tunnel to $host:$port failed (${e.message}); falling back")
+        false
+    }
+
     private fun handleRawTcp(
         client: Socket, input: BufferedInputStream, host: String, port: Int,
     ) {
+        if (settings.tunnelEnabled && tunnelPipe(client, input, host, port)) return
         val upstreamSpec = settings.upstreamSocks.trim()
         val remote: Socket = if (upstreamSpec.isNotEmpty()) {
             val (uh, up) = parseHostPort(upstreamSpec, 1080)
@@ -701,6 +1003,25 @@ class ProxyCore(
     }
 
     companion object {
+        private const val DOT_FAIL_CACHE_MS = 5 * 60_000L
+        private const val FRONT_IP_CACHE_MS = 10 * 60_000L
+
+        /** Known DoH endpoint suffixes blocked when blockDoh is on. */
+        private val DOH_SUFFIXES = listOf(
+            "dns.google", "dns.google.com", "cloudflare-dns.com",
+            "mozilla.cloudflare-dns.com", "chrome.cloudflare-dns.com",
+            "dns.quad9.net", "dns.adguard-dns.com", "doh.opendns.com",
+            "dns.nextdns.io", "doh.dns.sb", "dns.alidns.com", "doh.pub",
+            "dns.twnic.tw", "family.cloudflare-dns.com",
+            "security.cloudflare-dns.com", "one.one.one.one",
+        )
+
+        /** YouTube suffixes rerouted to MITM when youtubeViaRelay. */
+        private val YOUTUBE_SUFFIXES = listOf(
+            "youtube.com", "youtu.be", "ytimg.com",
+            "googlevideo.com", "youtube-nocookie.com",
+        )
+
         /** Google-owned suffixes piped without MITM (googlePipe). */
         private val GOOGLE_SUFFIXES = listOf(
             "google.com", "googleapis.com", "gstatic.com",

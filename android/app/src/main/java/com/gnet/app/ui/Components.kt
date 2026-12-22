@@ -2,6 +2,8 @@ package com.gnet.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
@@ -24,20 +26,25 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,6 +60,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.gnet.app.data.GNetSettings
+import com.gnet.app.data.QuotaStore
+import com.gnet.app.data.SiteStats
+import kotlinx.coroutines.delay
 
 val CardShape = RoundedCornerShape(24.dp)
 val PillShape = RoundedCornerShape(percent = 50)
@@ -362,6 +373,305 @@ fun LatencyChip(ok: Boolean, ms: Long?, modifier: Modifier = Modifier) {
                 maxLines = 1,
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
             )
+        }
+    }
+}
+
+
+// ── Quota (P4) + site stats (P9) ─────────────────────────────────────────
+
+/** Amber used for the 80–95% quota band (primary → amber → error). */
+val QuotaAmber = Color(0xFFF59E0B)
+
+@Composable
+private fun quotaBarColor(fraction: Float): Color {
+    val target = when {
+        fraction >= 0.95f -> MaterialTheme.colorScheme.error
+        fraction >= 0.80f -> QuotaAmber
+        else -> MaterialTheme.colorScheme.primary
+    }
+    val animated by animateColorAsState(
+        targetValue = target,
+        animationSpec = tween(durationMillis = 400),
+        label = "quotaBarColor",
+    )
+    return animated
+}
+
+/** One animated quota bar + "items / quota · pct · calls" line. */
+@Composable
+private fun QuotaBarRow(
+    label: String,
+    items: Long,
+    quota: Long,
+    calls: Long,
+    bold: Boolean = false,
+) {
+    val fraction = if (quota > 0) {
+        (items.toFloat() / quota.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+    val animated by animateFloatAsState(
+        targetValue = fraction,
+        animationSpec = tween(durationMillis = 600),
+        label = "quotaFraction",
+    )
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                label,
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = if (bold) FontWeight.Bold
+                else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                "${(fraction * 100).toInt()}%",
+                style = MaterialTheme.typography.bodyMedium,
+                fontWeight = FontWeight.Bold,
+                color = quotaBarColor(fraction),
+                maxLines = 1,
+            )
+        }
+        LinearProgressIndicator(
+            progress = { animated },
+            modifier = Modifier.fillMaxWidth().height(8.dp)
+                .clip(PillShape),
+            color = quotaBarColor(fraction),
+            trackColor = MaterialTheme.colorScheme.surface,
+        )
+        Text(
+            "%,d / %,d items · %,d calls".format(items, quota, calls),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Per-account Apps Script quota usage for today (items vs
+ * [GNetSettings.quotaPerDay]), total row, and reset countdown.
+ * Reads [QuotaStore] on composition and re-reads every 30 s.
+ */
+@Composable
+fun QuotaCard(settings: GNetSettings, modifier: Modifier = Modifier) {
+    var tick by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            tick++
+        }
+    }
+    val entries = remember(
+        tick, settings.scriptIds, settings.quotaPerDay,
+    ) {
+        runCatching { QuotaStore.snapshot() }.getOrDefault(emptyList())
+    }
+    val resetMs = remember(tick) {
+        runCatching { QuotaStore.resetCountdownMs() }.getOrDefault(0L)
+    }
+    val quota = settings.quotaPerDay.toLong().coerceAtLeast(1)
+    RelayCard(modifier) {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            if (settings.scriptIds.isEmpty()) {
+                Text(
+                    "No accounts yet — add a deployment in the Script " +
+                        "tab to track its daily quota.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            var totalItems = 0L
+            var totalCalls = 0L
+            settings.scriptIds.forEachIndexed { index, id ->
+                val entry = entries.firstOrNull { it.scriptId == id }
+                val items = entry?.items?.toLong() ?: 0L
+                val calls = entry?.calls?.toLong() ?: 0L
+                totalItems += items
+                totalCalls += calls
+                AnimatedAppear(
+                    delayMillis = (index * 40).coerceAtMost(240),
+                ) {
+                    QuotaBarRow(
+                        label = settings.scriptLabel(id, index),
+                        items = items, quota = quota, calls = calls,
+                    )
+                }
+            }
+            // Entries for ids no longer in settings still count in
+            // the total (they burned quota today).
+            entries.filter { it.scriptId !in settings.scriptIds }
+                .forEach {
+                    totalItems += it.items.toLong()
+                    totalCalls += it.calls.toLong()
+                }
+            if (settings.scriptIds.isNotEmpty()) {
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
+                QuotaBarRow(
+                    label = "Total (${settings.scriptIds.size} " +
+                        (if (settings.scriptIds.size == 1) {
+                            "account)"
+                        } else {
+                            "accounts)"
+                        }),
+                    items = totalItems,
+                    quota = quota * settings.scriptIds.size,
+                    calls = totalCalls,
+                    bold = true,
+                )
+            }
+            val hours = (resetMs / 3_600_000).coerceAtLeast(0)
+            val minutes = ((resetMs % 3_600_000) / 60_000)
+                .coerceAtLeast(0)
+            Text(
+                "Resets in ${hours}h ${minutes}m (midnight Pacific)",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+/**
+ * Collapsible "Top sites today" card (Logs tab): host, requests,
+ * bytes, cache-hit %. Reads [SiteStats] on composition, re-reads
+ * every 30 s while composed.
+ */
+@Composable
+fun TopSitesCard(modifier: Modifier = Modifier) {
+    var expanded by remember { mutableStateOf(false) }
+    var tick by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000)
+            tick++
+        }
+    }
+    val sites = remember(tick) {
+        runCatching { SiteStats.snapshot() }.getOrDefault(emptyList())
+            .sortedByDescending { it.requests.toLong() }
+            .take(10)
+    }
+    RelayCard(modifier) {
+        Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .clickable(role = Role.Button) { expanded = !expanded },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Top sites today",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        if (sites.isEmpty()) {
+                            "Per-host requests, bytes and cache hits."
+                        } else {
+                            "${sites.size} host(s) · tap to " +
+                                (if (expanded) "collapse" else "expand")
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Crossfade(
+                    targetState = expanded,
+                    animationSpec = tween(durationMillis = 200),
+                    label = "topSitesChevron",
+                ) { open ->
+                    Icon(
+                        if (open) Icons.Outlined.KeyboardArrowUp
+                        else Icons.Outlined.KeyboardArrowDown,
+                        contentDescription = if (open) {
+                            "Collapse top sites"
+                        } else {
+                            "Expand top sites"
+                        },
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            AnimatedVisibility(
+                visible = expanded,
+                enter = fadeIn(tween(durationMillis = 250)) +
+                    expandVertically(tween(durationMillis = 250)),
+                exit = fadeOut(tween(durationMillis = 180)) +
+                    shrinkVertically(tween(durationMillis = 180)),
+            ) {
+                Column(
+                    Modifier.padding(top = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (sites.isEmpty()) {
+                        Text(
+                            "No site traffic recorded yet today — " +
+                                "connect and browse, then check back.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    sites.forEachIndexed { index, site ->
+                        val hits = site.cacheHits.toLong()
+                        val misses = site.cacheMisses.toLong()
+                        val cachePct = if (hits + misses > 0) {
+                            (hits * 100 / (hits + misses)).toInt()
+                        } else 0
+                        AnimatedAppear(
+                            delayMillis = (index * 30).coerceAtMost(210),
+                        ) {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "${index + 1}. ${site.host}",
+                                    style = MaterialTheme.typography
+                                        .bodyMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    "%,d req · %s · cache %d%%".format(
+                                        site.requests.toLong(),
+                                        formatBytes(site.bytes.toLong()),
+                                        cachePct,
+                                    ),
+                                    style = MaterialTheme.typography
+                                        .bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

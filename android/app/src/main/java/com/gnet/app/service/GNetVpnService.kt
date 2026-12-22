@@ -8,7 +8,12 @@ import com.gnet.app.core.ProxyCore
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.SettingsStore
 import com.gnet.app.data.StatsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -44,8 +49,22 @@ class GNetVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var tunOut: FileOutputStream? = null
     private val writeLock = Any()
-    private var socksPort = 8086
+    @Volatile private var socksPort = 8086
+    // Traffic-shaping toggles, kept live from SettingsStore so flipping
+    // them in the UI applies without restarting the VPN.
+    @Volatile private var blockQuic = true
+    @Volatile private var blockStun = true
+    private var settingsScope: CoroutineScope? = null
     private val random = SecureRandom()
+
+    // UDP drop counters + throttled (<=1/min each) summary logs.
+    private val quicDropped = java.util.concurrent.atomic.AtomicLong(0)
+    private val stunDropped = java.util.concurrent.atomic.AtomicLong(0)
+    private val dropLogLock = Any()
+    private var quicLogAtMs = 0L
+    private var quicLoggedCount = 0L
+    private var stunLogAtMs = 0L
+    private var stunLoggedCount = 0L
 
     private class TcpFlow(
         val srcIp: ByteArray, val srcPort: Int,
@@ -79,8 +98,23 @@ class GNetVpnService : VpnService() {
     }
 
     private fun startVpn() {
-        socksPort = runBlocking {
-            SettingsStore(applicationContext).settings.first().socksPort
+        val store = SettingsStore(applicationContext)
+        runBlocking {
+            val s = store.settings.first()
+            socksPort = s.socksPort
+            blockQuic = s.blockQuic
+            blockStun = s.blockStun
+        }
+        // Live-update toggles (and socksPort for new flows) while running.
+        settingsScope?.cancel()
+        settingsScope = CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scope ->
+            scope.launch {
+                store.settings.collect { s ->
+                    socksPort = s.socksPort
+                    blockQuic = s.blockQuic
+                    blockStun = s.blockStun
+                }
+            }
         }
         val builder = Builder()
             .setSession("G-net")
@@ -105,6 +139,8 @@ class GNetVpnService : VpnService() {
 
     private fun stopVpn() {
         running = false
+        settingsScope?.cancel()
+        settingsScope = null
         tcpFlows.values.forEach { closeFlow(it) }
         tcpFlows.clear()
         udpFlows.values.forEach { runCatching { it.socket.close() } }
@@ -310,6 +346,22 @@ class GNetVpnService : VpnService() {
         if (dgram.size < 8) return
         val srcPort = u16(dgram, 0)
         val dstPort = u16(dgram, 2)
+        // DNS (UDP/53) is handled first and never dropped: it is the
+        // fallback path the QUIC/STUN/DoH blocks rely on.
+        if (dstPort != 53) {
+            // QUIC: drop UDP/443 so apps fall back to TCP/443 (which
+            // the proxy core can MITM/relay) immediately.
+            if (blockQuic && dstPort == 443) {
+                noteUdpDrop(quic = true)
+                return
+            }
+            // STUN/TURN: drop so WebRTC falls back to TCP TURN /
+            // relayed paths instead of leaking direct UDP.
+            if (blockStun && dstPort in STUN_PORTS) {
+                noteUdpDrop(quic = false)
+                return
+            }
+        }
         val payload = dgram.copyOfRange(8, dgram.size)
         val key = flowKey(srcIp, srcPort, dstIp, dstPort)
 
@@ -348,6 +400,32 @@ class GNetVpnService : VpnService() {
                     payload, payload.size,
                     InetAddress.getByName(dstHost), dstPort,
                 ),
+            )
+        }
+    }
+
+    /** Count a dropped UDP packet; summary-log at most once a minute. */
+    private fun noteUdpDrop(quic: Boolean) {
+        val total = (if (quic) quicDropped else stunDropped).incrementAndGet()
+        val now = System.currentTimeMillis()
+        synchronized(dropLogLock) {
+            val lastAt = if (quic) quicLogAtMs else stunLogAtMs
+            if (now - lastAt < 60_000) return
+            val lastCount = if (quic) quicLoggedCount else stunLoggedCount
+            if (quic) {
+                quicLogAtMs = now; quicLoggedCount = total
+            } else {
+                stunLogAtMs = now; stunLoggedCount = total
+            }
+            LogStore.log(
+                "vpn",
+                if (quic) {
+                    "dropped ${total - lastCount} QUIC (UDP/443) packets " +
+                        "($total total); apps fall back to TCP/443"
+                } else {
+                    "dropped ${total - lastCount} STUN/TURN UDP packets " +
+                        "($total total); WebRTC falls back to TCP"
+                },
             )
         }
     }
@@ -498,6 +576,8 @@ class GNetVpnService : VpnService() {
         private const val MTU = 1500
         private const val VPN_ADDR = "10.8.0.2"
         private const val VPN_DNS = "10.8.0.1"
+        /** STUN/TURN UDP ports dropped when blockStun is on. */
+        private val STUN_PORTS = setOf(3478, 5349, 19302, 19305)
         const val ACTION_START = "com.gnet.app.VPN_START"
         const val ACTION_STOP = "com.gnet.app.VPN_STOP"
         private val FIN_MARKER = ByteArray(0)

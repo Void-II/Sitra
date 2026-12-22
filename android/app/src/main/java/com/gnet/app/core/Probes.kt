@@ -1,5 +1,6 @@
 package com.gnet.app.core
 
+import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import kotlinx.coroutines.Dispatchers
@@ -7,22 +8,38 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
 import java.io.BufferedInputStream
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.concurrent.atomic.AtomicInteger
 
 data class ProbeResult(val target: String, val ok: Boolean, val latencyMs: Long, val detail: String)
 
 /** Diagnostics: SNI pool test, Google frontend IP scan, relay test. */
 object Probes {
 
-    /** Known Google frontend IPs probed by scan-ips (latency-ranked). */
-    val GOOGLE_IPS = listOf(
-        "216.239.38.120", "216.239.36.120", "216.239.34.120", "216.239.32.120",
-        "142.250.72.14", "142.250.72.46", "142.250.185.78", "142.251.40.14",
-        "172.217.14.206", "172.217.16.206", "172.217.22.14", "216.58.212.14",
-        "216.58.214.14", "74.125.24.101", "74.125.24.102", "74.125.24.113",
-        "74.125.24.138", "173.194.123.101", "173.194.123.102", "173.194.123.113",
-        "173.194.123.138", "64.233.165.101", "64.233.165.102", "64.233.165.113",
-        "64.233.165.138", "108.177.14.101", "108.177.14.102", "108.177.14.113",
+    /**
+     * Known Google frontend IPs probed by scan-ips (latency-ranked).
+     * These are long-lived anycast/unicast frontend addresses that
+     * answer TLS for Google SNIs; any of them can serve as the pinned
+     * [GNetSettings.googleIp]. The list is a starting set, not a
+     * guarantee — scan results decide what works on this network.
+     */
+    val GOOGLE_FRONTEND_IPS = listOf(
+        "216.239.32.120", "216.239.34.120", "216.239.36.120",
+        "216.239.38.120",
+        "142.250.72.14", "142.250.78.14", "142.250.80.14",
+        "142.250.184.14", "142.250.185.14", "142.250.186.14",
+        "142.250.187.14", "142.250.188.14", "142.250.189.14",
+        "142.250.190.14", "142.250.191.14",
+        "172.217.14.206", "172.217.16.206", "172.217.22.206",
+        "64.233.165.100", "64.233.165.113", "64.233.165.138",
+        "74.125.24.100", "74.125.130.100",
+        "173.194.219.100", "209.85.233.100",
+        "216.58.212.14", "216.58.214.14", "142.251.40.14",
     )
+
+    /** Back-compat alias for [GOOGLE_FRONTEND_IPS]. */
+    val GOOGLE_IPS: List<String> get() = GOOGLE_FRONTEND_IPS
 
     /** TLS-handshake probe: does [sni] pass DPI to [ip]? */
     fun probeSni(ip: String, sni: String): ProbeResult {
@@ -45,6 +62,61 @@ object Probes {
         }
     }
 
+    /**
+     * TLS-handshake-only probe of [ip]:443 presenting SNI [sni]
+     * (certificate verified against [sni]). Faster than [probeSni] —
+     * no HTTP request — and exactly what a fronting group needs:
+     * does this edge accept this SNI? Target is [ip].
+     */
+    fun probeIp(ip: String, sni: String): ProbeResult {
+        val start = System.currentTimeMillis()
+        return try {
+            TlsUtil.connectPinned(ip, 443, sni, timeoutMs = 8_000).use {
+                ProbeResult(
+                    ip, true, System.currentTimeMillis() - start,
+                    "TLS ok · SNI $sni",
+                )
+            }
+        } catch (e: Exception) {
+            ProbeResult(
+                ip, false, System.currentTimeMillis() - start,
+                e.message ?: "failed",
+            )
+        }
+    }
+
+    /** Resolve [host] via the system resolver, preferring IPv4.
+     *  Blocking — call on Dispatchers.IO. Null on failure. Note: on a
+     *  poisoned resolver this can return a wrong/filtered address. */
+    fun resolveHost(host: String): String? = runCatching {
+        val all = InetAddress.getAllByName(host.trim())
+        (all.firstOrNull { it is Inet4Address } ?: all.firstOrNull())
+            ?.hostAddress
+    }.getOrNull()
+
+    /** Auto-detect a Google frontend IP from www.google.com DNS. */
+    fun autoDetectGoogleIp(): String? = resolveHost("www.google.com")
+
+    /**
+     * Test a fronting group: TLS handshake to its pinned front IP
+     * (or a fresh DNS resolution of the front SNI when unpinned)
+     * presenting SNI = frontSni. Target is the group name; detail
+     * carries the IP actually probed.
+     */
+    fun testFrontingGroup(group: FrontingGroup): ProbeResult {
+        val ip = group.frontIp?.takeIf { it.isNotBlank() }
+            ?: resolveHost(group.frontSni)
+            ?: return ProbeResult(
+                group.name, false, 0,
+                "could not resolve ${group.frontSni}",
+            )
+        val r = probeIp(ip, group.frontSni)
+        return r.copy(
+            target = group.name,
+            detail = "$ip · ${r.detail}",
+        )
+    }
+
     suspend fun testSniPool(settings: GNetSettings): List<ProbeResult> =
         withContext(Dispatchers.IO) {
             settings.sniPool.map { sni -> async { probeSni(settings.googleIp, sni) } }
@@ -59,19 +131,48 @@ object Probes {
                 }
         }
 
-    /** Probe every known Google frontend IP with the first SNI, rank by latency. */
-    suspend fun scanGoogleIps(settings: GNetSettings): List<ProbeResult> =
-        withContext(Dispatchers.IO) {
-            val sni = settings.sniPool.firstOrNull() ?: "www.google.com"
-            GOOGLE_IPS.map { ip -> async { probeSni(ip, sni).copy(target = ip) } }
-                .awaitAll()
-                .sortedWith(compareBy({ !it.ok }, { it.latencyMs }))
-                .also { results ->
-                    results.take(5).forEach {
-                        LogStore.log("scan-ips", "${it.target}: ${it.latencyMs}ms ${it.detail}")
-                    }
+    /**
+     * Probe every known Google frontend IP with [sni] in parallel
+     * (TLS handshake only), ranked ok-first by latency.
+     * [onProgress] is called from IO threads as probes finish.
+     */
+    suspend fun scanGoogleIps(
+        sni: String,
+        onProgress: ((done: Int, total: Int) -> Unit)? = null,
+    ): List<ProbeResult> = withContext(Dispatchers.IO) {
+        val done = AtomicInteger(0)
+        GOOGLE_FRONTEND_IPS.map { ip ->
+            async {
+                probeIp(ip, sni).also {
+                    onProgress?.invoke(
+                        done.incrementAndGet(), GOOGLE_FRONTEND_IPS.size,
+                    )
                 }
-        }
+            }
+        }.awaitAll()
+            .sortedWith(compareBy({ !it.ok }, { it.latencyMs }))
+            .also { results ->
+                results.take(5).forEach {
+                    LogStore.log(
+                        "scan-ips",
+                        "${it.target}: " +
+                            if (it.ok) "${it.latencyMs}ms ${it.detail}"
+                            else "FAIL (${it.detail})",
+                    )
+                }
+            }
+    }
+
+    /** Scan using the first SNI from the configured pool. */
+    suspend fun scanGoogleIps(
+        settings: GNetSettings,
+        onProgress: ((done: Int, total: Int) -> Unit)? = null,
+    ): List<ProbeResult> = scanGoogleIps(
+        settings.selectedSni.ifBlank {
+            settings.sniPool.firstOrNull() ?: "www.google.com"
+        },
+        onProgress,
+    )
 
     /** End-to-end relay test through Apps Script -> Worker -> outbound. */
     suspend fun testRelay(settings: GNetSettings, relay: RelayClient): ProbeResult {

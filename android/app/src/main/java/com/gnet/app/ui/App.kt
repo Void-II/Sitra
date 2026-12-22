@@ -918,6 +918,10 @@ private fun VpnScreen(
             }
         }
 
+        // Daily quota (P4).
+        SectionLabel("Daily quota")
+        QuotaCard(settings)
+
         Spacer(Modifier.height(16.dp))
     }
 

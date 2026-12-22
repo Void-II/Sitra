@@ -58,8 +58,29 @@ class ProxyService : Service() {
             try {
                 val ca = CaManager(applicationContext)
                 ca.ensureCa()
-                val newCore = ProxyCore(ca, settings)
+                val newCore = ProxyCore(ca, settings) { changed ->
+                    // Core-learned settings (MITM bypass hosts): merge
+                    // into the latest stored settings so a concurrent
+                    // UI edit isn't clobbered, then persist.
+                    scope.launch {
+                        runCatching {
+                            val store = SettingsStore(applicationContext)
+                            val latest = store.settings.first()
+                            store.save(
+                                latest.copy(
+                                    mitmBypassHosts = changed.mitmBypassHosts,
+                                ),
+                            )
+                        }.onFailure {
+                            LogStore.log(
+                                "service",
+                                "saving learned bypass failed: ${it.message}",
+                            )
+                        }
+                    }
+                }
                 newCore.start()
+                newCore.relay.prewarm()
                 core = newCore
                 StatsStore.setRunning(true)
                 if (settings.vpnMode) {
@@ -76,6 +97,9 @@ class ProxyService : Service() {
 
     private fun stopCore() {
         GNetVpnService.stop(applicationContext)
+        core?.relay?.closeIdlePool()
+        com.gnet.app.data.QuotaStore.flush()
+        com.gnet.app.data.SiteStats.flush()
         core?.stop()
         core = null
         StatsStore.setRunning(false)

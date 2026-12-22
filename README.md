@@ -10,9 +10,10 @@ Inspired by [MasterHttpRelayVPN](https://github.com/masterking32/MasterHttpRelay
 and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-RUST)
 (MIT). G-net code is written fresh; the relay pattern is theirs.
 
-> Phase 1 (this folder): `Code.gs` + `worker.js` + logo + tests.
-> The Android app (native Kotlin, per-user random CA, Material UI) is phase 2,
-> along with tunnel mode. See [Phase 2 plan](#phase-2-plan).
+> Backend (this folder): `Code.gs` + `worker.js` + `wrangler.toml` +
+> logo + tests. Tunnel mode (raw TCP via Durable Objects) shipped in
+> v0.6.0 — see [Tunnel mode](#tunnel-mode-v060-raw-tcp-via-durable-objects).
+> The Android app is native Kotlin (per-user random CA, Material UI).
 
 ## Architecture
 
@@ -59,6 +60,33 @@ Order matters: Worker first (the script needs its URL), then Apps Script,
 then the client.
 
 ### 1. Cloudflare Worker
+
+**Tunnel mode requires wrangler.** Dashboard paste-deploy still works
+for phase-1 relay traffic, but it cannot create the Durable Object
+binding, so tunnel items return
+`tunnel not configured: deploy with wrangler (DO binding TUNNEL)` until
+the Worker is deployed from this folder with the included
+`wrangler.toml`:
+
+```sh
+npm install -g wrangler
+wrangler login
+wrangler kv namespace create OUTBOUNDS_KV  # paste the printed id into wrangler.toml
+wrangler secret put AUTH_KEY               # same value as Code.gs / client
+wrangler secret put ADMIN_KEY              # management API key (different!)
+wrangler deploy
+```
+
+`wrangler.toml` declares the KV binding (`OUTBOUNDS_KV`), the Durable
+Object binding (`TUNNEL` → `TunnelSession`) and a `new_sqlite_classes`
+migration (the free plan only allows SQLite-backed Durable Objects).
+Secrets go through `wrangler secret put`, never into the toml. If you
+already deployed by dashboard paste with KV + secrets configured,
+running `wrangler deploy` with the same Worker `name` updates it in
+place and keeps existing secrets; just make sure the KV id in the toml
+is your existing namespace so your outbounds carry over.
+
+Dashboard-paste alternative (no tunnel):
 
 1. Create a Worker (dashboard paste, or `wrangler deploy worker.js`).
 2. Set the auth key: either edit `AUTH_KEY` at the top of `worker.js`, or
@@ -232,6 +260,8 @@ scrubbing):
 | `ct` | content type if `h` has none |
 | `r` | follow redirects, default `true` (max 5 on manual paths) |
 | `o` | outbound id string (default `"direct"`) or inline object |
+| `t` | tunnel op object instead of `u` (see [Tunnel mode](#tunnel-mode-v060-raw-tcp-via-durable-objects)) |
+| `d` | `1` = Apps Script fetches this item directly, bypassing the Worker |
 | `op`/`admin`/`data` | management op instead of traffic (see Management API) |
 
 Response:
@@ -246,6 +276,80 @@ Notes: bodies are raw bytes in base64 — gzip responses pass through as-is
 (`Accept-Encoding: gzip` is offered on manual paths; brotli is not).
 Repeated response headers (notably `Set-Cookie`) are folded with `\n`.
 
+## Tunnel mode (v0.6.0, raw TCP via Durable Objects)
+
+Phase 2.0: a persistent raw-TCP connection held by a `TunnelSession`
+Durable Object in the Worker, driven by envelope items through the
+same Apps Script relay (same `AUTH_KEY`, same batching). This unlocks
+protocols the request/response relay can't carry — Telegram MTProto,
+SSH, raw TLS the client terminates itself, etc. **TCP only: no UDP**
+(so no QUIC/HTTP3, no DNS-over-UDP, no WireGuard), **no half-close**,
+and the connection dials **direct from the DO** (outbound `o` is
+ignored for tunnel items in 2.0; proxy/VLESS chaining is future work).
+
+```jsonc
+// items (single envelope or inside "q":[...]; "t" wins over u/o/d)
+{ "t": { "op": "open",  "sid": "<sid>", "host": "example.com", "port": 443 } }
+{ "t": { "op": "write", "sid": "<sid>", "data": "<base64, ≤256 KiB raw>" } }
+{ "t": { "op": "read",  "sid": "<sid>", "wait": 15000 } }
+{ "t": { "op": "close", "sid": "<sid>" } }
+
+// results (per item, same position in "q")
+{ "t": { "op": "open",  "sid": "<sid>", "ok": true, "host": "example.com", "port": 443 } }
+{ "t": { "op": "write", "sid": "<sid>", "ok": true, "written": 1234 } }
+{ "t": { "op": "read",  "sid": "<sid>", "ok": true, "data": "<base64, ≤256 KiB>", "closed": false } }
+{ "t": { "op": "close", "sid": "<sid>", "ok": true, "closed": true } }
+{ "e": "human-readable error" }
+```
+
+- **`sid`** is client-generated, 8–64 chars `[A-Za-z0-9._-]`, one live
+  TCP connection per sid (use a UUID or ≥32 hex chars; collisions with
+  another live session error `tunnel session already open`). After
+  close, remote-close-and-drain, or idle expiry the sid may be reused.
+- **`open`** waits for the TCP handshake, so connect failures surface
+  immediately (`tunnel connect failed: host:port: ...`). Cloudflare
+  `connect()` restrictions apply: no Cloudflare IP ranges, port 25
+  blocked.
+- **`read`** long-polls: buffered data returns immediately (≤256 KiB
+  per item — loop to drain more), otherwise it waits up to `wait` ms
+  (default 15000, **capped 20000**) for the first byte. Timeout is not
+  an error: `{data:"", closed:false}`. `closed:true` means the remote
+  closed **and** the buffer is drained; the final data chunk carries
+  it. One outstanding read per sid at a time.
+- **`write`** chunks are ≤256 KiB raw; `written` echoes the byte count.
+  Writing after remote close errors `tunnel session closed`.
+- **`close`** is idempotent (unknown/expired sid still returns ok) and
+  discards unread buffered data. Read/write on an unknown or expired
+  sid error `tunnel session not found or expired` — re-open.
+- **Idle timeout 120 s** without any op closes the session (alarm +
+  last-access check). Keep a read poll outstanding or ping with reads.
+- The DO buffers up to **1 MiB** per session, then stops pulling from
+  the socket (TCP backpressure throttles the target) until the client
+  drains. State is in-memory: if Cloudflare evicts/restarts the DO
+  instance the connection dies and the next op reports not-found.
+- **Batching warning:** items in a chunk are processed sequentially,
+  so a 15 s read delays every chunk-mate behind it. Send long-wait
+  reads in their own batch/request (parallel requests per connection),
+  never mixed with HTTP items. Tunnel items require the Worker:
+  script-only mode / `d:1` cannot tunnel and error per item.
+
+**Free-tier cost, honestly.** Workers Free Durable Objects: **100k DO
+requests/day** and **13,000 GB-s/day** duration (billed at 128 MB per
+awake object ≈ **28 awake-hours/day total** across all sessions), plus
+SQLite storage quotas this design barely touches (state is in-memory;
+only the alarm is stored). Every tunnel item is 1 DO request, and a
+long-poll read keeps the object awake for its whole wait. So roughly
+**one always-on tunnel connection fits the free tier** (polling every
+~15 s ≈ 5,760 DO requests + 5,760 Apps Script `UrlFetchApp` calls/day
+per connection, against ~20k/day per Google account), a few
+intermittent ones are fine, and several always-on connections will
+exhaust duration first and start failing until 00:00 UTC. Latency is
+relay-shaped: each read/write is a full client → Apps Script → Worker
+→ DO round trip (typically a few hundred ms), and throughput is
+chunked at 256 KiB per item — fine for messaging/SSH/light browsing,
+not a bulk-download or gaming pipe. Apps Script executions cap at
+6 minutes (the 20 s read cap stays well inside it).
+
 ## Known limitations
 
 - **https via http-proxy/socks5** uses `connect()` + `startTls()`. On
@@ -255,9 +359,11 @@ Repeated response headers (notably `Set-Cookie`) are folded with `\n`.
   handshake or serve a mismatched cert. http targets via proxy and https
   via `direct` are unaffected. If https-via-proxy fails while
   http-via-proxy works, this is why.
-- **vless-ws is http-only in phase 1.** https targets need a TLS client
-  inside the VLESS TCP stream, which Workers doesn't offer as a primitive.
-  They return a clear per-item error. Phase 2 tunnel mode fixes this.
+- **vless-ws is http-only.** https targets need a TLS client inside the
+  VLESS TCP stream, which Workers doesn't offer as a primitive. They
+  return a clear per-item error. Tunnel mode (raw TCP direct from the
+  DO, client terminates TLS) covers https end-to-end, but not *via* a
+  VLESS outbound — tunnel + outbound chaining is future work.
 - **`connect()` cannot dial Cloudflare IP ranges.** A SOCKS5/HTTP proxy
   hosted behind Cloudflare IPs is unreachable as an outbound. VLESS-WS via
   `fetch` Upgrade works fine against Cloudflare-hosted servers — that's
@@ -267,8 +373,13 @@ Repeated response headers (notably `Set-Cookie`) are folded with `\n`.
   Batching helps: one chunk of 40 items = 1 UrlFetchApp call. Workers free
   tier: 100k requests/day; each batch chunk is 1 Worker request but up to
   40 subrequests (mind the subrequest limit on the free plan).
-- **Request/response only.** No WebSockets, no raw TCP, no UDP through the
-  relay in phase 1 (Telegram MTProto etc. need phase 2 tunnel mode).
+- **Raw TCP via tunnel mode; still no UDP.** Tunnel mode (v0.6.0)
+  carries TCP through a Durable Object (Telegram MTProto, SSH, raw
+  TLS), but UDP is not supported (no QUIC, WireGuard, or UDP DNS),
+  there is no half-close, and tunnel connections dial direct from the
+  DO (no outbound selection yet). See
+  [Tunnel mode](#tunnel-mode-v060-raw-tcp-via-durable-objects) for the
+  free-tier math — about one always-on connection fits.
 - **Google sees the envelope**: target URLs and headers of relayed
   requests (same trust model as mhrv). Outbound credentials in the Worker
   are *not* visible to Google; inline `o: {...}` credentials are.
@@ -298,7 +409,9 @@ Repeated response headers (notably `Set-Cookie`) are folded with `\n`.
 node --test test/*.test.mjs # unit tests (VLESS/SOCKS5 bytes, HTTP parser,
                            # base64, outbound resolution, header scrubbing,
                            # KV merge/masking/validation, admin auth direct
-                           # + relay-op, upsert/delete roundtrip, probe)
+                           # + relay-op, upsert/delete roundtrip, probe,
+                           # tunnel dispatch/auth + TunnelSession lifecycle
+                           # against a fake socket)
 node --check worker.js     # syntax (ESM)
 cp Code.gs /tmp/Code.js && node --check /tmp/Code.js
 ```
@@ -319,10 +432,12 @@ here.
    API (direct or relay-op), test them, and select the outbound for
    current traffic (the selector only sets the `o` id — definitions and
    secrets stay in KV).
-2. **Tunnel mode** — Durable Object in the Worker holding persistent
-   sessions; client batches tunnel ops through Apps Script (mhrv "full"
-   mode pattern). Unlocks raw TCP, TLS-in-VLESS (https via vless-ws),
-   Telegram/WhatsApp, UDP via SOCKS5 UDP ASSOCIATE.
+2. **Tunnel mode** — ✅ backend shipped in v0.6.0 (phase 2.0, TCP
+   only): `TunnelSession` Durable Object holding persistent sessions;
+   client batches tunnel ops through Apps Script (mhrv "full" mode
+   pattern). Unlocks raw TCP (Telegram MTProto, SSH, client-terminated
+   TLS). Still future: TLS-in-VLESS (https via vless-ws), tunnel via
+   selectable outbounds, UDP via SOCKS5 UDP ASSOCIATE.
 3. **Desktop client** — same core, CLI + tray UI (after Android).
 
 ## v0.4.1 notes
@@ -396,3 +511,45 @@ therealaleph (mhrv-rs, MIT). G-net is an independent implementation.
 - UI perfection pass against the Figma design: full Material 3 type/shape
   scales, color roles, AnimatedContent tab transitions, hero pulse/crossfade,
   list/chip appear animations, theme crossfade.
+
+## v0.5.1 notes
+
+- **Learned MITM bypass:** when a client rejects our CA
+  (`CERTIFICATE_UNKNOWN`) *and* the CA is installed, that exact host is
+  learned (persisted, FIFO cap 200) and future TLS to it raw-pipes to
+  the resolved host — apps that pin certs / ignore user CAs stop dying
+  on every retry. If the CA is not installed, nothing is learned.
+  Manage the list in Settings → "MITM bypass (learned)".
+- **DoT fast-fail:** if all port-853 candidates fail (ISP blocks 853),
+  later DoT attempts refuse instantly for 5 minutes so Android Private
+  DNS falls back to UDP DNS fast; candidate timeout is 3s. In VPN mode
+  Relay forwards UDP DNS (10.8.0.1 → 8.8.8.8), so Private DNS can be
+  set to Automatic/Off.
+- **Log dedupe:** identical log lines within 10s fold into one line
+  with a " (×N)" suffix.
+- App-only update; no Worker/Code.gs redeploy needed.
+
+## v0.6.0 (mhrv-rs inspired, P1–P10)
+
+- **Traffic shaping** (Settings): block DoH hosts (browsers fall back to
+  TUN DNS), drop UDP/443 QUIC and STUN/TURN ports in TUN (TCP fallback),
+  YouTube-via-relay toggle, passthrough host list (never MITM/relay),
+  local CORS preflight answers, optional envelope padding, X-GraphQL
+  cache normalization.
+- **Fronting groups**: full editor + shipped catalog (Fastly/Vercel/
+  CloudFront, disabled until tested), per-group test and re-resolve.
+  Cross-tenant warning applies: only enable groups whose member domains
+  are really served by that edge.
+- **Quota tracker**: per-account items+calls per Pacific day vs editable
+  quota (default 20,000), bars on VPN/Script tabs, 80/95% warnings,
+  reset countdown to midnight Pacific.
+- **Google IP scan**: probe 28 known frontend IPs, ranked, tap to apply;
+  auto-detect via DNS (resolver may be poisoned — scan is authoritative).
+- **Per-site stats**: top hosts today (requests/bytes/cache %) in Logs.
+- **Relay perf**: keep-alive pool + pre-warm on connect, RTT-adaptive
+  batch window.
+- **Full tunnel (experimental, default off)**: raw TCP through Apps
+  Script → Worker Durable Object → target, no MITM CA needed. Requires
+  wrangler deploy (see Tunnel mode section above); dashboard paste
+  cannot create the DO binding. Quota-heavy: every read/write op is an
+  Apps Script item (~4/min idle per connection).

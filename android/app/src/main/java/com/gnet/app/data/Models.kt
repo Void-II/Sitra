@@ -85,6 +85,7 @@ data class FrontingGroup(
     val domains: List<String>,
     val frontSni: String,
     val frontIp: String? = null,
+    val enabled: Boolean = true,
 ) {
     fun matches(host: String): Boolean =
         domains.any { DomainRule(it, "").matches(host) }
@@ -132,6 +133,31 @@ data class GNetSettings(
      *  IP. Android apps don't trust user CAs, so MITMing Google domains
      *  only breaks them; their SNI passes DPI directly anyway. */
     val googlePipe: Boolean = true,
+    /** Exact hosts learned to reject our CA (app pinning / no user-CA
+     *  trust). Future TLS to them raw-pipes instead of MITM. Insertion
+     *  ordered, capped at [MAX_MITM_BYPASS_HOSTS] with FIFO trim. */
+    val mitmBypassHosts: Set<String> = emptySet(),
+    // ── v0.6.0 traffic shaping (mhrv-rs inspired) ──
+    /** Reject CONNECT/TLS to known DoH hosts; browsers fall back to TUN DNS. */
+    val blockDoh: Boolean = true,
+    /** Drop UDP/443 in TUN; apps fall back to TCP/443 instantly. */
+    val blockQuic: Boolean = true,
+    /** Drop STUN/TURN UDP ports in TUN; WebRTC falls back to TCP TURN. */
+    val blockStun: Boolean = true,
+    /** Route YouTube via MITM+relay instead of googlePipe (restricted mode). */
+    val youtubeViaRelay: Boolean = false,
+    /** Never MITM/relay these hosts (exact or suffix); raw pipe, first. */
+    val passthroughHosts: List<String> = emptyList(),
+    /** Apps Script daily quota assumption per account (items/day). */
+    val quotaPerDay: Int = 20_000,
+    /** Answer CORS preflights locally with 204 instead of relaying. */
+    val corsPreflightLocal: Boolean = true,
+    /** Random _pad field in relay envelopes (DPI length defense, +bandwidth). */
+    val envelopePadding: Boolean = false,
+    /** Normalize X/Twitter GraphQL URLs for cache-key hit rate. */
+    val normalizeXGraphql: Boolean = true,
+    /** Experimental full tunnel via Worker Durable Objects (no MITM). */
+    val tunnelEnabled: Boolean = false,
 ) {
     /** Display name for a deployment: custom label or "Account NN". */
     fun scriptLabel(id: String, index: Int): String =
@@ -162,7 +188,10 @@ data class GNetSettings(
     }
 
     fun frontingGroupFor(host: String): FrontingGroup? =
-        frontingGroups.firstOrNull { it.matches(host) }
+        frontingGroups.firstOrNull { it.enabled && it.matches(host) }
+
+    fun isPassthrough(host: String): Boolean =
+        passthroughHosts.any { DomainRule(it, "").matches(host) }
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("mode", mode.name)
@@ -184,6 +213,15 @@ data class GNetSettings(
         darkMode?.let { put("darkMode", it) }
         put("autoConnect", autoConnect)
         put("googlePipe", googlePipe)
+        put("mitmBypassHosts", JSONArray(mitmBypassHosts.toList()))
+        put("blockDoh", blockDoh); put("blockQuic", blockQuic)
+        put("blockStun", blockStun); put("youtubeViaRelay", youtubeViaRelay)
+        put("passthroughHosts", JSONArray(passthroughHosts))
+        put("quotaPerDay", quotaPerDay)
+        put("corsPreflightLocal", corsPreflightLocal)
+        put("envelopePadding", envelopePadding)
+        put("normalizeXGraphql", normalizeXGraphql)
+        put("tunnelEnabled", tunnelEnabled)
         put("scriptLabels", JSONObject().apply {
             scriptLabels.forEach { (k, v) -> put(k, v) }
         })
@@ -210,12 +248,15 @@ data class GNetSettings(
                     put("name", g.name); put("domains", JSONArray(g.domains))
                     put("frontSni", g.frontSni)
                     g.frontIp?.let { put("frontIp", it) }
+                    put("enabled", g.enabled)
                 })
             }
         })
     }
 
     companion object {
+        const val MAX_MITM_BYPASS_HOSTS = 200
+
         val DEFAULT_SNI_POOL = listOf(
             "www.google.com", "drive.google.com", "docs.google.com",
             "mail.google.com", "calendar.google.com", "accounts.google.com",
@@ -240,6 +281,32 @@ data class GNetSettings(
                     "googleapis.com", "gstatic.com", "googleusercontent.com",
                 ),
                 frontSni = "www.google.com",
+            ),
+            // Catalog groups ship DISABLED: enable after Test passes.
+            // frontIp null = resolve frontSni at use/re-resolve time.
+            // Cross-tenant warning: only works while member domains are
+            // really served by that edge; a wrong edge leaks the Host
+            // header to another tenant of the same CDN.
+            FrontingGroup(
+                name = "Fastly (reddit/github)",
+                domains = listOf(
+                    "reddit.com", "redditmedia.com", "redd.it",
+                    "githubassets.com", "githubusercontent.com",
+                ),
+                frontSni = "pypi.org",
+                enabled = false,
+            ),
+            FrontingGroup(
+                name = "Vercel",
+                domains = listOf("vercel.app", "nextjs.org", "vercel.com"),
+                frontSni = "nextjs.org",
+                enabled = false,
+            ),
+            FrontingGroup(
+                name = "CloudFront (netlify)",
+                domains = listOf("netlify.app", "netlify.com"),
+                frontSni = "netlify.app",
+                enabled = false,
             ),
         )
 
@@ -272,6 +339,20 @@ data class GNetSettings(
                     json.optBoolean("darkMode") else null,
                 autoConnect = json.optBoolean("autoConnect", false),
                 googlePipe = json.optBoolean("googlePipe", true),
+                mitmBypassHosts = strList("mitmBypassHosts")
+                    .map { it.lowercase() }.distinct()
+                    .takeLast(MAX_MITM_BYPASS_HOSTS)
+                    .toCollection(LinkedHashSet()),
+                blockDoh = json.optBoolean("blockDoh", true),
+                blockQuic = json.optBoolean("blockQuic", true),
+                blockStun = json.optBoolean("blockStun", true),
+                youtubeViaRelay = json.optBoolean("youtubeViaRelay", false),
+                passthroughHosts = strList("passthroughHosts"),
+                quotaPerDay = json.optInt("quotaPerDay", 20_000).coerceAtLeast(1),
+                corsPreflightLocal = json.optBoolean("corsPreflightLocal", true),
+                envelopePadding = json.optBoolean("envelopePadding", false),
+                normalizeXGraphql = json.optBoolean("normalizeXGraphql", true),
+                tunnelEnabled = json.optBoolean("tunnelEnabled", false),
                 scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
                     obj.keys().asSequence()
                         .map { it to obj.optString(it) }
@@ -303,6 +384,7 @@ data class GNetSettings(
                             else List(doms.length()) { doms.optString(it) },
                             g.optString("frontSni", "www.google.com"),
                             g.optString("frontIp").ifBlank { null },
+                            g.optBoolean("enabled", true),
                         )
                     }
                 } ?: d.frontingGroups,

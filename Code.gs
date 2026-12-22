@@ -51,6 +51,28 @@
  *                    { e }        (error message)
  *   Response batch:  { q: [ <single response>, ... ] }  (same order)
  *
+ * TUNNEL ITEMS (v0.6.0, raw TCP via the Worker's Durable Object):
+ *   { t: { op:"open",  sid, host, port } }
+ *   { t: { op:"write", sid, data:"<base64, <=256 KiB>" } }
+ *   { t: { op:"read",  sid, wait:<ms, default 15000, cap 20000> } }
+ *   { t: { op:"close", sid } }
+ *   -> { t: { op, sid, ok:true, ... } }  (read adds data/closed,
+ *      write adds written, open echoes host/port, close closed:true)
+ *   -> { e } on failure. sid is client-generated (8-64 chars
+ *   [A-Za-z0-9._-]), one live TCP connection per sid. Tunnel items
+ *   REQUIRE the Worker (script-only mode and d:1 cannot tunnel; they
+ *   get a per-item error) and are forwarded like normal items.
+ *   ⚠ QUOTA / BATCHING: a read long-poll holds this script execution
+ *   AND one UrlFetchApp call open for up to `wait` ms, and items in a
+ *   batch chunk are processed SEQUENTIALLY by the Worker — a 15 s read
+ *   in a chunk delays every chunk-mate behind it by up to 15 s. Send
+ *   long-wait reads in their own batch (ideally one read per sid per
+ *   request, parallel requests per connection), never mixed with HTTP
+ *   items. Each poll still costs 1 UrlFetchApp call (~20k/day/account
+ *   free) + 1 Worker request + 1 DO request, so an always-on tunnel
+ *   polling every ~15 s burns ~5,760 UrlFetch calls/day per Google
+ *   account even when idle. Apps Script executions also cap at 6 min.
+ *
  * MANAGEMENT OPS (outbounds stored in the Worker's KV; the app's
  * "send proxies to CF" section uses these when workers.dev is filtered
  * and the direct Worker API is unreachable):
@@ -194,7 +216,16 @@ function handleBatch_(items) {
 /** Forward one chunk to the Worker (or fetch directly in script-only
  *  mode); always returns an array of chunk.length. */
 function forwardChunk_(chunk) {
-  if (!hasWorker_()) return chunk.map(fetchDirect_);
+  if (!hasWorker_()) {
+    // Script-only mode: HTTP items fetch directly; tunnel items cannot
+    // (Apps Script has no raw TCP) and error per item.
+    return chunk.map(function (it) {
+      return it.t
+        ? { e: 'tunnel needs the Worker ' +
+               '(script-only mode: set WORKER_URL in Code.gs)' }
+        : fetchDirect_(it);
+    });
+  }
   // Items flagged d:1 ("Apps Script direct" outbound) are fetched by the
   // script itself even when a Worker is configured; the rest go to the
   // Worker. Mixed batches keep their order.
@@ -238,6 +269,10 @@ function forwardChunk_(chunk) {
  *  Returns the same {s,h,b} / {e} shape the Worker returns. The outbound
  *  field `o` is ignored (no proxy/VLESS without the Worker). */
 function fetchDirect_(item) {
+  if (item.t) {
+    return { e: 'tunnel needs the Worker ' +
+      '(script-only mode: set WORKER_URL in Code.gs)' };
+  }
   var method = String(item.m || 'GET').toLowerCase();
   if (['get', 'post', 'put', 'patch', 'delete'].indexOf(method) === -1) {
     return { e: 'method ' + item.m +
@@ -305,6 +340,8 @@ function parseWorkerJson_(resp) {
 function normalizeResult_(r) {
   if (!r || typeof r !== 'object') return { e: 'empty worker result' };
   if (r.e) return { e: String(r.e) };
+  // Tunnel result {t:{op,sid,ok,...}} passes through untouched.
+  if (r.t && typeof r.t === 'object') return { t: r.t };
   return {
     s: typeof r.s === 'number' ? r.s : 502,
     h: (r.h && typeof r.h === 'object') ? r.h : {},
@@ -315,6 +352,25 @@ function normalizeResult_(r) {
 /** Validate + scrub one request item. Returns the clean item or {e}. */
 function sanitizeItem_(item) {
   if (!item || typeof item !== 'object') return { e: 'item is not an object' };
+  // Tunnel item: pass a cleaned `t` through (the Worker validates
+  // authoritatively). u/o/d are dropped — tunnel is raw TCP via the
+  // Worker's Durable Object, never script-direct, no outbound in 2.0.
+  if (item.t !== undefined) {
+    var t = item.t;
+    if (!t || typeof t !== 'object' ||
+        ['open', 'write', 'read', 'close'].indexOf(t.op) === -1 ||
+        typeof t.sid !== 'string' || !t.sid) {
+      return { e: 'tunnel: item.t must be {op:"open|write|read|close", sid, ...}' };
+    }
+    if (typeof t.data === 'string' && t.data.length > MAX_ITEM_BYTES) {
+      return { e: 'item body too large' };
+    }
+    var cleanT = { op: t.op, sid: t.sid };
+    if (t.op === 'open') { cleanT.host = t.host; cleanT.port = t.port; }
+    if (t.op === 'write') cleanT.data = t.data;
+    if (t.op === 'read' && t.wait !== undefined) cleanT.wait = t.wait;
+    return { t: cleanT };
+  }
   if (typeof item.u !== 'string' || !/^https?:\/\//i.test(item.u)) {
     return { e: 'item.u must be an http(s) URL' };
   }

@@ -14,16 +14,21 @@ const here = dirname(fileURLToPath(import.meta.url));
 let src = readFileSync(join(here, '..', 'worker.js'), 'utf8');
 src = src
   .replace(/^import \{ connect \} from 'cloudflare:sockets';$/m,
-           'const connect = globalThis.__connectStub;')
-  .replace(/^export default \{/m, 'const __defaultExport = {');
+           'const connect = (...a) => globalThis.__connectStub(...a);')
+  .replace(/^export default \{/m, 'const __defaultExport = {')
+  .replace(/^export class TunnelSession/m, 'class TunnelSession');
 
 const sandbox = {
   module: { exports: {} },
   console,
   TextEncoder, TextDecoder, URL, Set, Map, Promise, Uint8Array, ArrayBuffer,
+  ReadableStream, WritableStream,
   btoa, atob, setTimeout, clearTimeout,
   fetch: async () => { throw new Error('fetch not stubbed in this test'); },
-  Response: class { constructor(body, init) { this.body = body; this.status = init?.status; } },
+  Response: class {
+    constructor(body, init) { this.body = body; this.status = init?.status ?? 200; }
+    async json() { return JSON.parse(this.body); }
+  },
   __connectStub: () => { throw new Error('connect not stubbed in this test'); },
 };
 sandbox.globalThis = sandbox;
@@ -33,6 +38,10 @@ const h = sandbox.module.exports;
 // The worker resolves `fetch` from its global at call time, so tests can
 // swap the stub on the sandbox object.
 const setFetch = (fn) => { sandbox.fetch = fn; };
+const setConnect = (fn) => {
+  sandbox.__connectStub = fn ??
+    (() => { throw new Error('connect not stubbed in this test'); });
+};
 
 const hex = (bytes) => Buffer.from(bytes).toString('hex');
 
@@ -449,5 +458,266 @@ test('test op: probe through outbound with stubbed fetch', async () => {
     assert.equal(r.status, 404);
   } finally {
     setFetch(async () => { throw new Error('fetch not stubbed in this test'); });
+  }
+});
+
+// ── Tunnel mode (phase 2.0): dispatch + TunnelSession DO ─────────────────────
+
+/** Mock env.TUNNEL namespace recording idFromName/get/fetch calls. */
+function mockTunnel(replies = {}) {
+  const calls = [];
+  const ns = {
+    calls,
+    idFromName: (sid) => { calls.push(['idFromName', sid]); return { sid }; },
+    get: (id) => ({
+      fetch: async (url, opts) => {
+        const body = JSON.parse(opts.body);
+        calls.push(['fetch', id.sid, new URL(url).pathname, body]);
+        const reply = replies[body.op] ?? { ok: true };
+        return { status: 200, json: async () => reply };
+      },
+    }),
+  };
+  return ns;
+}
+const tunnelCtx = (env) => ({
+  env, selfHost: 'g-net.example.workers.dev',
+  outbounds: { direct: { type: 'direct' } }, allowInline: false,
+});
+const SID = 'test-session-0001';
+
+test('tunnel dispatch: open/write/read/close shapes + DO routing', async () => {
+  const ns = mockTunnel({
+    write: { ok: true, written: 2 },
+    read: { ok: true, data: 'aGk=', closed: false },
+    close: { ok: true, closed: true },
+  });
+  const ctx = tunnelCtx({ TUNNEL: ns });
+
+  let r = await h.processOne(
+    { t: { op: 'open', sid: SID, host: 'example.com', port: 443 } }, ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(r)),
+    { t: { op: 'open', sid: SID, ok: true, host: 'example.com', port: 443 } });
+
+  r = await h.processOne(
+    { t: { op: 'write', sid: SID, data: 'aGk=' } }, ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(r)),
+    { t: { op: 'write', sid: SID, ok: true, written: 2 } });
+
+  // wait over the cap is clamped to 20000 before it reaches the DO.
+  r = await h.processOne(
+    { t: { op: 'read', sid: SID, wait: 999999 } }, ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(r)),
+    { t: { op: 'read', sid: SID, ok: true, data: 'aGk=', closed: false } });
+
+  r = await h.processOne({ t: { op: 'close', sid: SID } }, ctx);
+  assert.deepEqual(JSON.parse(JSON.stringify(r)),
+    { t: { op: 'close', sid: SID, ok: true, closed: true } });
+
+  // One DO instance per sid, internal routes carry the cleaned item.
+  assert.deepEqual(ns.calls.filter((c) => c[0] === 'idFromName'),
+    [['idFromName', SID], ['idFromName', SID],
+     ['idFromName', SID], ['idFromName', SID]]);
+  const fetches = ns.calls.filter((c) => c[0] === 'fetch');
+  assert.deepEqual(fetches.map((c) => c[2]),
+    ['/open', '/write', '/read', '/close']);
+  assert.equal(fetches[2][3].waitMs, 20000);
+
+  // DO-level error propagates as per-item {e}.
+  const nsErr = mockTunnel({ read: { e: `tunnel session not found or expired: ${SID}` } });
+  r = await h.processOne({ t: { op: 'read', sid: SID } },
+    tunnelCtx({ TUNNEL: nsErr }));
+  assert.match(r.e, /not found or expired/);
+  // Default wait is 15000.
+  assert.equal(nsErr.calls.find((c) => c[0] === 'fetch')[3].waitMs, 15000);
+});
+
+test('tunnel dispatch: missing TUNNEL binding -> clear error', async () => {
+  const r = await h.processOne(
+    { t: { op: 'open', sid: SID, host: 'example.com', port: 443 } },
+    tunnelCtx({}));
+  assert.equal(r.e,
+    'tunnel not configured: deploy with wrangler (DO binding TUNNEL)');
+});
+
+test('tunnel validation: bad op/sid/host/port/chunk, blocked + loop guard', async () => {
+  const ctx = tunnelCtx({ TUNNEL: mockTunnel() });
+  const bad = [
+    { op: 'explode', sid: SID },
+    { op: 'open', sid: 'short', host: 'example.com', port: 443 },
+    { op: 'open', sid: SID, host: 'https://example.com', port: 443 },
+    { op: 'open', sid: SID, host: 'example.com:443', port: 443 },
+    { op: 'open', sid: SID, host: 'example.com', port: 0 },
+    { op: 'open', sid: SID, host: 'example.com', port: 25 },
+    { op: 'open', sid: SID, host: '169.254.169.254', port: 80 },
+    { op: 'open', sid: SID, host: 'g-net.example.workers.dev', port: 443 },
+    { op: 'write', sid: SID },
+    { op: 'write', sid: SID, data: 'A'.repeat(400000) }, // > 256 KiB b64
+    { op: 'read', sid: SID, wait: -1 },
+  ];
+  for (const t of bad) {
+    const r = await h.processOne({ t }, ctx);
+    assert.ok(r.e, JSON.stringify(t).slice(0, 80));
+  }
+  assert.match((await h.processOne({ t: 'nope' }, ctx)).e, /must be an object/);
+});
+
+test('tunnel auth: envelope key gates dispatch (401, DO untouched)', async () => {
+  const ns = mockTunnel({ read: { ok: true, data: '', closed: false } });
+  const env = { AUTH_KEY: 'test-auth-key', TUNNEL: ns };
+  const req = (body) => ({
+    method: 'POST',
+    url: 'https://g-net.example.workers.dev/',
+    headers: { get: () => null },
+    json: async () => body,
+  });
+  let r = parseResp(await h.handleRequest(
+    req({ k: 'wrong', q: [{ t: { op: 'read', sid: SID, wait: 0 } }] }), env));
+  assert.equal(r.status, 401);
+  assert.equal(ns.calls.length, 0);
+
+  r = parseResp(await h.handleRequest(
+    req({ k: 'test-auth-key', q: [{ t: { op: 'read', sid: SID, wait: 0 } }] }),
+    env));
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.q,
+    [{ t: { op: 'read', sid: SID, ok: true, data: '', closed: false } }]);
+  assert.equal(ns.calls.length, 2); // idFromName + fetch
+});
+
+/** Fake cloudflare:sockets socket with test-driven readable side. */
+function fakeSocket() {
+  let controller;
+  const written = [];
+  const socket = {
+    written,
+    closed: false,
+    opened: Promise.resolve({}),
+    readable: new ReadableStream({ start(c) { controller = c; } }),
+    writable: new WritableStream({ write(chunk) { written.push(chunk); } }),
+    push(bytes) { controller.enqueue(bytes); },
+    remoteClose() { try { controller.close(); } catch { /* closed */ } },
+    async close() { socket.closed = true; socket.remoteClose(); },
+  };
+  return socket;
+}
+const doCall = async (session, path, body) => {
+  const resp = await session.fetch({
+    url: 'https://tunnel.internal' + path,
+    json: async () => body,
+  });
+  return { status: resp.status, body: JSON.parse(resp.body) };
+};
+const newSession = () => new h.TunnelSession(
+  { storage: { setAlarm: async () => {} }, waitUntil: () => {} }, {});
+const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
+
+test('TunnelSession: open/write/read/close lifecycle', async () => {
+  const sockets = [];
+  setConnect((addr, opts) => {
+    // addr comes from the vm realm: compare fields, not prototypes.
+    assert.equal(addr.hostname, 'example.com');
+    assert.equal(addr.port, 443);
+    assert.equal(opts.secureTransport, 'off');
+    const s = fakeSocket();
+    sockets.push(s);
+    return s;
+  });
+  try {
+    const session = newSession();
+    // Unknown sid: read/write error, close is idempotent ok.
+    let r = await doCall(session, '/read', { sid: SID, waitMs: 0 });
+    assert.match(r.body.e, /not found or expired/);
+    r = await doCall(session, '/close', { sid: SID });
+    assert.deepEqual(r.body, { ok: true, closed: true });
+
+    r = await doCall(session, '/open',
+      { sid: SID, host: 'example.com', port: 443 });
+    assert.deepEqual(r.body, { ok: true });
+    // Double open on a live session errors.
+    r = await doCall(session, '/open',
+      { sid: SID, host: 'example.com', port: 443 });
+    assert.match(r.body.e, /already open/);
+
+    r = await doCall(session, '/write', { sid: SID, data: 'aGk=' });
+    assert.deepEqual(r.body, { ok: true, written: 2 });
+    assert.equal(new TextDecoder().decode(sockets[0].written[0]), 'hi');
+
+    // Long-poll with no data times out empty, not an error.
+    r = await doCall(session, '/read', { sid: SID, waitMs: 20 });
+    assert.deepEqual(r.body, { ok: true, data: '', closed: false });
+
+    // Long-poll wakes when data arrives.
+    const pending = doCall(session, '/read', { sid: SID, waitMs: 5000 });
+    await tick();
+    sockets[0].push(new TextEncoder().encode('hello'));
+    r = await pending;
+    assert.equal(atob(r.body.data), 'hello');
+    assert.equal(r.body.closed, false);
+
+    // Remote close: final chunk carries closed:true, then writes error.
+    sockets[0].push(new TextEncoder().encode('bye'));
+    sockets[0].remoteClose();
+    await tick();
+    r = await doCall(session, '/read', { sid: SID, waitMs: 0 });
+    assert.equal(atob(r.body.data), 'bye');
+    assert.equal(r.body.closed, true);
+    r = await doCall(session, '/write', { sid: SID, data: 'aGk=' });
+    assert.match(r.body.e, /session closed/);
+    // Drained + closed: sid is reusable for a fresh open.
+    r = await doCall(session, '/open',
+      { sid: SID, host: 'example.com', port: 443 });
+    assert.deepEqual(r.body, { ok: true });
+    assert.equal(sockets.length, 2);
+
+    r = await doCall(session, '/close', { sid: SID });
+    assert.deepEqual(r.body, { ok: true, closed: true });
+    assert.equal(sockets[1].closed, true);
+    r = await doCall(session, '/read', { sid: SID, waitMs: 0 });
+    assert.match(r.body.e, /not found or expired/);
+  } finally {
+    setConnect(null);
+  }
+});
+
+test('TunnelSession: read chunk cap, connect failure, idle expiry', async () => {
+  const sock = fakeSocket();
+  setConnect(() => sock);
+  try {
+    const session = newSession();
+    await doCall(session, '/open', { sid: SID, host: 'example.com', port: 80 });
+    sock.push(new Uint8Array(300 * 1024).fill(7));
+    await tick();
+    let r = await doCall(session, '/read', { sid: SID, waitMs: 0 });
+    assert.equal(atob(r.body.data).length, 256 * 1024);
+    assert.equal(r.body.closed, false);
+    r = await doCall(session, '/read', { sid: SID, waitMs: 0 });
+    assert.equal(atob(r.body.data).length, 44 * 1024);
+
+    // Idle > 120 s: next op expires the session and closes the socket.
+    session.lastAccess = Date.now() - 121000;
+    r = await doCall(session, '/read', { sid: SID, waitMs: 0 });
+    assert.match(r.body.e, /not found or expired/);
+    assert.equal(sock.closed, true);
+  } finally {
+    setConnect(null);
+  }
+
+  // Connect failure surfaces on open and leaves the sid reusable.
+  setConnect(() => ({
+    opened: Promise.reject(new Error('connection refused')),
+    readable: new ReadableStream(),
+    writable: new WritableStream(),
+    close: async () => {},
+  }));
+  try {
+    const session = newSession();
+    const r = await doCall(session, '/open',
+      { sid: SID, host: 'example.com', port: 443 });
+    assert.match(r.body.e, /tunnel connect failed: example\.com:443/);
+    const r2 = await doCall(session, '/read', { sid: SID, waitMs: 0 });
+    assert.match(r2.body.e, /not found or expired/);
+  } finally {
+    setConnect(null);
   }
 });

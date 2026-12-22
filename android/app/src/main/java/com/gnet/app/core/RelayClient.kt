@@ -3,7 +3,10 @@ package com.gnet.app.core
 import android.util.Base64
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
+import com.gnet.app.data.QuotaStore
+import com.gnet.app.data.SCRIPT_DIRECT_ID
 import com.gnet.app.data.ScriptStatus
+import com.gnet.app.data.SiteStats
 import com.gnet.app.data.StatsStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -17,11 +20,14 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
-import com.gnet.app.data.SCRIPT_DIRECT_ID
+import java.io.IOException
 import java.net.URI
+import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLSocket
 
 data class RelayItem(
     val url: String,
@@ -53,7 +59,41 @@ data class RelayItem(
         }
     }
 
-    fun cacheKey(): String = "$method|$url|$outbound"
+    /**
+     * Cache/coalescing key. With [normalizeXGraphql], X/Twitter GraphQL
+     * URLs have their volatile query params (variables, features,
+     * fieldToggles — different on every call) stripped, keeping the
+     * operation name in the path (.../graphql/<id>/<OperationName>), so
+     * identical operations actually hit the cache/coalescer.
+     */
+    fun cacheKey(normalizeXGraphql: Boolean = false): String {
+        val effectiveUrl =
+            if (normalizeXGraphql) normalizeXGraphqlUrl(url) ?: url else url
+        return "$method|$effectiveUrl|$outbound"
+    }
+}
+
+private val X_GRAPHQL_HOSTS = setOf("x.com", "twitter.com", "api.twitter.com")
+private val X_VOLATILE_PARAMS = setOf("variables", "features", "fieldtoggles")
+
+/** Normalized URL, or null if [url] is not an X GraphQL URL. */
+private fun normalizeXGraphqlUrl(url: String): String? {
+    val uri = runCatching { URI(url) }.getOrNull() ?: return null
+    val host = uri.host?.lowercase() ?: return null
+    if (host !in X_GRAPHQL_HOSTS) return null
+    val path = uri.rawPath ?: return null
+    if ("/graphql/" !in path) return null
+    val kept = uri.rawQuery.orEmpty().split('&')
+        .filter { it.isNotBlank() }
+        .filter { param ->
+            param.substringBefore('=').lowercase() !in X_VOLATILE_PARAMS
+        }
+    return buildString {
+        append(uri.scheme ?: "https").append("://").append(host)
+        if (uri.port > 0) append(':').append(uri.port)
+        append(path)
+        if (kept.isNotEmpty()) append('?').append(kept.joinToString("&"))
+    }
 }
 
 data class RelayResult(
@@ -71,9 +111,17 @@ data class RelayResult(
  * {k,u,m,h,b,ct,r,o} / batch {k,q:[...]}. Apps Script answers with a
  * redirect to script.googleusercontent.com which we follow.
  *
- * Features: request batching (30 ms window, max 40), identical-GET
- * coalescing, LRU response cache, multi-script round-robin with
- * 10-minute blacklist on 429/quota, optional parallel relay fan-out.
+ * Features: request batching (RTT-adaptive 30/80/150 ms window, max 40),
+ * identical-GET coalescing, LRU response cache, multi-script round-robin
+ * with 10-minute blacklist on 429/quota, optional parallel relay fan-out,
+ * keep-alive TLS connection pool keyed by SNI (+ [prewarm]), per-script
+ * quota ledger ([QuotaStore]) and per-host stats ([SiteStats]).
+ *
+ * Note: this class has no Context (constructor takes settings only), so
+ * QuotaStore/SiteStats persistence must be wired by the coordinator via
+ * `QuotaStore.init(context)` / `SiteStats.init(context)` (e.g. in
+ * GNetApp.onCreate). Until then both stores count in-memory and merge
+ * into the persisted ledger on init.
  */
 class RelayClient(
     @Volatile var settings: GNetSettings,
@@ -103,36 +151,88 @@ class RelayClient(
     private val pendingLock = Any()
     @Volatile private var flushScheduled = false
 
+    // ── RTT-adaptive batch window ────────────────────────────────────────
+    // EMA of executeOn round-trips (POST + redirect follow). Fast relay:
+    // flush quickly; slow relay: wait longer to build bigger batches and
+    // amortize the per-envelope cost.
+    private val rttLock = Any()
+    private var rttEmaMs = -1.0 // guarded by rttLock; -1 = no sample yet
+
+    /** Smoothed relay round-trip in ms, 0 until the first sample. */
+    val relayRttEmaMs: Long
+        get() = synchronized(rttLock) {
+            if (rttEmaMs < 0) 0 else rttEmaMs.toLong()
+        }
+
+    /** Current batching window: 30 ms if EMA <800, 80 ms if <2000, else 150. */
+    fun currentBatchWindowMs(): Long = synchronized(rttLock) {
+        when {
+            rttEmaMs < 0 || rttEmaMs < 800 -> 30L
+            rttEmaMs < 2000 -> 80L
+            else -> 150L
+        }
+    }
+
+    private fun onRttSample(sampleMs: Long) {
+        synchronized(rttLock) {
+            rttEmaMs = if (rttEmaMs < 0) sampleMs.toDouble()
+            else rttEmaMs * 0.8 + sampleMs * 0.2
+        }
+    }
+
     suspend fun fetch(item: RelayItem): RelayResult {
+        val host = hostOf(item.url)
         if (settings.cacheEnabled && item.method == "GET") {
+            val key = item.cacheKey(settings.normalizeXGraphql)
             synchronized(cache) {
-                val hit = cache[item.cacheKey()]
+                val hit = cache[key]
                 if (hit != null && System.currentTimeMillis() < hit.expiresAtMs) {
                     StatsStore.onCacheHit()
+                    SiteStats.record(host, hit.result.body.size.toLong(), cacheHit = true)
                     return hit.result
                 }
             }
             StatsStore.onCacheMiss()
             // Coalesce concurrent identical GETs onto one upstream fetch.
             val mine = CompletableDeferred<RelayResult>()
-            val existing = inFlight.putIfAbsent(item.cacheKey(), mine)
-            if (existing != null) return existing.await()
+            val existing = inFlight.putIfAbsent(key, mine)
+            if (existing != null) {
+                // Follower: a request served, but the cache was neither
+                // hit nor missed by us — cacheHit = null.
+                return try {
+                    val result = existing.await()
+                    SiteStats.record(host, result.body.size.toLong(), cacheHit = null)
+                    result
+                } catch (e: Exception) {
+                    SiteStats.record(host, 0, cacheHit = null)
+                    throw e
+                }
+            }
             try {
                 val result = enqueue(item)
                 mine.complete(result)
-                storeInCache(item, result)
+                storeInCache(item, result, key)
+                SiteStats.record(host, result.body.size.toLong(), cacheHit = false)
                 return result
             } catch (e: Exception) {
                 mine.completeExceptionally(e)
+                SiteStats.record(host, 0, cacheHit = false)
                 throw e
             } finally {
-                inFlight.remove(item.cacheKey(), mine)
+                inFlight.remove(key, mine)
             }
         }
-        return enqueue(item)
+        return try {
+            val result = enqueue(item)
+            SiteStats.record(host, result.body.size.toLong(), cacheHit = null)
+            result
+        } catch (e: Exception) {
+            SiteStats.record(host, 0, cacheHit = null)
+            throw e
+        }
     }
 
-    private fun storeInCache(item: RelayItem, result: RelayResult) {
+    private fun storeInCache(item: RelayItem, result: RelayResult, key: String) {
         if (!settings.cacheEnabled || item.method != "GET" || result.status != 200) return
         val cc = HttpUtil.headerOf(result.headers, "cache-control")?.lowercase().orEmpty()
         if ("no-store" in cc || "private" in cc) return
@@ -141,7 +241,7 @@ class RelayClient(
         if (ttlMs <= 0) return
         synchronized(cache) {
             val old = cache.put(
-                item.cacheKey(),
+                key,
                 CacheEntry(result, System.currentTimeMillis() + ttlMs, result.body.size),
             )
             cacheBytes += result.body.size - (old?.size ?: 0)
@@ -161,7 +261,7 @@ class RelayClient(
             } else if (!flushScheduled) {
                 flushScheduled = true
                 scope.launch {
-                    delay(BATCH_WINDOW_MS)
+                    delay(currentBatchWindowMs())
                     synchronized(pendingLock) {
                         flushScheduled = false
                         flushLocked()
@@ -210,7 +310,8 @@ class RelayClient(
         require(settings.authKey.isNotBlank()) { "Auth key not configured" }
 
         if (settings.parallelRelay && ids.size > 1 && items.size == 1) {
-            // Fan out to every script, first success wins.
+            // Fan out to every script, first success wins. Each executeOn
+            // records its own quota usage, so fan-out counts per script.
             return withContext(Dispatchers.IO) {
                 val jobs = ids.map { id ->
                     async { runCatching { executeOn(id, items) } }
@@ -257,24 +358,66 @@ class RelayClient(
         return pool[Math.floorMod(sniCursor.getAndIncrement(), pool.size)]
     }
 
+    /**
+     * Record quota for one envelope about to be POSTed to [scriptId]
+     * ([items] batch items; admin ops pass 1) and log 80%/95% threshold
+     * crossings once per script per Pacific day.
+     */
+    private fun recordQuota(scriptId: String, items: Int) {
+        QuotaStore.record(scriptId, items, calls = 1)
+        for (threshold in QuotaStore.newlyCrossedThresholds(
+            scriptId, settings.quotaPerDay,
+        )) {
+            val entry = QuotaStore.entry(scriptId)
+            LogStore.log(
+                "quota",
+                "script ${mask(scriptId)} at $threshold% of daily quota " +
+                    "(${entry.items}/${settings.quotaPerDay} items, " +
+                    "resets in ${QuotaStore.resetCountdownMs() / 60_000}m Pacific)",
+            )
+        }
+    }
+
+    /** Add a random `_pad` field when envelope padding is enabled. The
+     *  backend picks known fields only, so `_pad` is ignored there; it
+     *  randomizes envelope length against DPI fingerprinting. */
+    private fun JSONObject.withPadding(): JSONObject {
+        if (settings.envelopePadding) put("_pad", randomPad())
+        return this
+    }
+
+    private fun randomPad(): String {
+        val alphabet =
+            "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        val len = secureRandom.nextInt(MAX_PAD_CHARS + 1) // 0..512
+        return buildString(len) {
+            repeat(len) { append(alphabet[secureRandom.nextInt(alphabet.length)]) }
+        }
+    }
+
     private suspend fun executeOn(scriptId: String, items: List<RelayItem>): List<RelayResult> =
         withContext(Dispatchers.IO) {
             val state = scriptStates.getOrPut(scriptId) { ScriptState(scriptId) }
             state.requests.incrementAndGet()
             publishScriptStats()
             try {
-                val envelope = if (items.size == 1) {
+                val envelope = (if (items.size == 1) {
                     items[0].toJson().apply { put("k", settings.authKey) }
                 } else {
                     JSONObject().apply {
                         put("k", settings.authKey)
                         put("q", JSONArray().apply { items.forEach { put(it.toJson()) } })
                     }
-                }
+                }).withPadding()
                 val payload = envelope.toString().toByteArray(Charsets.UTF_8)
                 StatsStore.onBytes(up = payload.size.toLong())
 
+                // Quota is consumed by the execution attempt: record as
+                // the POST goes out, whatever the outcome.
+                recordQuota(scriptId, items.size)
+                val startedNs = System.nanoTime()
                 val responseBody = postToAppsScript(scriptId, payload)
+                onRttSample((System.nanoTime() - startedNs) / 1_000_000)
                 StatsStore.onBytes(down = responseBody.size.toLong())
 
                 val json = JSONObject(String(responseBody, Charsets.UTF_8))
@@ -319,41 +462,223 @@ class RelayClient(
         return RelayResult(json.optInt("s", 200), headers, body)
     }
 
+    // ── keep-alive connection pool ───────────────────────────────────────
+    // Raw SSLSocket per call before; now connections whose response had
+    // explicit framing (Content-Length or chunked) and no
+    // "Connection: close" are returned to a small pool keyed by SNI
+    // (the SNI is only the DPI-visible front; the real host travels in
+    // the Host header, so a pooled connection serves script.google.com
+    // and the googleusercontent redirect alike — followRedirect reuses
+    // the POST's SNI to hit the same pool slot). The BufferedInputStream
+    // is kept with the socket so any buffered bytes are preserved.
+    // Close-delimited responses are never pooled. Idle TTL 45 s, max 4.
+
+    private class PooledConn(
+        val socket: SSLSocket,
+        val input: BufferedInputStream,
+        val sni: String,
+        val ip: String,
+        @Volatile var idleSinceMs: Long,
+    )
+
+    private val poolLock = Any()
+    private val idlePool = ArrayDeque<PooledConn>() // guarded by poolLock
+    private val prewarmInFlight = AtomicBoolean(false)
+
+    /**
+     * Pre-open [count] TLS connections to the pinned Google IP with
+     * rotating SNI (handshake only, no HTTP request) and park them in
+     * the keep-alive pool, so the first relay POSTs skip TCP+TLS setup.
+     * Non-blocking; call when the proxy/VPN starts or the app comes to
+     * the foreground. No-op for connections already pooled; concurrent
+     * calls collapse into one.
+     */
+    fun prewarm(count: Int = 3) {
+        if (count <= 0) return
+        if (!prewarmInFlight.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                val ip = settings.googleIp
+                val need = synchronized(poolLock) {
+                    prunePoolLocked()
+                    count - idlePool.count { it.ip == ip }
+                }
+                repeat(need.coerceAtLeast(0)) {
+                    val sni = nextSni()
+                    runCatching {
+                        val socket = TlsUtil.connectPinned(ip, 443, sni)
+                        offerIdle(
+                            PooledConn(
+                                socket, BufferedInputStream(socket.inputStream),
+                                sni, ip, System.currentTimeMillis(),
+                            ),
+                        )
+                    }.onFailure {
+                        LogStore.log("relay", "prewarm $sni failed: ${it.message}")
+                    }
+                }
+            } finally {
+                prewarmInFlight.set(false)
+            }
+        }
+    }
+
+    /** Idle pooled connections right now (diagnostics/UI). */
+    fun idlePoolSize(): Int = synchronized(poolLock) {
+        prunePoolLocked()
+        idlePool.size
+    }
+
+    /** Close all idle pooled connections (proxy stop / settings change). */
+    fun closeIdlePool() {
+        synchronized(poolLock) {
+            idlePool.forEach { runCatching { it.socket.close() } }
+            idlePool.clear()
+        }
+    }
+
+    /** Drop expired / wrong-IP / closed idle connections. Holds poolLock. */
+    private fun prunePoolLocked() {
+        val now = System.currentTimeMillis()
+        val ip = settings.googleIp
+        val it = idlePool.iterator()
+        while (it.hasNext()) {
+            val conn = it.next()
+            if (now - conn.idleSinceMs > POOL_TTL_MS ||
+                conn.ip != ip || conn.socket.isClosed
+            ) {
+                runCatching { conn.socket.close() }
+                it.remove()
+            }
+        }
+    }
+
+    /** Borrow a pooled connection for [sni], or open a fresh one.
+     *  Returns the connection and whether it came from the pool. */
+    private fun borrow(sni: String): Pair<PooledConn, Boolean> {
+        synchronized(poolLock) {
+            prunePoolLocked()
+            val idx = idlePool.indexOfFirst { it.sni == sni }
+            if (idx >= 0) return idlePool.removeAt(idx) to true
+        }
+        val ip = settings.googleIp
+        val socket = TlsUtil.connectPinned(ip, 443, sni)
+        return PooledConn(
+            socket, BufferedInputStream(socket.inputStream),
+            sni, ip, System.currentTimeMillis(),
+        ) to false
+    }
+
+    /** Return [conn] to the pool if the response allows reuse, else close. */
+    private fun release(conn: PooledConn, resp: HttpResponse) {
+        if (!isReusable(resp)) {
+            runCatching { conn.socket.close() }
+            return
+        }
+        conn.idleSinceMs = System.currentTimeMillis()
+        offerIdle(conn)
+    }
+
+    private fun offerIdle(conn: PooledConn) {
+        synchronized(poolLock) {
+            prunePoolLocked()
+            if (idlePool.size >= MAX_IDLE_CONNS || conn.ip != settings.googleIp) {
+                runCatching { conn.socket.close() }
+            } else {
+                idlePool.addLast(conn)
+            }
+        }
+    }
+
+    /** Reuse is only safe with explicit response framing and no
+     *  server-requested close; a close-delimited body means the socket
+     *  is already at EOF. */
+    private fun isReusable(resp: HttpResponse): Boolean {
+        val connection = HttpUtil.headerOf(resp.headers, "connection")
+            ?.lowercase().orEmpty()
+        if ("close" in connection) return false
+        val chunked = HttpUtil.headerOf(resp.headers, "transfer-encoding")
+            ?.lowercase()?.contains("chunked") == true
+        val hasLength = HttpUtil.headerOf(resp.headers, "content-length") != null
+        return chunked || hasLength
+    }
+
+    /**
+     * One HTTP request/response exchange over a (possibly pooled)
+     * connection. If a pooled connection turns out stale (server closed
+     * it while idle: write fails, or EOF before any response byte), the
+     * request is retried once on a fresh connection — the envelope never
+     * reached the server in that case, and the relay is at-least-once
+     * anyway (execute() retries on other scripts). Failures after
+     * response bytes started are NOT retried here.
+     */
+    private fun exchange(
+        sni: String,
+        method: String,
+        head: String,
+        payload: ByteArray?,
+    ): HttpResponse {
+        var retried = false
+        while (true) {
+            val (conn, wasPooled) = borrow(sni)
+            var writing = true
+            try {
+                val out = conn.socket.outputStream
+                out.write(head.toByteArray(Charsets.ISO_8859_1))
+                if (payload != null) out.write(payload)
+                out.flush()
+                writing = false
+                val resp = HttpUtil.readResponse(conn.input, method)
+                if (resp == null) {
+                    runCatching { conn.socket.close() }
+                    if (wasPooled && !retried) {
+                        retried = true
+                        continue
+                    }
+                    throw IllegalStateException("no response from $method target")
+                }
+                release(conn, resp)
+                return resp
+            } catch (e: IOException) {
+                runCatching { conn.socket.close() }
+                if (wasPooled && !retried && writing) {
+                    retried = true
+                    continue
+                }
+                throw e
+            }
+        }
+    }
+
     /**
      * POST the envelope to Apps Script over the SNI-fronted tunnel and
      * follow the googleusercontent redirect. Returns the final body.
      */
     private fun postToAppsScript(scriptId: String, payload: ByteArray): ByteArray {
         val sni = nextSni()
-        TlsUtil.connectPinned(settings.googleIp, 443, sni).use { socket ->
-            val out = socket.outputStream
-            val head = buildString {
-                append("POST /macros/s/").append(scriptId).append("/exec HTTP/1.1\r\n")
-                append("Host: script.google.com\r\n")
-                append("Content-Type: application/json\r\n")
-                append("Content-Length: ").append(payload.size).append("\r\n")
-                append("Accept: application/json\r\n")
-                append("Connection: close\r\n\r\n")
-            }
-            out.write(head.toByteArray(Charsets.ISO_8859_1))
-            out.write(payload)
-            out.flush()
-            val input = BufferedInputStream(socket.inputStream)
-            val resp = HttpUtil.readResponse(input, "POST")
-                ?: throw IllegalStateException("no response from Apps Script")
-            if (resp.status in 301..308) {
-                val location = HttpUtil.headerOf(resp.headers, "location")
-                    ?: throw IllegalStateException("redirect without Location")
-                return followRedirect(location)
-            }
-            if (resp.status !in 200..299) {
-                throw IllegalStateException("Apps Script HTTP ${resp.status}")
-            }
-            return resp.body
+        val head = buildString {
+            append("POST /macros/s/").append(scriptId).append("/exec HTTP/1.1\r\n")
+            append("Host: script.google.com\r\n")
+            append("Content-Type: application/json\r\n")
+            append("Content-Length: ").append(payload.size).append("\r\n")
+            append("Accept: application/json\r\n")
+            append("Connection: keep-alive\r\n\r\n")
         }
+        val resp = exchange(sni, "POST", head, payload)
+        if (resp.status in 301..308) {
+            val location = HttpUtil.headerOf(resp.headers, "location")
+                ?: throw IllegalStateException("redirect without Location")
+            // Same SNI as the POST: the just-released connection is in
+            // that pool slot and gets reused for the redirect leg.
+            return followRedirect(location, sni)
+        }
+        if (resp.status !in 200..299) {
+            throw IllegalStateException("Apps Script HTTP ${resp.status}")
+        }
+        return resp.body
     }
 
-    private fun followRedirect(location: String): ByteArray {
+    private fun followRedirect(location: String, sni: String): ByteArray {
         val uri = URI(location)
         val host = uri.host ?: throw IllegalStateException("bad redirect host")
         val port = if (uri.port > 0) uri.port else 443
@@ -361,29 +686,24 @@ class RelayClient(
             (uri.rawQuery?.let { "?$it" } ?: "")
         // The redirect target is a Google host: reach it through the same
         // pinned-IP + fronted-SNI tunnel, real host inside.
-        TlsUtil.connectPinned(settings.googleIp, 443, nextSni()).use { socket ->
-            val out = socket.outputStream
-            val head = buildString {
-                append("GET ").append(path).append(" HTTP/1.1\r\n")
-                append("Host: ").append(host)
-                if (port != 443) append(':').append(port)
-                append("\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
-            }
-            out.write(head.toByteArray(Charsets.ISO_8859_1))
-            out.flush()
-            val resp = HttpUtil.readResponse(BufferedInputStream(socket.inputStream), "GET")
-                ?: throw IllegalStateException("no response from redirect target")
-            if (resp.status !in 200..299) {
-                throw IllegalStateException("redirect target HTTP ${resp.status}")
-            }
-            return resp.body
+        val head = buildString {
+            append("GET ").append(path).append(" HTTP/1.1\r\n")
+            append("Host: ").append(host)
+            if (port != 443) append(':').append(port)
+            append("\r\nAccept: application/json\r\nConnection: keep-alive\r\n\r\n")
         }
+        val resp = exchange(sni, "GET", head, payload = null)
+        if (resp.status !in 200..299) {
+            throw IllegalStateException("redirect target HTTP ${resp.status}")
+        }
+        return resp.body
     }
 
     /**
      * Outbound-management op through the Apps Script relay envelope:
      * {k:authKey, op, admin:adminKey, data} -> worker JSON response.
      * Preferred management path (workers.dev may be filtered).
+     * Counts as 1 quota call + 1 item per attempt.
      */
     suspend fun adminOp(op: String, data: JSONObject): JSONObject {
         val ids = settings.scriptIds.filter { it.isNotBlank() }
@@ -395,12 +715,13 @@ class RelayClient(
             put("op", op)
             put("admin", settings.adminKey)
             put("data", data)
-        }
+        }.withPadding()
         val payload = envelope.toString().toByteArray(Charsets.UTF_8)
         var lastError: Exception? = null
         repeat(minOf(ids.size, 3)) {
             val id = nextScript(ids)
             try {
+                recordQuota(id, items = 1)
                 val body = withContext(Dispatchers.IO) { postToAppsScript(id, payload) }
                 val json = JSONObject(String(body, Charsets.UTF_8))
                 json.optString("e").takeIf { it.isNotBlank() }?.let {
@@ -416,6 +737,36 @@ class RelayClient(
             }
         }
         throw lastError ?: IllegalStateException("admin op failed")
+    }
+
+    /**
+     * Send ONE raw envelope item (tunnel op) and return its raw result
+     * object, WITHOUT throwing on a per-item `e` (caller interprets).
+     * Single attempt, no batch/cache/retry: retrying a tunnel write
+     * duplicates bytes, retrying a read can drop drained bytes.
+     * Counts 1 quota item + 1 call.
+     */
+    suspend fun sendEnvelopeItem(item: JSONObject): JSONObject {
+        val ids = settings.scriptIds.filter { it.isNotBlank() }
+        require(ids.isNotEmpty()) { "No Apps Script deployment ID configured" }
+        require(settings.authKey.isNotBlank()) { "Auth key not configured" }
+        val envelope = JSONObject().apply {
+            put("k", settings.authKey)
+            put("q", org.json.JSONArray().put(item))
+        }.withPadding()
+        val id = nextScript(ids)
+        recordQuota(id, items = 1)
+        val body = withContext(Dispatchers.IO) {
+            postToAppsScript(id, envelope.toString().toByteArray(Charsets.UTF_8))
+        }
+        StatsStore.onBytes(up = 0, down = body.size.toLong())
+        val json = JSONObject(String(body, Charsets.UTF_8))
+        val q = json.optJSONArray("q")
+        if (q != null && q.length() > 0) return q.getJSONObject(0)
+        json.optString("e").takeIf { it.isNotBlank() }?.let {
+            return JSONObject().put("e", it)
+        }
+        return JSONObject().put("e", "unexpected tunnel envelope response")
     }
 
     fun scriptStatuses(): List<ScriptStatus> =
@@ -436,6 +787,21 @@ class RelayClient(
 
     companion object {
         private const val MAX_BATCH = 40
-        private const val BATCH_WINDOW_MS = 30L
+        private const val MAX_PAD_CHARS = 512
+        private const val MAX_IDLE_CONNS = 4
+        private const val POOL_TTL_MS = 45_000L
+        private val secureRandom = SecureRandom()
     }
+}
+
+/** Host of [url] lowercased, "" if unparseable (SiteStats ignores ""). */
+private fun hostOf(url: String): String {
+    runCatching { URI(url).host }.getOrNull()
+        ?.takeIf { it.isNotBlank() }?.let { return it.lowercase() }
+    // URI.host is null for hosts it rejects (e.g. underscores); parse
+    // the authority manually as a fallback.
+    return url.substringAfter("://", "")
+        .substringBefore('/').substringBefore('?').substringBefore('#')
+        .substringAfter('@').substringBefore(':')
+        .trim().lowercase()
 }

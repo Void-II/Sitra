@@ -40,6 +40,25 @@
  *     admin key transits Google — prefer the direct path when reachable
  *     and use a separate ADMIN_KEY distinct from AUTH_KEY.
  *
+ * Tunnel mode (v0.6.0, phase 2.0 — raw TCP via Durable Objects):
+ *   An envelope item carrying `t` instead of `u` is a tunnel op against
+ *   a persistent TCP connection held by a TunnelSession Durable Object
+ *   (one DO instance per session id, env.TUNNEL binding):
+ *     {t:{op:"open",  sid, host, port}}        -> {t:{op,sid,ok,host,port}}
+ *     {t:{op:"write", sid, data:"<base64>"}}   -> {t:{op,sid,ok,written}}
+ *     {t:{op:"read",  sid, wait:<ms>}}         -> {t:{op,sid,ok,data,closed}}
+ *     {t:{op:"close", sid}}                    -> {t:{op,sid,ok,closed:true}}
+ *     any failure                              -> {e:"..."} (per item)
+ *   sid: client-generated, 8-64 chars [A-Za-z0-9._-], unique per live
+ *   connection (UUID or 32+ hex chars recommended). Read long-polls up
+ *   to `wait` ms (default 15000, capped 20000) and returns at most
+ *   256 KiB per item; write chunks are at most 256 KiB. TCP only (no
+ *   UDP, no half-close), direct from the DO (outbound `o` is ignored
+ *   for tunnel items in phase 2.0). Requires deploying with wrangler
+ *   (DO binding TUNNEL) — dashboard paste cannot create the binding;
+ *   without it tunnel items return a clear "not configured" error and
+ *   all phase-1 traffic keeps working. See README "Tunnel mode".
+ *
  * Known limitations (see README.md for detail):
  *   - https targets via http-proxy/socks5 use connect() + startTls().
  *     On Cloudflare's production edge the SNI sent by startTls may be
@@ -47,9 +66,10 @@
  *     expectedServerHostname, so some targets reject the handshake or
  *     serve the wrong cert. http targets via proxy, and https via direct,
  *     are unaffected.
- *   - vless-ws carries plaintext HTTP only in phase 1. https targets need
- *     TLS-inside-VLESS (raw TCP tunnel), which is phase 2 (Durable Object
- *     tunnel mode). They return a clear per-item error, never a silent fail.
+ *   - vless-ws carries plaintext HTTP only. https targets need
+ *     TLS-inside-VLESS; they return a clear per-item error, never a
+ *     silent fail. (Tunnel mode gives raw TCP direct from the DO, so
+ *     the client can run its own TLS end-to-end — but not via VLESS.)
  *   - connect() cannot dial Cloudflare IP ranges, so a proxy/VLESS server
  *     hosted behind Cloudflare IPs is unreachable via socks5/http-proxy
  *     outbounds (vless-ws via fetch Upgrade is fine — that's the point).
@@ -104,6 +124,15 @@ const KV_KEY = 'outbounds';
 const KV_CACHE_TTL_MS = 10000; // in-isolate cache; saves KV read quota
 const PROBE_URL = 'http://example.com/';
 const OUTBOUND_TYPES = new Set(['direct', 'http-proxy', 'socks5', 'vless-ws']);
+
+// Tunnel mode (phase 2.0). Chunk caps keep one envelope item comfortably
+// inside Apps Script payload limits after base64 (+33%).
+const TUNNEL_MAX_CHUNK_BYTES = 256 * 1024;  // per write item / read result
+const TUNNEL_BUFFER_CAP_BYTES = 1024 * 1024; // per-session DO read buffer
+const TUNNEL_MAX_WAIT_MS = 20000;            // read long-poll cap
+const TUNNEL_DEFAULT_WAIT_MS = 15000;
+const TUNNEL_IDLE_TIMEOUT_MS = 120000;       // no op for 120 s -> close
+const TUNNEL_OPS = new Set(['open', 'write', 'read', 'close']);
 
 const SCRUB_HEADERS = new Set([
   'host', 'content-length', 'connection', 'proxy-connection', 'keep-alive',
@@ -565,6 +594,8 @@ function maskSecret(value) {
 async function processOne(item, ctx, redirectDepth = 0) {
   try {
     if (!item || typeof item !== 'object') return { e: 'item is not an object' };
+    // Tunnel item: `t` wins over `u`/`o`/`d` (raw TCP, phase 2.0).
+    if (item.t !== undefined) return await processTunnel(item.t, ctx);
     const url = parseTargetUrl(item.u);
     if (url.error) return { e: url.error };
     if (BLOCKED_HOSTS.has(url.hostname.toLowerCase())) {
@@ -665,6 +696,415 @@ function normalizeItem(item, url) {
 
 function envelope(status, headers, bodyBytes) {
   return { s: status, h: headers, b: bytesToBase64(bodyBytes) };
+}
+
+// ── Tunnel mode (phase 2.0): raw TCP via Durable Objects ─────────────────────
+//
+// One TunnelSession DO instance per client session id (idFromName(sid))
+// holds one outbound TCP socket (cloudflare:sockets connect()) plus a
+// bounded in-memory read buffer. The client drives it with envelope
+// items {t:{op,sid,...}} relayed through Apps Script exactly like HTTP
+// items — same AUTH_KEY envelope, same batching. Internal Worker->DO
+// routes (never exposed externally; the DO is only reachable via the
+// TUNNEL binding): POST /open {sid,host,port} | /write {sid,data} |
+// /read {sid,waitMs} | /close {sid}. DO replies {ok:true,...} | {e}.
+//
+// Semantics the client relies on:
+//   - open on a live sid errors ("already open"); after close / remote
+//     EOF+drain / idle expiry the sid may be reused for a new open.
+//   - read returns buffered data immediately (<=256 KiB), else waits up
+//     to waitMs for the first byte. Timeout is NOT an error:
+//     {data:"", closed:false}. closed:true means the remote closed AND
+//     the buffer is fully drained (the final data chunk carries it).
+//   - write after remote close, or any op (except close) on an unknown
+//     / idle-expired sid, errors. close is idempotent (always ok) and
+//     discards unread buffered data.
+//   - No half-close: client close and remote FIN both end the session
+//     (writes after remote EOF error). UDP is not supported.
+//   - State is in-memory only. If Cloudflare evicts/restarts the DO
+//     instance the socket dies with it; the next op reports
+//     "not found or expired" and the client must re-open.
+
+/** Validate a tunnel item `t`. Returns {t: cleaned} | {error}. */
+function validateTunnelItem(t) {
+  if (!t || typeof t !== 'object' || Array.isArray(t)) {
+    return { error: 'tunnel: item.t must be an object {op,sid,...}' };
+  }
+  if (!TUNNEL_OPS.has(t.op)) {
+    return { error: `tunnel: op must be one of: ${[...TUNNEL_OPS].join(', ')}` };
+  }
+  if (typeof t.sid !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{7,63}$/.test(t.sid)) {
+    return { error: 'tunnel: sid must be 8-64 chars: letters, digits, dot, dash, underscore' };
+  }
+  const clean = { op: t.op, sid: t.sid };
+  if (t.op === 'open') {
+    const colonCount = typeof t.host === 'string'
+      ? (t.host.match(/:/g) || []).length : 0;
+    if (typeof t.host !== 'string' || !t.host || t.host.length > 255 ||
+        /\s/.test(t.host) || t.host.includes('/') || t.host.includes('://') ||
+        (colonCount === 1 && !t.host.startsWith('['))) {
+      return { error: 'tunnel: host must be a hostname or IP (no scheme/port)' };
+    }
+    const port = Number(t.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { error: 'tunnel: port must be an integer 1-65535' };
+    }
+    if (port === 25) {
+      return { error: 'tunnel: port 25 is blocked by Cloudflare connect()' };
+    }
+    clean.host = t.host.replace(/^\[|\]$/g, '');
+    clean.port = port;
+  }
+  if (t.op === 'write') {
+    if (typeof t.data !== 'string') {
+      return { error: 'tunnel: write requires data (base64 string)' };
+    }
+    // base64 expands 3 bytes -> 4 chars; reject oversize before decoding.
+    if (t.data.length > Math.ceil(TUNNEL_MAX_CHUNK_BYTES / 3) * 4) {
+      return { error: `tunnel: write chunk too large (max ${TUNNEL_MAX_CHUNK_BYTES} bytes)` };
+    }
+    clean.data = t.data;
+  }
+  if (t.op === 'read') {
+    const wait = t.wait === undefined ? TUNNEL_DEFAULT_WAIT_MS : Number(t.wait);
+    if (!Number.isFinite(wait) || wait < 0) {
+      return { error: 'tunnel: wait must be a non-negative number of ms' };
+    }
+    clean.waitMs = Math.min(Math.floor(wait), TUNNEL_MAX_WAIT_MS);
+  }
+  return { t: clean };
+}
+
+/** Dispatch one validated tunnel item to its TunnelSession DO. */
+async function processTunnel(rawT, ctx) {
+  const checked = validateTunnelItem(rawT);
+  if (checked.error) return { e: checked.error };
+  const t = checked.t;
+  if (t.op === 'open') {
+    if (BLOCKED_HOSTS.has(t.host.toLowerCase())) {
+      return { e: 'tunnel: target host is blocked' };
+    }
+    if (t.host.toLowerCase() === ctx.selfHost) {
+      return { e: 'tunnel: loop guard: target is this worker' };
+    }
+  }
+  const ns = ctx.env && ctx.env.TUNNEL;
+  if (!ns || typeof ns.idFromName !== 'function' ||
+      typeof ns.get !== 'function') {
+    return {
+      e: 'tunnel not configured: deploy with wrangler (DO binding TUNNEL)',
+    };
+  }
+  let resp;
+  try {
+    const stub = ns.get(ns.idFromName(t.sid));
+    resp = await stub.fetch(`https://tunnel.internal/${t.op}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(t),
+    });
+  } catch (err) {
+    return { e: `tunnel: DO dispatch failed: ${err && err.message ? err.message : err}` };
+  }
+  let body;
+  try {
+    body = await resp.json();
+  } catch {
+    return { e: `tunnel: bad DO response (HTTP ${resp && resp.status})` };
+  }
+  if (!body || typeof body !== 'object') {
+    return { e: 'tunnel: bad DO response (not an object)' };
+  }
+  if (body.e) return { e: String(body.e) };
+  const out = { op: t.op, sid: t.sid, ok: true };
+  if (t.op === 'open') { out.host = t.host; out.port = t.port; }
+  if (t.op === 'write') out.written = typeof body.written === 'number' ? body.written : 0;
+  if (t.op === 'read') {
+    out.data = typeof body.data === 'string' ? body.data : '';
+    out.closed = body.closed === true;
+  }
+  if (t.op === 'close') out.closed = true;
+  return { t: out };
+}
+
+/**
+ * Durable Object holding one tunnel TCP session. All state is
+ * in-memory (socket, read buffer); SQLite storage exists only because
+ * the free plan requires sqlite-backed classes and alarms need it.
+ */
+export class TunnelSession {
+  constructor(state, env) {
+    this.state = state;
+    this.env = env;
+    this.reset();
+  }
+
+  reset() {
+    this.socket = null;
+    this.writer = null;
+    this.chunks = [];          // Uint8Array queue from the socket reader
+    this.bufferedBytes = 0;
+    this.everOpened = false;   // distinguishes unknown sid from closed
+    this.remoteClosed = false; // EOF/error from the target
+    this.lastAccess = 0;
+    this.alarmAt = 0;
+    this.waiters = new Set();  // pending read long-polls: resolve fns
+    this.drainWaiters = new Set(); // reader pump paused on a full buffer
+  }
+
+  async fetch(request) {
+    try {
+      const path = new URL(request.url).pathname;
+      let body = {};
+      try { body = await request.json(); } catch { /* handled below */ }
+      if (!body || typeof body !== 'object') body = {};
+      switch (path) {
+        case '/open': return jsonResponse(await this.opOpen(body));
+        case '/write': return jsonResponse(await this.opWrite(body));
+        case '/read': return jsonResponse(await this.opRead(body));
+        case '/close': return jsonResponse(await this.opClose(body));
+        default: return jsonResponse({ e: `tunnel: unknown DO route ${path}` }, 404);
+      }
+    } catch (err) {
+      return jsonResponse(
+        { e: `tunnel: DO error: ${err && err.message ? err.message : err}` }, 500);
+    }
+  }
+
+  /** Idle cleanup: alarm fires 120 s after the last op (see touch()). */
+  async alarm() {
+    this.alarmAt = 0;
+    if (!this.everOpened) return;
+    const idleFor = Date.now() - this.lastAccess;
+    if (idleFor >= TUNNEL_IDLE_TIMEOUT_MS) {
+      await this.teardown();
+      this.reset();
+    } else {
+      // Touched since the alarm was set: re-arm for the remainder.
+      this.scheduleAlarm(this.lastAccess + TUNNEL_IDLE_TIMEOUT_MS);
+    }
+  }
+
+  touch() {
+    this.lastAccess = Date.now();
+    // Re-arming the alarm is a storage write; only do it when the
+    // pending alarm would fire within half the idle window. alarm()
+    // re-checks lastAccess, so an early fire is harmless.
+    if (this.alarmAt < this.lastAccess + TUNNEL_IDLE_TIMEOUT_MS / 2) {
+      this.scheduleAlarm(this.lastAccess + TUNNEL_IDLE_TIMEOUT_MS);
+    }
+  }
+
+  scheduleAlarm(at) {
+    this.alarmAt = at;
+    try {
+      const p = this.state.storage.setAlarm(at);
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch { /* alarm unavailable (tests): lastAccess check still applies on ops */ }
+  }
+
+  /** True if the session idle-expired since the last op; resets state. */
+  async expireIfIdle() {
+    if (this.everOpened && this.lastAccess &&
+        Date.now() - this.lastAccess >= TUNNEL_IDLE_TIMEOUT_MS) {
+      await this.teardown();
+      this.reset();
+      return true;
+    }
+    return false;
+  }
+
+  async opOpen(body) {
+    await this.expireIfIdle();
+    if (this.socket && !this.remoteClosed) {
+      return { e: `tunnel session already open: ${body.sid}` };
+    }
+    if (this.everOpened && this.bufferedBytes > 0) {
+      // Remote closed but client hasn't drained: reopening would
+      // silently drop unread bytes. Make the client read/close first.
+      return { e: `tunnel session closed with unread data: ${body.sid} (read or close first)` };
+    }
+    await this.teardown();
+    this.reset();
+    let socket;
+    try {
+      socket = connect(
+        { hostname: body.host, port: body.port },
+        { allowHalfOpen: false, secureTransport: 'off' });
+      // Wait for the TCP handshake so open errors surface here, not on
+      // the first write/read. (The client speaks TLS itself if needed;
+      // the DO is a dumb byte pipe.)
+      if (socket.opened) await socket.opened;
+    } catch (err) {
+      return {
+        e: `tunnel connect failed: ${body.host}:${body.port}: ` +
+           `${err && err.message ? err.message : err}`,
+      };
+    }
+    this.socket = socket;
+    this.writer = socket.writable.getWriter();
+    this.everOpened = true;
+    this.touch();
+    const pump = this.pumpReader(socket);
+    if (this.state && typeof this.state.waitUntil === 'function') {
+      this.state.waitUntil(pump);
+    }
+    return { ok: true };
+  }
+
+  async opWrite(body) {
+    if (await this.expireIfIdle() || !this.everOpened) {
+      return { e: `tunnel session not found or expired: ${body.sid}` };
+    }
+    this.touch();
+    if (!this.socket || this.remoteClosed) {
+      return { e: `tunnel session closed: ${body.sid}` };
+    }
+    let bytes;
+    try {
+      bytes = base64ToBytes(body.data || '');
+    } catch {
+      return { e: 'tunnel: write data is not valid base64' };
+    }
+    if (bytes.length > TUNNEL_MAX_CHUNK_BYTES) {
+      return { e: `tunnel: write chunk too large (max ${TUNNEL_MAX_CHUNK_BYTES} bytes)` };
+    }
+    if (bytes.length === 0) return { ok: true, written: 0 };
+    try {
+      // Awaited write = stream backpressure toward the target; a stuck
+      // target stalls this item, bounded by the Apps Script/Worker
+      // invocation limits upstream.
+      await this.writer.write(bytes);
+    } catch (err) {
+      this.remoteClosed = true;
+      this.wakeAll();
+      return { e: `tunnel write failed: ${err && err.message ? err.message : err}` };
+    }
+    return { ok: true, written: bytes.length };
+  }
+
+  async opRead(body) {
+    if (await this.expireIfIdle() || !this.everOpened) {
+      return { e: `tunnel session not found or expired: ${body.sid}` };
+    }
+    const waitMs = Math.min(
+      Math.max(0, Number(body.waitMs) || 0), TUNNEL_MAX_WAIT_MS);
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      this.touch();
+      if (this.bufferedBytes > 0) {
+        const data = this.drain(TUNNEL_MAX_CHUNK_BYTES);
+        return {
+          ok: true,
+          data: bytesToBase64(data),
+          closed: this.remoteClosed && this.bufferedBytes === 0,
+        };
+      }
+      if (this.remoteClosed || !this.socket) {
+        return { ok: true, data: '', closed: true };
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return { ok: true, data: '', closed: false };
+      await this.waitForData(remaining);
+    }
+  }
+
+  async opClose(body) {
+    // Idempotent by design: closing an unknown/expired/closed sid is
+    // ok, so client cleanup paths never need to track exact state.
+    await this.teardown();
+    this.reset();
+    return { ok: true, closed: true };
+  }
+
+  /** Socket reader pump: fills the bounded buffer, wakes long-polls. */
+  async pumpReader(socket) {
+    const reader = socket.readable.getReader();
+    try {
+      for (;;) {
+        // Backpressure: stop pulling from the socket while the client
+        // is behind; the TCP receive window then throttles the target.
+        // (A single socket chunk may push us past the cap; we pause
+        // before the NEXT read, so memory stays ~cap + one chunk.)
+        while (this.socket === socket &&
+               this.bufferedBytes >= TUNNEL_BUFFER_CAP_BYTES) {
+          await new Promise((resolve) => this.drainWaiters.add(resolve));
+        }
+        if (this.socket !== socket) return; // superseded / closed
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (value && value.length) {
+          this.chunks.push(value);
+          this.bufferedBytes += value.length;
+          this.wakeAll();
+        }
+      }
+    } catch {
+      // Socket error/reset: same client-visible state as EOF.
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+      if (this.socket === socket) {
+        this.remoteClosed = true;
+        this.wakeAll();
+      }
+    }
+  }
+
+  /** Take up to `max` bytes from the buffer queue. */
+  drain(max) {
+    const parts = [];
+    let taken = 0;
+    while (this.chunks.length && taken < max) {
+      const head = this.chunks[0];
+      if (head.length <= max - taken) {
+        parts.push(head);
+        taken += head.length;
+        this.chunks.shift();
+      } else {
+        parts.push(head.slice(0, max - taken));
+        this.chunks[0] = head.slice(max - taken);
+        taken = max;
+      }
+    }
+    this.bufferedBytes -= taken;
+    if (this.bufferedBytes < TUNNEL_BUFFER_CAP_BYTES) this.wakeDrain();
+    return concatBytes(parts);
+  }
+
+  waitForData(ms) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.waiters.delete(done);
+        resolve();
+      }, ms);
+      const done = () => { clearTimeout(timer); resolve(); };
+      this.waiters.add(done);
+    });
+  }
+
+  wakeAll() {
+    const waiters = [...this.waiters];
+    this.waiters.clear();
+    for (const resolve of waiters) resolve();
+  }
+
+  wakeDrain() {
+    const waiters = [...this.drainWaiters];
+    this.drainWaiters.clear();
+    for (const resolve of waiters) resolve();
+  }
+
+  async teardown() {
+    const socket = this.socket;
+    this.socket = null;
+    this.writer = null;
+    this.wakeAll();
+    this.wakeDrain();
+    if (socket) {
+      try { await socket.close(); } catch { /* already closed */ }
+    }
+  }
 }
 
 // ── direct ───────────────────────────────────────────────────────────────────
@@ -1403,5 +1843,6 @@ if (typeof module !== 'undefined' && module.exports) {
     loadOutbounds, loadOutboundsWithSources, readKvOutbounds,
     clearOutboundsCache, validateOutboundDef, maskOutbound, maskSecret,
     handleApiRequest, dispatchOp, isAdmin, adminKeyFor, handleRequest,
+    processOne, processTunnel, validateTunnelItem, TunnelSession,
   };
 }

@@ -9,6 +9,7 @@ import com.gnet.app.core.OutboundTestResult
 import com.gnet.app.core.ProbeResult
 import com.gnet.app.core.Probes
 import com.gnet.app.core.RelayClient
+import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.Outbound
@@ -167,8 +168,134 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun scanGoogleIps() = runProbe("Scanning Google IPs…") {
-        Probes.scanGoogleIps(settings.value)
+    // ── Google IP scan / auto-detect ─────────────────────────────────────
+
+    private val _ipScanResults =
+        MutableStateFlow<List<ProbeResult>>(emptyList())
+    val ipScanResults: StateFlow<List<ProbeResult>> = _ipScanResults
+
+    /** (done, total) while a scan runs; null when idle. */
+    private val _ipScanProgress = MutableStateFlow<Pair<Int, Int>?>(null)
+    val ipScanProgress: StateFlow<Pair<Int, Int>?> = _ipScanProgress
+
+    private val _googleIpMessage = MutableStateFlow<String?>(null)
+    val googleIpMessage: StateFlow<String?> = _googleIpMessage
+
+    fun scanGoogleIps() {
+        if (_ipScanProgress.value != null) return
+        _ipScanProgress.value = 0 to Probes.GOOGLE_FRONTEND_IPS.size
+        _googleIpMessage.value = null
+        viewModelScope.launch {
+            val results = runCatching {
+                Probes.scanGoogleIps(settings.value) { done, total ->
+                    _ipScanProgress.value = done to total
+                }
+            }.getOrElse {
+                listOf(ProbeResult("error", false, 0, it.message ?: "failed"))
+            }
+            _ipScanResults.value = results
+            _probeResults.value = results
+            _ipScanProgress.value = null
+        }
+    }
+
+    /** Resolve www.google.com and pin the result as googleIp. */
+    fun autoDetectGoogleIp() {
+        if (_ipScanProgress.value != null) return
+        _googleIpMessage.value = "Resolving www.google.com…"
+        viewModelScope.launch {
+            val ip = withContext(Dispatchers.IO) {
+                Probes.autoDetectGoogleIp()
+            }
+            if (ip != null) {
+                update { it.copy(googleIp = ip) }
+                _googleIpMessage.value =
+                    "Auto-detected $ip and saved as the Google IP. " +
+                        "If DNS is poisoned/filtered this address can " +
+                        "be wrong — prefer Scan IPs and pick a fast, " +
+                        "working result."
+                LogStore.log("scan-ips", "auto-detected googleIp=$ip")
+            } else {
+                _googleIpMessage.value =
+                    "Could not resolve www.google.com — DNS may be " +
+                        "poisoned or blocked. Try Scan IPs instead."
+                LogStore.log("scan-ips", "auto-detect failed")
+            }
+        }
+    }
+
+    // ── Fronting groups ──────────────────────────────────────────────────
+
+    private val _frontingTests =
+        MutableStateFlow<Map<String, ProbeResult>>(emptyMap())
+    val frontingTests: StateFlow<Map<String, ProbeResult>> = _frontingTests
+
+    private val _frontingTesting = MutableStateFlow<Set<String>>(emptySet())
+    val frontingTesting: StateFlow<Set<String>> = _frontingTesting
+
+    private val _frontingMessage = MutableStateFlow<String?>(null)
+    val frontingMessage: StateFlow<String?> = _frontingMessage
+
+    fun testFrontingGroup(group: FrontingGroup) {
+        if (group.name in _frontingTesting.value) return
+        _frontingTesting.value = _frontingTesting.value + group.name
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { Probes.testFrontingGroup(group) }
+                    .getOrElse {
+                        ProbeResult(
+                            group.name, false, 0, it.message ?: "failed",
+                        )
+                    }
+            }
+            _frontingTests.value = _frontingTests.value +
+                (group.name to result)
+            _frontingTesting.value = _frontingTesting.value - group.name
+            LogStore.log(
+                "fronting",
+                "${group.name}: " +
+                    if (result.ok) "OK ${result.latencyMs}ms (${result.detail})"
+                    else "FAIL (${result.detail})",
+            )
+        }
+    }
+
+    /** DNS-resolve the group's front SNI and pin it as frontIp. */
+    fun reResolveFrontingGroup(group: FrontingGroup) {
+        if (group.name in _frontingTesting.value) return
+        _frontingTesting.value = _frontingTesting.value + group.name
+        _frontingMessage.value = null
+        viewModelScope.launch {
+            val ip = withContext(Dispatchers.IO) {
+                Probes.resolveHost(group.frontSni)
+            }
+            _frontingTesting.value = _frontingTesting.value - group.name
+            if (ip != null) {
+                update { s ->
+                    s.copy(
+                        frontingGroups = s.frontingGroups.map {
+                            if (it.name == group.name) {
+                                it.copy(frontIp = ip)
+                            } else it
+                        },
+                    )
+                }
+                _frontingMessage.value =
+                    "${group.name}: ${group.frontSni} → $ip (pinned)"
+                LogStore.log(
+                    "fronting",
+                    "${group.name}: re-resolved ${group.frontSni} → $ip",
+                )
+            } else {
+                _frontingMessage.value =
+                    "${group.name}: could not resolve ${group.frontSni} " +
+                        "(DNS may be poisoned/blocked)"
+                LogStore.log(
+                    "fronting",
+                    "${group.name}: resolve ${group.frontSni} failed",
+                )
+            }
+        }
     }
 
     private fun runProbe(label: String, block: suspend () -> List<ProbeResult>) {

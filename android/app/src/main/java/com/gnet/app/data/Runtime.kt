@@ -9,19 +9,69 @@ import java.util.Date
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
-/** In-memory log ring buffer shown in the Logs tab. */
+/** In-memory log ring buffer shown in the Logs tab.
+ *
+ * Identical tag+message repeated within [DEDUPE_WINDOW_MS] is suppressed
+ * and folded into the original line as a " (×N)" suffix (updated live),
+ * so retry storms (CA rejections, pipe failures) don't flood the tab.
+ * The rendered line format is unchanged, so the Logs parser, search and
+ * share keep working. */
 object LogStore {
     private const val MAX_LINES = 500
+    private const val DEDUPE_WINDOW_MS = 10_000L
+    private const val MAX_DEDUPE_KEYS = 64
     private val _lines = MutableStateFlow<List<String>>(emptyList())
     val lines: StateFlow<List<String>> = _lines.asStateFlow()
     private val fmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+    private val lock = Any()
+
+    private class Recent(
+        val base: String,
+        var rendered: String,
+        var lastAtMs: Long,
+        var count: Int,
+    )
+
+    // Insertion-ordered, capped; guarded by [lock] (fmt is not
+    // thread-safe either, so formatting happens under the lock too).
+    private val recent = LinkedHashMap<String, Recent>()
 
     fun log(tag: String, message: String) {
-        val line = "${fmt.format(Date())} [$tag] $message"
-        _lines.update { (it + line).takeLast(MAX_LINES) }
+        synchronized(lock) {
+            val now = System.currentTimeMillis()
+            val key = "$tag\u0000$message"
+            val seen = recent[key]
+            if (seen != null && now - seen.lastAtMs <= DEDUPE_WINDOW_MS) {
+                seen.lastAtMs = now
+                seen.count++
+                val updated = seen.base + " (×${seen.count})"
+                val lines = _lines.value
+                val idx = lines.lastIndexOf(seen.rendered)
+                if (idx >= 0) {
+                    _lines.value = lines.toMutableList()
+                        .apply { this[idx] = updated }
+                    seen.rendered = updated
+                    return
+                }
+                // Original line scrolled out of the ring; fall through
+                // and emit a fresh line.
+                recent.remove(key)
+            }
+            val line = "${fmt.format(Date(now))} [$tag] $message"
+            recent[key] = Recent(line, line, now, 1)
+            while (recent.size > MAX_DEDUPE_KEYS) {
+                recent.remove(recent.keys.first())
+            }
+            _lines.update { (it + line).takeLast(MAX_LINES) }
+        }
     }
 
-    fun clear() { _lines.value = emptyList() }
+    fun clear() {
+        synchronized(lock) {
+            recent.clear()
+            _lines.value = emptyList()
+        }
+    }
 }
 
 data class ScriptStatus(
