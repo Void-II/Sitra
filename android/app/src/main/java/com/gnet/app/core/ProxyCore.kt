@@ -256,7 +256,11 @@ class ProxyCore(
                 // HTTP/1.1 and every HTTPS page breaks (plain HTTP still
                 // works — the exact symptom reported). Pin http/1.1.
                 if (Build.VERSION.SDK_INT >= 29) {
-                    setApplicationProtocols(arrayOf("http/1.1"))
+                    // Android SSLSocket has no setApplicationProtocols;
+                    // ALPN is set through SSLParameters (API 29+).
+                    sslParameters = sslParameters.apply {
+                        applicationProtocols = arrayOf("http/1.1")
+                    }
                 }
                 enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
                     .filter { it in supportedProtocols }

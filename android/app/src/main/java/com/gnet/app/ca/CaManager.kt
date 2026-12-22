@@ -164,9 +164,12 @@ class CaManager(private val context: Context) {
             KeyUsage(KeyUsage.keyCertSign or KeyUsage.cRLSign),
         )
         val caSpki = SubjectPublicKeyInfo.getInstance(keyPair.public.encoded)
+        // SKI = SHA-1 of the subjectPublicKey BIT STRING contents.
+        val skiDigest = java.security.MessageDigest.getInstance("SHA-1")
+            .digest(caSpki.publicKeyData.bytes)
         builder.addExtension(
             Extension.subjectKeyIdentifier, false,
-            SubjectKeyIdentifier(caSpki),
+            SubjectKeyIdentifier(skiDigest),
         )
         builder.addExtension(
             Extension.authorityKeyIdentifier, false,
