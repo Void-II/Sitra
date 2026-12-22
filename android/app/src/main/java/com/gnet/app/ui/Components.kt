@@ -61,8 +61,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -76,8 +79,8 @@ import com.gnet.app.data.QuotaStore
 import com.gnet.app.data.SiteStats
 import kotlinx.coroutines.delay
 
-val CardShape = RoundedCornerShape(24.dp)
-val PillShape = RoundedCornerShape(percent = 50)
+val CardShape = RoundedCornerShape(8.dp)
+val PillShape = RoundedCornerShape(6.dp)
 
 /**
  * Info icon button: explanatory text lives behind this instead of
@@ -185,71 +188,109 @@ fun rememberPressScale(): Pair<MutableInteractionSource, Modifier> {
 
 
 /**
- * B3 loop-G logo drawn on Canvas: open ring + bar/stem in periwinkle
- * (or [loopColor]), orange node with white ring on the bar end.
- * [onDarkTile] draws the dark rounded tile behind it (launcher look);
- * otherwise transparent for top-bar use in light/dark themes.
+ * Shield+G logo drawn on Canvas, matching logo.svg: two stroke paths
+ * (shield diagonal connected to the G bar, low tail) in a blue ->
+ * dark-blue diagonal gradient on a dark purple rounded tile.
+ * [onDarkTile] draws the tile behind it (launcher look); otherwise
+ * transparent. [loopColor] kept for call-site compatibility; when
+ * non-null it overrides the gradient with a flat color.
  */
 @Composable
 fun GNetLogo(
     modifier: Modifier = Modifier,
     onDarkTile: Boolean = true,
-    loopColor: Color = LogoPeriwinkle,
+    loopColor: Color? = null,
 ) {
     Canvas(modifier) {
         val w = size.width
         val h = size.height
         val u = minOf(w, h)
+        // Map SVG 512-space (with its translate/scale) into the canvas.
+        fun px(x: Float): Float = (256f + 0.8f * (x - 256f)) / 512f * w
+        fun py(y: Float): Float = (258f + 0.8f * (y - 306f)) / 512f * h
         if (onDarkTile) {
             drawRoundRect(
-                color = LogoDark,
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        Color(0xFF27104A),
+                        Color(0xFF150830),
+                        Color(0xFF0C0518),
+                    ),
+                    start = Offset(0f, 0f),
+                    end = Offset(w, h),
+                ),
                 cornerRadius = androidx.compose.ui.geometry.CornerRadius(
-                    u * 0.24f, u * 0.24f,
+                    u * 0.22f, u * 0.22f,
+                ),
+                size = Size(w, h),
+            )
+            // Violet glow, upper left.
+            drawRoundRect(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color(0x387C3AED),
+                        Color(0x147C3AED),
+                        Color(0x007C3AED),
+                    ),
+                    center = Offset(w * 0.32f, h * 0.18f),
+                    radius = u * 0.82f,
+                ),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(
+                    u * 0.22f, u * 0.22f,
                 ),
                 size = Size(w, h),
             )
         }
-        val cx = w / 2f
-        val cy = h / 2f
-        val r = u * 0.30f
-        val stroke = u * 0.13f
-        // Open ring: gap at upper right (start -52deg, sweep -308deg
-        // going counterclockwise in canvas coords = negative sweep).
-        drawArc(
-            color = loopColor,
-            startAngle = -52f,
-            sweepAngle = -308f,
-            useCenter = false,
-            topLeft = Offset(cx - r, cy - r),
-            size = Size(r * 2, r * 2),
-            style = Stroke(width = stroke, cap = StrokeCap.Round),
-        )
-        val barEndX = cx + r
-        drawLine(
-            color = loopColor,
-            start = Offset(cx, cy),
-            end = Offset(barEndX, cy),
-            strokeWidth = stroke,
+        val shield = Path().apply {
+            moveTo(px(372f), py(196f))
+            lineTo(px(372f), py(158f))
+            lineTo(px(256f), py(104f))
+            lineTo(px(140f), py(158f))
+            lineTo(px(140f), py(268f))
+            cubicTo(
+                px(140f), py(348f), px(182f), py(408f),
+                px(248f), py(438f),
+            )
+            cubicTo(
+                px(262f), py(444f), px(276f), py(440f),
+                px(288f), py(426f),
+            )
+            lineTo(px(368f), py(296f))
+        }
+        val gBar = Path().apply {
+            moveTo(px(262f), py(282f))
+            lineTo(px(372f), py(282f))
+            lineTo(px(372f), py(412f))
+            cubicTo(
+                px(372f), py(486f), px(318f), py(532f),
+                px(248f), py(532f),
+            )
+            cubicTo(
+                px(200f), py(532f), px(164f), py(510f),
+                px(140f), py(472f),
+            )
+        }
+        val style = Stroke(
+            width = u * 40f * 0.8f / 512f,
             cap = StrokeCap.Round,
+            join = StrokeJoin.Round,
         )
-        drawLine(
-            color = loopColor,
-            start = Offset(barEndX, cy),
-            end = Offset(barEndX, cy + r * 0.72f),
-            strokeWidth = stroke,
-            cap = StrokeCap.Round,
-        )
-        // Orange node on the bar end.
-        drawCircle(
-            color = Color.White,
-            radius = u * 0.085f,
-            center = Offset(barEndX, cy),
-        )
-        drawCircle(
-            color = LogoNodeOrange,
-            radius = u * 0.068f,
-            center = Offset(barEndX, cy),
-        )
+        if (loopColor != null) {
+            drawPath(shield, loopColor, style = style)
+            drawPath(gBar, loopColor, style = style)
+        } else {
+            val brush = Brush.linearGradient(
+                colorStops = arrayOf(
+                    0f to Color(0xFF2E9BD6),
+                    0.45f to Color(0xFF1E63C8),
+                    1f to Color(0xFF123A8F),
+                ),
+                start = Offset(px(150f), py(80f)),
+                end = Offset(px(380f), py(560f)),
+            )
+            drawPath(shield, brush, style = style)
+            drawPath(gBar, brush, style = style)
+        }
     }
 }
 
@@ -268,19 +309,20 @@ fun Accordion(
 ) {
     Column(modifier.fillMaxWidth()) {
         Surface(
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            modifier = Modifier.fillMaxWidth()
+            shape = CardShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth().clip(CardShape)
                 .clickable(role = Role.Button) { onToggle() },
         ) {
             Row(
-                Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
+                Modifier.padding(horizontal = 18.dp, vertical = 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     title,
                     style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary,
+                    color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -297,7 +339,7 @@ fun Accordion(
                     } else {
                         "Expand $title"
                     },
-                    tint = MaterialTheme.colorScheme.primary,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.graphicsLayer {
                         rotationZ = rotation
                     },
@@ -331,7 +373,7 @@ fun PageHeader(title: String, subtitle: String) {
     ) {
         Text(
             title,
-            style = MaterialTheme.typography.headlineLarge,
+            style = MaterialTheme.typography.headlineSmall,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -355,12 +397,13 @@ fun SectionLabel(text: String, modifier: Modifier = Modifier) {
 @Composable
 fun RelayCard(
     modifier: Modifier = Modifier,
-    containerColor: Color = MaterialTheme.colorScheme.surfaceVariant,
+    containerColor: Color = MaterialTheme.colorScheme.surface,
     content: @Composable () -> Unit,
 ) {
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = CardShape,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         colors = CardDefaults.cardColors(containerColor = containerColor),
         elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
     ) {

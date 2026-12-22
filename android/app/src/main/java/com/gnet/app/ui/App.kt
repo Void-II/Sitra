@@ -1,5 +1,6 @@
 package com.gnet.app.ui
 
+import androidx.compose.animation.animateColorAsState
 import android.app.Activity
 import android.net.VpnService
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -161,8 +162,10 @@ fun GNetRoot(vm: GNetViewModel) {
             )
         },
         bottomBar = {
+            Column {
+            androidx.compose.material3.HorizontalDivider()
             NavigationBar(
-                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                containerColor = MaterialTheme.colorScheme.background,
                 tonalElevation = 0.dp,
             ) {
                 Tab.values().forEach { item ->
@@ -174,12 +177,13 @@ fun GNetRoot(vm: GNetViewModel) {
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = MaterialTheme.colorScheme.onSurface,
                             selectedTextColor = MaterialTheme.colorScheme.onSurface,
-                            unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                            indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                            unselectedIconColor = MaterialTheme.colorScheme.outline,
+                            unselectedTextColor = MaterialTheme.colorScheme.outline,
+                            indicatorColor = Color.Transparent,
                         ),
                     )
                 }
+            }
             }
         },
     ) { padding ->
@@ -379,231 +383,85 @@ private fun VpnScreen(
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Navy hero card. Height wraps its content: the decorative
-        // rings are matchParentSize (never drive the height) and
-        // there are no fixed/min heights or filler spacers.
-        Box(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
-                .background(
-                    Brush.linearGradient(
-                        heroGradient(MaterialTheme.colorScheme.primary),
-                    ),
-                ),
+        // Connection control: one large button, everything else is quiet.
+        Column(
+            Modifier.fillMaxWidth().padding(top = 16.dp, bottom = 8.dp),
+            horizontalAlignment = Alignment.Start,
         ) {
-            // Decorative concentric rings, top-right.
-            Canvas(Modifier.matchParentSize()) {
-                val center = Offset(size.width - 52.dp.toPx(), 52.dp.toPx())
-                listOf(44.dp, 72.dp, 100.dp).forEach { radius ->
-                    drawCircle(
-                        color = Color.White.copy(alpha = 0.14f),
-                        radius = radius.toPx(),
-                        center = center,
-                        style = Stroke(width = 1.2.dp.toPx()),
-                    )
-                }
+            Text(
+                if (stats.running) "Connected" else "Not connected",
+                style = MaterialTheme.typography.headlineMedium,
+            )
+            Text(
+                when {
+                    stats.running -> "via " + settings.outboundLabel(settings.selectedOutboundId) +
+                        if (stats.vpnActive) ", VPN active" else ""
+                    settings.vpnMode -> "Tap to start the VPN"
+                    else -> "Tap to start the local proxy"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (sessionText != null) {
+                Text(
+                    "$sessionText   ↓ ${formatBytes(downRate)}/s   ↑ ${formatBytes(upRate)}/s",
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
             }
-            Column(Modifier.padding(20.dp)) {
-                val relayResult = probeResults.firstOrNull {
-                    it.target == "relay" || it.target == "error"
-                }
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        Modifier.size(10.dp).clip(CircleShape)
-                            .background(
-                                if (stats.running) SuccessOnHero
-                                else Color.White.copy(alpha = 0.45f),
-                            ),
-                    )
-                    Spacer(Modifier.size(10.dp))
-                    Crossfade(
-                        targetState = stats.running,
-                        animationSpec = tween(durationMillis = 300),
-                        label = "heroStatus",
-                        modifier = Modifier.weight(1f),
-                    ) { running ->
-                        Text(
-                            if (running) "Connected" else "Not connected",
-                            color = Color.White,
-                            style = MaterialTheme.typography.headlineMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    // Clean probe result only: check/cross + ms chip.
-                    // The detail text is in Logs (see effect above).
-                    if (relayResult != null) {
-                        Surface(
-                            shape = PillShape,
-                            color = Color.Black.copy(alpha = 0.35f),
-                        ) {
-                            Row(
-                                Modifier.padding(
-                                    horizontal = 10.dp, vertical = 4.dp,
-                                ),
-                                verticalAlignment =
-                                    Alignment.CenterVertically,
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    if (relayResult.ok) Icons.Outlined.Check
-                                    else Icons.Outlined.Close,
-                                    contentDescription =
-                                        if (relayResult.ok) "Relay OK"
-                                        else "Relay failed",
-                                    modifier = Modifier.size(14.dp),
-                                    tint = if (relayResult.ok) {
-                                        SuccessOnHero
-                                    } else {
-                                        Color(0xFFFFB4AB)
-                                    },
-                                )
-                                if (relayResult.ok) {
-                                    Text(
-                                        "${relayResult.latencyMs} ms",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography
-                                            .labelMedium,
-                                        maxLines = 1,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                Crossfade(
-                    targetState = when {
-                        stats.running ->
-                            "via " + settings.outboundLabel(
-                                settings.selectedOutboundId,
-                            ) + if (stats.vpnActive) " · VPN active" else ""
-                        settings.vpnMode ->
-                            "Connect to start your VPN session."
-                        else -> "Connect to start the local proxy."
-                    },
-                    animationSpec = tween(durationMillis = 300),
-                    label = "heroSubtitle",
-                ) { subtitle ->
-                    Text(
-                        subtitle,
-                        color = Color.White.copy(alpha = 0.75f),
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Spacer(Modifier.height(12.dp))
-                // Persistent lifetime totals (survive restarts; see
-                // TrafficTotalsStore), replacing the old Session card.
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    HeroTotalCell(
-                        icon = Icons.Outlined.Upload,
-                        label = "Uploaded total",
-                        value = formatBytes(lifetime.up),
-                        modifier = Modifier.weight(1f),
-                    )
-                    HeroTotalCell(
-                        icon = Icons.Outlined.Download,
-                        label = "Downloaded total",
-                        value = formatBytes(lifetime.down),
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                AnimatedVisibility(
-                    visible = sessionText != null,
-                    enter = fadeIn(tween(durationMillis = 250)) +
-                        expandVertically(tween(durationMillis = 250)),
-                    exit = fadeOut(tween(durationMillis = 180)) +
-                        shrinkVertically(tween(durationMillis = 180)),
-                ) {
-                    Column {
-                        Spacer(Modifier.height(10.dp))
-                        Surface(
-                            shape = PillShape,
-                            color = Color.White.copy(alpha = 0.16f),
-                        ) {
-                            Text(
-                                "$sessionText · Down " +
-                                    "${formatBytes(downRate)}/s · Up " +
-                                    "${formatBytes(upRate)}/s",
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium,
-                                maxLines = 1,
-                                modifier = Modifier.padding(
-                                    horizontal = 10.dp, vertical = 4.dp,
-                                ),
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    val (connectSource, connectScale) = rememberPressScale()
-                    Button(
-                        interactionSource = connectSource,
-                        onClick = {
-                            haptics.performHapticFeedback(
-                                HapticFeedbackType.LongPress,
-                            )
-                            if (stats.running) {
-                                ProxyService.stop(context)
-                            } else if (settings.vpnMode) {
-                                val intent = VpnService.prepare(context)
-                                if (intent != null) vpnPermission.launch(intent)
-                                else ProxyService.start(context)
-                            } else {
-                                ProxyService.start(context)
-                            }
-                        },
-                        shape = PillShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = HeroButtonContainer,
-                            contentColor = HeroButtonContent,
-                        ),
-                        modifier = Modifier.weight(1f).height(48.dp).then(connectScale),
-                    ) {
-                        Icon(
-                            Icons.Outlined.PowerSettingsNew, null,
-                            Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.size(8.dp))
-                        Text(
-                            if (stats.running) "Disconnect" else "Connect",
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    val (testSource, testScale) = rememberPressScale()
-                    OutlinedButton(
-                        interactionSource = testSource,
-                        onClick = { vm.testRelay() },
-                        enabled = busy == null,
-                        shape = PillShape,
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = Color.White,
-                            disabledContentColor = Color.White.copy(alpha = 0.5f),
-                        ),
-                        modifier = Modifier.weight(1f).height(48.dp)
-                            .then(testScale),
-                    ) {
-                        if (busy != null) {
-                            CircularProgressIndicator(
-                                Modifier.size(16.dp), color = Color.White,
-                            )
+            Spacer(Modifier.height(20.dp))
+            val (source, press) = rememberPressScale()
+                Button(
+                    interactionSource = source,
+                    onClick = {
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (stats.running) {
+                            ProxyService.stop(context)
+                        } else if (settings.vpnMode) {
+                            val intent = VpnService.prepare(context)
+                            if (intent != null) vpnPermission.launch(intent)
+                            else ProxyService.start(context)
                         } else {
-                            Icon(
-                                Icons.Outlined.Timeline, null,
-                                Modifier.size(18.dp),
-                            )
+                            ProxyService.start(context)
                         }
-                        Spacer(Modifier.size(8.dp))
-                        Text("Ping", fontWeight = FontWeight.SemiBold)
-                    }
+                    },
+                    shape = PillShape,
+                    modifier = Modifier.fillMaxWidth().height(48.dp).then(press),
+                ) {
+                    Icon(Icons.Outlined.PowerSettingsNew, null, Modifier.size(18.dp))
+                    Spacer(Modifier.size(8.dp))
+                    Text(if (stats.running) "Disconnect" else "Connect")
                 }
+            val relay = probeResults.firstOrNull { it.target == "relay" || it.target == "error" }
+            TextButton(onClick = { vm.testRelay() }, enabled = busy == null) {
+                if (busy != null) {
+                    CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Outlined.Timeline, null, Modifier.size(18.dp))
+                }
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    when {
+                        relay == null -> "Ping relay"
+                        relay.ok -> "Ping: ${relay.latencyMs} ms"
+                        else -> "Ping failed, retry"
+                    },
+                )
+            }
+        }
+        Surface(
+            shape = CardShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Row(Modifier.padding(16.dp)) {
+                HeroTotalCell(Icons.Outlined.Download, "Downloaded total",
+                    formatBytes(lifetime.down), Modifier.weight(1f))
+                HeroTotalCell(Icons.Outlined.Upload, "Uploaded total",
+                    formatBytes(lifetime.up), Modifier.weight(1f))
             }
         }
 
@@ -1162,7 +1020,7 @@ private fun HeroShield(running: Boolean) {
     }
 }
 
-/** Lifetime uploaded/downloaded total cell on the navy hero. */
+/** Lifetime uploaded/downloaded total. */
 @Composable
 private fun HeroTotalCell(
     icon: ImageVector,
@@ -1170,37 +1028,18 @@ private fun HeroTotalCell(
     value: String,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = Color.White.copy(alpha = 0.16f),
-        modifier = modifier,
-    ) {
-        Row(
-            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Icon(
-                icon, null, Modifier.size(18.dp),
-                tint = Color.White.copy(alpha = 0.75f),
+    Row(modifier, verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.primary)
+        Spacer(Modifier.size(10.dp))
+        Column {
+            Text(value, style = MaterialTheme.typography.titleMedium, maxLines = 1)
+            Text(
+                label,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
-            Spacer(Modifier.size(8.dp))
-            Column {
-                Text(
-                    value,
-                    color = Color.White,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    label,
-                    color = Color.White.copy(alpha = 0.75f),
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
         }
     }
 }

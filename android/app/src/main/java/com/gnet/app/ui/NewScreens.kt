@@ -363,7 +363,7 @@ fun AboutScreen(settings: GNetSettings) {
             ) {
                 GNetLogo(Modifier.size(72.dp))
                 Text(
-                    "G-net 0.7.3",
+                    "G-net 0.8.2",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
@@ -397,7 +397,7 @@ fun AboutScreen(settings: GNetSettings) {
                     "under VPN, then Setup, then Deployments. Save " +
                     "and install the CA under Setup, then CA " +
                     "Certificate.\n\n" +
-                    "Codes below are as of this app version (0.7.3).",
+                    "Codes below are as of this app version (0.8.2).",
             )
         }
         SectionLabel("Related codes")

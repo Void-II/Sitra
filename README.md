@@ -16,6 +16,10 @@ and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-R
 > The Android app is native Kotlin (per-user random CA, Material UI).
 
 
+> **v0.8.2 (app only, no backend redeploy):** new shield+G logo
+> (dark purple gradient tile, blue gradient mark) as adaptive icon,
+> monochrome themed icon, and in-app logo; logo.svg updated.
+>
 > **v0.7.3 (app only, no backend redeploy):** compile fixes for v0.7.1
 > (literal newlines in strings, bogus matchParentSize import, material3
 > 1.3 *Fixed* color roles removed).

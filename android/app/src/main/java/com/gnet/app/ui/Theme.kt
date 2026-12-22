@@ -1,6 +1,8 @@
 package com.gnet.app.ui
 
 import android.os.Build
+import com.gnet.app.R
+import androidx.compose.ui.text.font.Font
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -24,125 +26,99 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/**
- * Color system, Hail-style (github.com/aistra0528/Hail Theme.kt):
- * complete static Material 3 light/dark schemes declared as constants,
- * generated from the indigo seed #4458B5 (Material Theme Builder tonal
- * palettes: primary/secondary/tertiary/error/neutral/neutralVariant,
- * every role assigned by tone). Material You dynamic color replaces the
- * static schemes when enabled in Settings on Android 12+; there is no
- * custom color derivation.
- *
- * Tonal palettes (tone -> hex), seed hue 229, tertiary hue 289:
- *   primary        10 #0F1B4D  20 #17285F  30 #2F407C
- *                  40 #4458B5  80 #B8C5FF  90 #CFD8FF
- *   secondary      10 #14161F  20 #292D3D  30 #3F445A
- *                  40 #565C76  80 #BEC3DA  90 #DCDFEF
- *   tertiary       10 #201023  20 #3E2244  30 #5B3663
- *                  40 #784983  80 #DEB0E8  90 #F1D4F7
- *   error          10 #410002  20 #690005  30 #93000A
- *                  40 #BA1A1A  80 #FFB4AB  90 #FFDAD6
- *   neutral         0 #000000   4 #07080D   6 #0B0D13  10 #131620
- *                  12 #181A25  17 #232634  20 #2A2D3C  22 #2F3242
- *                  24 #333747  87 #D4D8E8  90 #DDE0EE  92 #E3E6F2
- *                  94 #E9ECF6  95 #EDEFF8  96 #F0F2FA  98 #F7F8FD
- *                 100 #FFFFFF
- *   neutralVariant 30 #3F445A  50 #6E7491  60 #898FA9
- *                  80 #C0C4D8  90 #DEE1ED
- */
+/** Monochrome schemes: black and white, grey borders, blue for links. */
 
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF4458B5),
+    primary = Color(0xFF171717),
     onPrimary = Color(0xFFFFFFFF),
-    primaryContainer = Color(0xFFCFD8FF),
-    onPrimaryContainer = Color(0xFF0F1B4D),
-    inversePrimary = Color(0xFFB8C5FF),
-    secondary = Color(0xFF565C76),
+    primaryContainer = Color(0xFFEDEDED),
+    onPrimaryContainer = Color(0xFF171717),
+    inversePrimary = Color(0xFFEDEDED),
+    secondary = Color(0xFF525252),
     onSecondary = Color(0xFFFFFFFF),
-    secondaryContainer = Color(0xFFDCDFEF),
-    onSecondaryContainer = Color(0xFF14161F),
-    tertiary = Color(0xFF784983),
+    secondaryContainer = Color(0xFFEDEDED),
+    onSecondaryContainer = Color(0xFF171717),
+    tertiary = Color(0xFF0060D1),
     onTertiary = Color(0xFFFFFFFF),
-    tertiaryContainer = Color(0xFFF1D4F7),
-    onTertiaryContainer = Color(0xFF201023),
-    background = Color(0xFFF7F8FD),
-    onBackground = Color(0xFF131620),
-    surface = Color(0xFFF7F8FD),
-    onSurface = Color(0xFF131620),
-    surfaceVariant = Color(0xFFDEE1ED),
-    onSurfaceVariant = Color(0xFF3F445A),
-    surfaceTint = Color(0xFF4458B5),
-    inverseSurface = Color(0xFF2A2D3C),
-    inverseOnSurface = Color(0xFFEDEFF8),
+    tertiaryContainer = Color(0xFFE3F0FF),
+    onTertiaryContainer = Color(0xFF00316B),
+    background = Color(0xFFFFFFFF),
+    onBackground = Color(0xFF171717),
+    surface = Color(0xFFFFFFFF),
+    onSurface = Color(0xFF171717),
+    surfaceVariant = Color(0xFFF5F5F5),
+    onSurfaceVariant = Color(0xFF5E5E5E),
+    surfaceTint = Color(0xFF171717),
+    inverseSurface = Color(0xFF171717),
+    inverseOnSurface = Color(0xFFFAFAFA),
     error = Color(0xFFBA1A1A),
     onError = Color(0xFFFFFFFF),
     errorContainer = Color(0xFFFFDAD6),
     onErrorContainer = Color(0xFF410002),
-    outline = Color(0xFF6E7491),
-    outlineVariant = Color(0xFFC0C4D8),
+    outline = Color(0xFF8F8F8F),
+    outlineVariant = Color(0xFFE5E5E5),
     scrim = Color(0xFF000000),
-    surfaceBright = Color(0xFFF7F8FD),
-    surfaceDim = Color(0xFFD4D8E8),
+    surfaceBright = Color(0xFFFFFFFF),
+    surfaceDim = Color(0xFFEBEBEB),
     surfaceContainerLowest = Color(0xFFFFFFFF),
-    surfaceContainerLow = Color(0xFFF0F2FA),
-    surfaceContainer = Color(0xFFE9ECF6),
-    surfaceContainerHigh = Color(0xFFE3E6F2),
-    surfaceContainerHighest = Color(0xFFDDE0EE),
+    surfaceContainerLow = Color(0xFFFAFAFA),
+    surfaceContainer = Color(0xFFF5F5F5),
+    surfaceContainerHigh = Color(0xFFF0F0F0),
+    surfaceContainerHighest = Color(0xFFEBEBEB),
 )
 
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFFB8C5FF),
-    onPrimary = Color(0xFF17285F),
-    primaryContainer = Color(0xFF2F407C),
-    onPrimaryContainer = Color(0xFFCFD8FF),
-    inversePrimary = Color(0xFF4458B5),
-    secondary = Color(0xFFBEC3DA),
-    onSecondary = Color(0xFF292D3D),
-    secondaryContainer = Color(0xFF3F445A),
-    onSecondaryContainer = Color(0xFFDCDFEF),
-    tertiary = Color(0xFFDEB0E8),
-    onTertiary = Color(0xFF3E2244),
-    tertiaryContainer = Color(0xFF5B3663),
-    onTertiaryContainer = Color(0xFFF1D4F7),
-    background = Color(0xFF0B0D13),
-    onBackground = Color(0xFFDDE0EE),
-    surface = Color(0xFF0B0D13),
-    onSurface = Color(0xFFDDE0EE),
-    surfaceVariant = Color(0xFF3F445A),
-    onSurfaceVariant = Color(0xFFC0C4D8),
-    surfaceTint = Color(0xFFB8C5FF),
-    inverseSurface = Color(0xFFDDE0EE),
-    inverseOnSurface = Color(0xFF2A2D3C),
+    primary = Color(0xFFEDEDED),
+    onPrimary = Color(0xFF0A0A0A),
+    primaryContainer = Color(0xFF262626),
+    onPrimaryContainer = Color(0xFFEDEDED),
+    inversePrimary = Color(0xFF171717),
+    secondary = Color(0xFFA1A1A1),
+    onSecondary = Color(0xFF0A0A0A),
+    secondaryContainer = Color(0xFF262626),
+    onSecondaryContainer = Color(0xFFEDEDED),
+    tertiary = Color(0xFF52A8FF),
+    onTertiary = Color(0xFF00254D),
+    tertiaryContainer = Color(0xFF0A3566),
+    onTertiaryContainer = Color(0xFFD6E9FF),
+    background = Color(0xFF000000),
+    onBackground = Color(0xFFEDEDED),
+    surface = Color(0xFF000000),
+    onSurface = Color(0xFFEDEDED),
+    surfaceVariant = Color(0xFF141414),
+    onSurfaceVariant = Color(0xFFA1A1A1),
+    surfaceTint = Color(0xFFEDEDED),
+    inverseSurface = Color(0xFFEDEDED),
+    inverseOnSurface = Color(0xFF171717),
     error = Color(0xFFFFB4AB),
     onError = Color(0xFF690005),
     errorContainer = Color(0xFF93000A),
     onErrorContainer = Color(0xFFFFDAD6),
-    outline = Color(0xFF898FA9),
-    outlineVariant = Color(0xFF3F445A),
+    outline = Color(0xFF707070),
+    outlineVariant = Color(0xFF2E2E2E),
     scrim = Color(0xFF000000),
-    surfaceBright = Color(0xFF333747),
-    surfaceDim = Color(0xFF0B0D13),
-    surfaceContainerLowest = Color(0xFF07080D),
-    surfaceContainerLow = Color(0xFF131620),
-    surfaceContainer = Color(0xFF181A25),
-    surfaceContainerHigh = Color(0xFF232634),
-    surfaceContainerHighest = Color(0xFF2F3242),
+    surfaceBright = Color(0xFF262626),
+    surfaceDim = Color(0xFF000000),
+    surfaceContainerLowest = Color(0xFF000000),
+    surfaceContainerLow = Color(0xFF0A0A0A),
+    surfaceContainer = Color(0xFF141414),
+    surfaceContainerHigh = Color(0xFF1C1C1C),
+    surfaceContainerHighest = Color(0xFF242424),
 )
 
-/** B3 logo colors: dark loop-G, periwinkle arc, orange node. */
-val LogoDark = Color(0xFF12162C)
-val LogoPeriwinkle = Color(0xFF8CA5FF)
-val LogoNodeOrange = Color(0xFFFF8A3D)
+/** Shield+G logo colors: dark purple tile, blue gradient mark. */
+val LogoDark = Color(0xFF150830)
+val LogoBlue = Color(0xFF1E63C8)
 
 /** Semantic success green (connected state); tertiary is purple now. */
-val SuccessGreen = Color(0xFF2E7D5B)
+val SuccessGreen = Color(0xFF157F5B)
 
 /** Bright success dot that stays readable on the navy hero in both themes. */
 val SuccessOnHero = Color(0xFF7BD3AC)
 
 /** Hero-card button pair: primary tone 90 container, tone 20 content. */
-val HeroButtonContainer = Color(0xFFCFD8FF)
-val HeroButtonContent = Color(0xFF17285F)
+val HeroButtonContainer = Color(0xFFEDEDED)
+val HeroButtonContent = Color(0xFF0A0A0A)
 
 /** Amber warning pair (latency 300-999 ms, warning log rows). Light amber
  *  container with dark amber content reads correctly on light and dark
@@ -183,94 +159,100 @@ fun heroGradient(primary: Color): List<Color> = listOf(
  * titles, 14sp primary section labels (labelLarge), 12sp captions.
  * FontFamily.Default is Roboto on Android, as in the design.
  */
+private val Geist = FontFamily(
+    Font(R.font.geist_regular, FontWeight.Normal),
+    Font(R.font.geist_medium, FontWeight.Medium),
+    Font(R.font.geist_semibold, FontWeight.SemiBold),
+)
+
 private val GNetTypography = Typography(
     displayLarge = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.Normal,
         fontSize = 44.sp,
         lineHeight = 50.sp,
     ),
     displayMedium = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.Normal,
         fontSize = 36.sp,
         lineHeight = 42.sp,
     ),
     displaySmall = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.Normal,
         fontSize = 32.sp,
         lineHeight = 38.sp,
     ),
     headlineLarge = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.Normal,
         fontSize = 36.sp,
         lineHeight = 42.sp,
     ),
     headlineMedium = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.SemiBold,
         fontSize = 28.sp,
         lineHeight = 34.sp,
     ),
     headlineSmall = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.SemiBold,
         fontSize = 24.sp,
         lineHeight = 30.sp,
     ),
     titleLarge = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
     ),
     titleMedium = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
         lineHeight = 22.sp,
     ),
     titleSmall = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 20.sp,
     ),
     bodyLarge = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.Normal,
         fontSize = 16.sp,
         lineHeight = 24.sp,
     ),
     bodyMedium = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
         lineHeight = 20.sp,
     ),
     bodySmall = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
         lineHeight = 16.sp,
     ),
     labelLarge = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 20.sp,
     ),
     labelMedium = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.SemiBold,
         fontSize = 12.sp,
         lineHeight = 16.sp,
         letterSpacing = 0.5.sp,
     ),
     labelSmall = TextStyle(
-        fontFamily = FontFamily.Default,
+        fontFamily = Geist,
         fontWeight = FontWeight.Bold,
         fontSize = 11.sp,
         lineHeight = 16.sp,
@@ -280,11 +262,11 @@ private val GNetTypography = Typography(
 
 /** Figma radii: fields/chips 8-12, selectors 16, cards 24, hero/dialogs 28. */
 private val GNetShapes = Shapes(
-    extraSmall = RoundedCornerShape(8.dp),
-    small = RoundedCornerShape(12.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(24.dp),
-    extraLarge = RoundedCornerShape(28.dp),
+    extraSmall = RoundedCornerShape(4.dp),
+    small = RoundedCornerShape(6.dp),
+    medium = RoundedCornerShape(8.dp),
+    large = RoundedCornerShape(12.dp),
+    extraLarge = RoundedCornerShape(12.dp),
 )
 
 /** Every role lerped between the light and dark schemes, so the theme
