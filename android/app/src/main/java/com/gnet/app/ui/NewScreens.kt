@@ -291,62 +291,6 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
     }
 }
 
-/** Telegram tab shell (TDLib client lands after v0.8). */
-@Composable
-fun TelegramScreen() {
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        PageHeader(
-            "Telegram",
-            "A built-in Telegram client that rides the G-net relay.",
-        )
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    IconCircle(Icons.Outlined.Send)
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Telegram client",
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                        SmallChip("Coming after v0.8")
-                    }
-                    InfoButton(
-                        "Telegram client",
-                        "MTProto cannot ride the HTTP relay " +
-                            "directly, so G-net will embed " +
-                            "Telegram's official TDLib library and " +
-                            "point it at the local G-net proxy. " +
-                            "Login with your phone number, code and " +
-                            "2FA password, then chats and media flow " +
-                            "through the relay like everything else. " +
-                            "You will need your own api_id and " +
-                            "api_hash from my.telegram.org (API " +
-                            "development tools). Keep them private; " +
-                            "they identify your app, not your account.",
-                    )
-                }
-                Button(
-                    onClick = {},
-                    enabled = false,
-                    shape = PillShape,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) { Text("Log in (coming soon)", fontWeight = FontWeight.SemiBold) }
-            }
-        }
-        Spacer(Modifier.height(16.dp))
-    }
-}
-
 /** About tab: version, setup summary, all related codes with copy. */
 @Composable
 fun AboutScreen(settings: GNetSettings) {
@@ -363,7 +307,7 @@ fun AboutScreen(settings: GNetSettings) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "G-net 0.9.0",
+                    "G-net 0.10.0",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -398,7 +342,7 @@ fun AboutScreen(settings: GNetSettings) {
                     "under VPN, then Setup, then Deployments. Save " +
                     "and install the CA under Setup, then CA " +
                     "Certificate.\n\n" +
-                    "Codes below are as of this app version (0.9.0).",
+                    "Codes below are as of this app version (0.10.0).",
             )
         }
         SectionLabel("Related codes")

@@ -27,17 +27,22 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 class GNetViewModel(app: Application) : AndroidViewModel(app) {
 
     private val store = SettingsStore(app)
-    val caManager = CaManager(app)
+    // Lazy: constructing CaManager installs BouncyCastle; keep it off
+    // the first-frame path until CA state is actually needed.
+    val caManager: CaManager by lazy { CaManager(app) }
 
-    val settings: StateFlow<GNetSettings> = store.settings.stateIn(
-        viewModelScope, SharingStarted.Eagerly, GNetSettings(),
-    )
+    private val _settings = MutableStateFlow(GNetSettings())
+    val settings: StateFlow<GNetSettings> = _settings
+    private var saveJob: Job? = null
+    @Volatile private var localEditAtMs = 0L
 
     private val _busy = MutableStateFlow<String?>(null)
     val busy: StateFlow<String?> = _busy
@@ -74,6 +79,15 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     init {
+        viewModelScope.launch {
+            store.settings.collect { persisted ->
+                // Don't let a stale persisted emission overwrite a
+                // newer optimistic local edit still being debounced.
+                if (System.currentTimeMillis() - localEditAtMs > 1_000) {
+                    _settings.value = persisted
+                }
+            }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             // Never let CA generation crash the app on launch; surface
             // the failure in Logs and leave the fingerprint unset.
@@ -86,10 +100,18 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun update(transform: (GNetSettings) -> GNetSettings) {
+        // Optimistic: UI reflects the change immediately; persistence
+        // (JSON + KeyStore encrypt + DataStore edit) is debounced so
+        // rapid toggles/slider drags don't queue a write per change.
         val new = transform(settings.value)
-        viewModelScope.launch {
+        if (new == settings.value) return
+        _settings.value = new
+        localEditAtMs = System.currentTimeMillis()
+        ProxyService.applySettings(new)
+        saveJob?.cancel()
+        saveJob = viewModelScope.launch {
+            delay(300)
             store.save(new)
-            ProxyService.applySettings(new)
         }
     }
 
@@ -97,6 +119,8 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             runCatching { store.importJson(json) }
                 .onSuccess {
+                    _settings.value = it
+                    localEditAtMs = System.currentTimeMillis()
                     ProxyService.applySettings(it)
                     LogStore.log("config", "imported")
                 }

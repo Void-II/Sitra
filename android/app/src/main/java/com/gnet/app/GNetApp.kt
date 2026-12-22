@@ -13,11 +13,14 @@ import kotlinx.coroutines.launch
 class GNetApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        // Replace Android's stripped "BC" provider with the bundled
-        // BouncyCastle (see CaManager.installBundledBouncyCastle).
-        CaManager.installBundledBouncyCastle()
-        QuotaStore.init(this)
-        SiteStats.init(this)
+        // Heavy startup work off the main thread: BouncyCastle provider
+        // install, SharedPreferences ledger loads, download store load.
+        // All are idempotent/thread-safe and merge pre-init state.
+        CoroutineScope(Dispatchers.IO).launch {
+            CaManager.installBundledBouncyCastle()
+            QuotaStore.init(this@GNetApp)
+            SiteStats.init(this@GNetApp)
+        }
         // Downloader engine: settings are read lazily per fetch so the
         // manager always sees the current outbound/script selection.
         val store = SettingsStore(this)
@@ -25,6 +28,8 @@ class GNetApp : Application() {
         CoroutineScope(Dispatchers.IO).launch {
             store.settings.collect { cached = it }
         }
-        DownloadManager.init(this) { cached }
+        CoroutineScope(Dispatchers.IO).launch {
+            DownloadManager.init(this@GNetApp) { cached }
+        }
     }
 }

@@ -1,0 +1,7 @@
+Lcom/gnet/app/MainActivity;
+Lcom/gnet/app/GNetApp;
+Lcom/gnet/app/ui/GNetViewModel;
+Lcom/gnet/app/data/SettingsStore;
+Lcom/gnet/app/data/GNetSettings;
+HSPLcom/gnet/app/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/gnet/app/GNetApp;->onCreate()V

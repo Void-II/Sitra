@@ -602,15 +602,21 @@ fun isValidSniDomain(raw: String): Boolean =
  * Clean test-result tag: status dot + ms only (no debug prose;
  * details go to Logs). Vercel tag styling like [SmallChip] — muted
  * fill and hairline border in every band; only the dot carries the
- * status color (green <300 ms or passed untimed, amber <1000 ms,
- * red failed/>=1000 ms).
+ * status color (green <=greenMaxMs (default 500) or passed untimed,
+ * amber <=amberMaxMs (default 1000), red above/failed).
  */
 @Composable
-fun LatencyChip(ok: Boolean, ms: Long?, modifier: Modifier = Modifier) {
+fun LatencyChip(
+    ok: Boolean,
+    ms: Long?,
+    modifier: Modifier = Modifier,
+    greenMaxMs: Long = 500,
+    amberMaxMs: Long = 1000,
+) {
     val dotColor = when {
         !ok -> TagDotRed
-        ms == null || ms < 300 -> TagDotGreen
-        ms < 1000 -> TagDotAmber
+        ms == null || ms <= greenMaxMs -> TagDotGreen
+        ms <= amberMaxMs -> TagDotAmber
         else -> TagDotRed
     }
     val label = ms?.let { "$it ms" } ?: ""

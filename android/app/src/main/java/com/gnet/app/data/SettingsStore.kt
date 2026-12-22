@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
 import java.security.KeyStore
@@ -37,14 +38,20 @@ class SettingsStore(private val context: Context) {
     private val totalBytesUpKey = longPreferencesKey("total_bytes_up")
     private val totalBytesDownKey = longPreferencesKey("total_bytes_down")
 
-    val settings: Flow<GNetSettings> = context.dataStore.data.map { prefs ->
-        val raw = prefs[key]
-        val base = if (raw.isNullOrBlank()) GNetSettings()
-        else runCatching { GNetSettings.fromJson(JSONObject(raw)) }
-            .getOrDefault(GNetSettings())
-        val admin = prefs[adminKeyKey]?.let { decrypt(it) } ?: base.adminKey
-        base.copy(adminKey = admin)
-    }
+    // distinct on the raw stored strings: unrelated DataStore writes
+    // (traffic totals flush every ~2s while connected) must not
+    // re-parse JSON, re-decrypt the admin key, or recompose the UI.
+    val settings: Flow<GNetSettings> = context.dataStore.data
+        .map { prefs -> prefs[key] to prefs[adminKeyKey] }
+        .distinctUntilChanged()
+        .map { (raw, adminEnc) ->
+            val base = if (raw.isNullOrBlank()) GNetSettings()
+            else runCatching { GNetSettings.fromJson(JSONObject(raw)) }
+                .getOrDefault(GNetSettings())
+            val admin = adminEnc?.let { decrypt(it) } ?: base.adminKey
+            base.copy(adminKey = admin)
+        }
+        .distinctUntilChanged()
 
     suspend fun save(settings: GNetSettings) {
         context.dataStore.edit { prefs ->
@@ -61,7 +68,7 @@ class SettingsStore(private val context: Context) {
                 up = prefs[totalBytesUpKey] ?: 0L,
                 down = prefs[totalBytesDownKey] ?: 0L,
             )
-        }
+        }.distinctUntilChanged()
 
     /**
      * Atomically add traffic deltas to the persisted lifetime totals

@@ -744,3 +744,23 @@ Honest caveats:
 - Manifest artifacts expire after 7 days; fetch parts before then
   (the app stores part ids once the manifest is read, so only the
   first fetch is time-sensitive).
+
+## v0.10.0
+
+- UI: red CA-warning border; ping tags with color thresholds on IP scan
+  and SNI pool results (green <=500ms, amber <=1000ms, red above) and
+  deployment tests (green <=2000ms, amber <=4000ms, red above), shown
+  in front of the row actions. Normal dark mode is dark grey again;
+  pure black only in AMOLED.
+- Performance: settings writes are optimistic + debounced, unrelated
+  DataStore writes (traffic totals) no longer recompose the UI, heavy
+  startup work (BouncyCastle, ledgers, download store) moved off the
+  main thread, R8 minify/shrink enabled for debug (the Actions APK)
+  and release, splash screen + baseline profile added.
+- Telegram: built-in TDLib client (io.github.tdlib-android:core:0.1.6,
+  pinned, arm64-v8a only; APK grows ~21MB). Enter your own api_id /
+  api_hash from my.telegram.org in the Telegram tab (stored encrypted).
+  With "Via G-net proxy" on, TDLib connects through the local SOCKS5
+  proxy before login. Trust note: this is a young single-maintainer
+  prebuilt native library holding a Telegram session; it is pinned and
+  never auto-upgraded. Escape hatch is building TDLib from source.

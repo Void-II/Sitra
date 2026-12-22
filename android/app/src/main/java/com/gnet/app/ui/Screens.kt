@@ -319,17 +319,18 @@ fun ScriptsScreen(
                             )
                             else -> Unit
                         }
-                        scriptTests[id]?.let { result ->
-                            Row(
-                                modifier = Modifier.padding(top = 4.dp),
-                            ) { LatencyChip(result.ok, result.latencyMs) }
-                        }
                         if (id in scriptTesting) {
                             CircularProgressIndicator(
                                 Modifier.size(16.dp)
                                     .padding(top = 4.dp),
                             )
                         }
+                    }
+                    scriptTests[id]?.let { result ->
+                        LatencyChip(
+                            result.ok, result.latencyMs,
+                            greenMaxMs = 2000, amberMaxMs = 4000,
+                        )
                     }
                     var menu by remember(id) { mutableStateOf(false) }
                     Box {
@@ -2041,8 +2042,8 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        if (r.target == settings.googleIp) SelectedMark()
                         LatencyChip(r.ok, r.latencyMs)
+                        if (r.target == settings.googleIp) SelectedMark()
                         if (r.ok && r.target != settings.googleIp) {
                             TextButton(onClick = {
                                 googleIp = r.target
@@ -2109,43 +2110,8 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                             ) {
                                 SmallChip("Fastest")
                             }
-                            // Clean result only: check/cross + ms.
-                            // Detail text is in Logs.
                             if (result != null) {
-                                Row(
-                                    verticalAlignment =
-                                        Alignment.CenterVertically,
-                                    horizontalArrangement =
-                                        Arrangement.spacedBy(4.dp),
-                                ) {
-                                    Icon(
-                                        if (result.ok) {
-                                            Icons.Outlined.Check
-                                        } else {
-                                            Icons.Outlined.Close
-                                        },
-                                        contentDescription =
-                                            if (result.ok) "OK"
-                                            else "Failed",
-                                        modifier = Modifier.size(16.dp),
-                                        tint = if (result.ok) {
-                                            MaterialTheme.colorScheme
-                                                .primary
-                                        } else {
-                                            MaterialTheme.colorScheme
-                                                .error
-                                        },
-                                    )
-                                    if (result.ok) {
-                                        Text(
-                                            "${result.latencyMs} ms",
-                                            style = MaterialTheme
-                                                .typography.labelMedium,
-                                            fontFamily = GeistMono,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
+                                LatencyChip(result.ok, result.latencyMs)
                             } else if (sniTesting) {
                                 CircularProgressIndicator(
                                     Modifier.size(16.dp),

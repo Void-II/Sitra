@@ -84,11 +84,11 @@ private val DarkColors = darkColorScheme(
     onTertiary = Color(0xFF00254D),
     tertiaryContainer = Color(0xFF0A3566),
     onTertiaryContainer = Color(0xFFD6E9FF),
-    background = Color(0xFF000000),
+    background = Color(0xFF0A0A0A),
     onBackground = Color(0xFFEDEDED),
-    surface = Color(0xFF000000),
+    surface = Color(0xFF111111),
     onSurface = Color(0xFFEDEDED),
-    surfaceVariant = Color(0xFF141414),
+    surfaceVariant = Color(0xFF1C1C1C),
     onSurfaceVariant = Color(0xFFA1A1A1),
     surfaceTint = Color(0xFFEDEDED),
     inverseSurface = Color(0xFFEDEDED),
@@ -101,12 +101,12 @@ private val DarkColors = darkColorScheme(
     outlineVariant = Color(0xFF2E2E2E),
     scrim = Color(0xFF000000),
     surfaceBright = Color(0xFF262626),
-    surfaceDim = Color(0xFF000000),
-    surfaceContainerLowest = Color(0xFF000000),
-    surfaceContainerLow = Color(0xFF0A0A0A),
-    surfaceContainer = Color(0xFF141414),
-    surfaceContainerHigh = Color(0xFF1C1C1C),
-    surfaceContainerHighest = Color(0xFF242424),
+    surfaceDim = Color(0xFF0A0A0A),
+    surfaceContainerLowest = Color(0xFF050505),
+    surfaceContainerLow = Color(0xFF111111),
+    surfaceContainer = Color(0xFF161616),
+    surfaceContainerHigh = Color(0xFF1E1E1E),
+    surfaceContainerHighest = Color(0xFF262626),
 )
 
 /**
@@ -614,7 +614,9 @@ fun GNetTheme(
         label = "themeCrossfade",
     )
     MaterialTheme(
-        colorScheme = lerpScheme(lightScheme, darkScheme, progress),
+        colorScheme = remember(lightScheme, darkScheme, progress) {
+            lerpScheme(lightScheme, darkScheme, progress)
+        },
         typography = GNetTypography,
         shapes = GNetShapes,
         content = content,

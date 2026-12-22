@@ -207,7 +207,7 @@ fun GNetRoot(vm: GNetViewModel) {
                         tab = Tab.SETTINGS
                     }
                     Tab.DOWNLOADER -> DownloaderScreen(settings)
-                    Tab.TELEGRAM -> TelegramScreen()
+                    Tab.TELEGRAM -> TelegramScreen(vm)
                     Tab.SETTINGS -> SettingsScreen(vm, settings)
                     Tab.ABOUT -> AboutScreen(settings)
                 }
@@ -564,7 +564,9 @@ private fun VpnScreen(
                 colors = CardDefaults.cardColors(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ),
-                border = BorderStroke(1.dp, WarningContent),
+                border = BorderStroke(
+                    1.dp, MaterialTheme.colorScheme.error,
+                ),
                 shape = CardShape,
                 modifier = Modifier.fillMaxWidth(),
             ) {

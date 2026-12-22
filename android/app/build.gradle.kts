@@ -12,13 +12,26 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 23
-        versionName = "0.9.1"
+        versionCode = 24
+        versionName = "0.10.0"
+        // TDLib native lib is ~21MB per ABI; ship arm64 only.
+        ndk { abiFilters += "arm64-v8a" }
     }
 
     buildTypes {
+        // Actions ships the debug APK, so R8 runs there too: the
+        // extended-icons + BouncyCastle dex is the main cold-start cost.
+        debug {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -52,6 +65,8 @@ dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2024.09.03")
     implementation(composeBom)
     implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.core:core-splashscreen:1.0.1")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("androidx.activity:activity-compose:1.9.2")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.4")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.4")
@@ -64,4 +79,6 @@ dependencies {
     // BouncyCastle: per-user CA + on-the-fly leaf certificate generation.
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
+    // TDLib (Telegram client), pinned; see README trust note.
+    implementation("io.github.tdlib-android:core:0.1.6")
 }
