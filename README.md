@@ -16,6 +16,14 @@ and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-R
 > The Android app is native Kotlin (per-user random CA, Material UI).
 
 
+> **v0.7.1 (app only, no backend redeploy):** UI cleanup — notes and
+> CA details behind info buttons, debug text out of the UI (details in
+> Logs), Selected tag replaced by a check mark, parallel relay and
+> per-domain rules in Settings, Google IP scan on the VPN tab, config
+> upload/download in Settings, persistent uploaded/downloaded totals
+> in the hero, and a Hail-style Material3 theme (full static schemes,
+> platform dynamic color, no accent picker).
+
 > **v0.7.0 (app only, no backend redeploy):** Mahdi's Figma redesign —
 > G-net branding with B3 loop-G logo, bottom nav VPN / Downloader /
 > Telegram / Settings / About, logs icon in the top bar, VPN tab with

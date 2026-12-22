@@ -32,17 +32,22 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableLongStateOf
@@ -73,6 +78,51 @@ import kotlinx.coroutines.delay
 
 val CardShape = RoundedCornerShape(24.dp)
 val PillShape = RoundedCornerShape(percent = 50)
+
+/**
+ * Info icon button: explanatory text lives behind this instead of
+ * inline. Tap opens an AlertDialog with [title] + [text] and Close.
+ * Place at the right side of a row, before its switch/selector/control.
+ */
+@Composable
+fun InfoButton(title: String, text: String) {
+    var open by remember { mutableStateOf(false) }
+    IconButton(onClick = { open = true }, modifier = Modifier.size(32.dp)) {
+        Icon(
+            Icons.Outlined.Info,
+            contentDescription = "About $title",
+            modifier = Modifier.size(18.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+    if (open) {
+        AlertDialog(
+            onDismissRequest = { open = false },
+            title = { Text(title) },
+            text = { Text(text) },
+            confirmButton = {
+                TextButton(onClick = { open = false }) { Text("Close") }
+            },
+        )
+    }
+}
+
+/** Selected marker: check icon in a small filled circle (~18dp). */
+@Composable
+fun SelectedMark() {
+    Box(
+        Modifier.size(18.dp).clip(CircleShape)
+            .background(MaterialTheme.colorScheme.primary),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            Icons.Outlined.Check,
+            contentDescription = "Selected",
+            modifier = Modifier.size(12.dp),
+            tint = MaterialTheme.colorScheme.onPrimary,
+        )
+    }
+}
 
 /**
  * One-shot appear animation for list rows and result chips: fade +
@@ -271,24 +321,22 @@ fun Accordion(
     }
 }
 
-/** Big page title + subtitle shown at the top of every tab. */
+/** Big page title; [subtitle] is explanatory, so it sits behind an
+ *  [InfoButton] at the right instead of rendering inline. */
 @Composable
 fun PageHeader(title: String, subtitle: String) {
-    Column {
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
         Text(
             title,
             style = MaterialTheme.typography.headlineLarge,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
         )
-        Spacer(Modifier.size(4.dp))
-        Text(
-            subtitle,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
+        if (subtitle.isNotBlank()) InfoButton(title, subtitle)
     }
 }
 
@@ -349,6 +397,7 @@ fun SelectorField(
     value: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    description: String = "",
 ) {
     Surface(
         modifier = modifier.fillMaxWidth()
@@ -380,6 +429,7 @@ fun SelectorField(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
+            if (description.isNotBlank()) InfoButton(label, description)
             Icon(
                 Icons.Outlined.KeyboardArrowDown, null, Modifier.size(22.dp),
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -388,7 +438,7 @@ fun SelectorField(
     }
 }
 
-/** Small pill chip, e.g. the "Selected" marker on an outbound row. */
+/** Small pill chip for short status tags. */
 @Composable
 fun SmallChip(text: String, modifier: Modifier = Modifier) {
     AnimatedAppear(modifier) {
@@ -408,29 +458,15 @@ fun SmallChip(text: String, modifier: Modifier = Modifier) {
     }
 }
 
-/** Light info banner with an info icon. */
+/** Explanatory note, hidden behind an [InfoButton] (no inline text). */
 @Composable
 fun InfoBanner(text: String, modifier: Modifier = Modifier) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surfaceVariant,
+    Row(
+        modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            Icon(
-                Icons.Outlined.Info, null, Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.primary,
-            )
-            Text(
-                text,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
+        Spacer(Modifier.weight(1f))
+        InfoButton("Info", text)
     }
 }
 
@@ -482,19 +518,20 @@ private val SniDomainRegex =
 fun isValidSniDomain(raw: String): Boolean =
     SniDomainRegex.matches(cleanSniDomain(raw))
 
-/** Green/amber/red latency pill used by SNI and outbound test results. */
+/** Clean test-result pill: check/cross icon + ms only (no debug prose;
+ *  details go to Logs). Green/amber/red by latency band. */
 @Composable
 fun LatencyChip(ok: Boolean, ms: Long?, modifier: Modifier = Modifier) {
     val (container, content, label) = when {
         !ok -> Triple(
             MaterialTheme.colorScheme.errorContainer,
             MaterialTheme.colorScheme.onErrorContainer,
-            "failed",
+            ms?.let { "$it ms" } ?: "",
         )
         ms == null -> Triple(
             MaterialTheme.colorScheme.tertiaryContainer,
             MaterialTheme.colorScheme.onTertiaryContainer,
-            "ok",
+            "",
         )
         ms < 300 -> Triple(
             MaterialTheme.colorScheme.tertiaryContainer,
@@ -510,13 +547,26 @@ fun LatencyChip(ok: Boolean, ms: Long?, modifier: Modifier = Modifier) {
     }
     AnimatedAppear(modifier) {
         Surface(shape = PillShape, color = container) {
-            Text(
-                label,
-                style = MaterialTheme.typography.labelMedium,
-                color = content,
-                maxLines = 1,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-            )
+            Row(
+                Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    if (ok) Icons.Outlined.Check else Icons.Outlined.Close,
+                    contentDescription = if (ok) "Passed" else "Failed",
+                    modifier = Modifier.size(14.dp),
+                    tint = content,
+                )
+                if (label.isNotEmpty()) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = content,
+                        maxLines = 1,
+                    )
+                }
+            }
         }
     }
 }
@@ -626,12 +676,13 @@ fun QuotaCard(settings: GNetSettings, modifier: Modifier = Modifier) {
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (settings.scriptIds.isEmpty()) {
-                Text(
-                    "No accounts yet — add a deployment in the Script " +
-                        "tab to track its daily quota.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.weight(1f))
+                InfoButton(
+                    "Quota",
+                    "Per-account Apps Script quota usage for today. " +
+                        "Add a deployment under Setup to track its " +
+                        "daily quota. Resets at midnight Pacific.",
                 )
             }
             var totalItems = 0L
@@ -727,16 +778,14 @@ fun DualQuotaCard(settings: GNetSettings, modifier: Modifier = Modifier) {
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.weight(1f),
                 )
+                InfoButton(
+                    "Google quota",
+                    "Per-account Apps Script quota usage for today. " +
+                        "Add a deployment under Setup to track its " +
+                        "daily quota. Resets at midnight Pacific.",
+                )
                 Text(
                     "resets in ${hours}h ${minutes}m",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            if (settings.scriptIds.isEmpty()) {
-                Text(
-                    "No accounts yet — add a deployment under Setup to " +
-                        "track its daily quota.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -759,6 +808,14 @@ fun DualQuotaCard(settings: GNetSettings, modifier: Modifier = Modifier) {
                     style = MaterialTheme.typography.titleMedium,
                     modifier = Modifier.weight(1f),
                 )
+                InfoButton(
+                    "Cloudflare quota",
+                    "Worker requests today vs the free-plan ceiling, " +
+                        "counted on-device: each relay batch or admin " +
+                        "call that reaches the Worker = 1 request. " +
+                        "Apps Script direct batches do not count. " +
+                        "Resets at midnight Pacific.",
+                )
                 Text(
                     "resets in ${hours}h ${minutes}m",
                     style = MaterialTheme.typography.bodySmall,
@@ -770,13 +827,6 @@ fun DualQuotaCard(settings: GNetSettings, modifier: Modifier = Modifier) {
                 items = cfToday,
                 quota = settings.cfQuotaPerDay.toLong().coerceAtLeast(1),
                 calls = cfToday,
-            )
-            Text(
-                "Counted on-device: each relay batch or admin call " +
-                    "that reaches the Worker = 1 request. " +
-                    "Apps Script direct batches do not count.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }
@@ -809,27 +859,19 @@ fun TopSitesCard(modifier: Modifier = Modifier) {
                     .clickable(role = Role.Button) { expanded = !expanded },
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        "Top sites today",
-                        style = MaterialTheme.typography.bodyLarge,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        if (sites.isEmpty()) {
-                            "Per-host requests, bytes and cache hits."
-                        } else {
-                            "${sites.size} host(s) · tap to " +
-                                (if (expanded) "collapse" else "expand")
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                Text(
+                    "Top sites today",
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (sites.isNotEmpty()) SmallChip("${sites.size}")
+                InfoButton(
+                    "Top sites today",
+                    "Per-host requests, bytes and cache hits for today.",
+                )
                 Crossfade(
                     targetState = expanded,
                     animationSpec = tween(durationMillis = 200),
@@ -858,15 +900,7 @@ fun TopSitesCard(modifier: Modifier = Modifier) {
                     Modifier.padding(top = 10.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    if (sites.isEmpty()) {
-                        Text(
-                            "No site traffic recorded yet today — " +
-                                "connect and browse, then check back.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
-                    }
+                    if (sites.isEmpty()) SmallChip("No data")
                     sites.forEachIndexed { index, site ->
                         val hits = site.cacheHits.toLong()
                         val misses = site.cacheMisses.toLong()

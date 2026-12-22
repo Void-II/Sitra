@@ -1,45 +1,172 @@
 package com.gnet.app.ui
 
+import android.os.Build
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
-import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.material3.ColorScheme
-import androidx.compose.material3.dynamicDarkColorScheme
-import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.ui.platform.LocalContext
-import kotlin.math.abs
-import kotlin.math.max
-import kotlin.math.min
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.dynamicDarkColorScheme
+import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/** Kept for compatibility with older references; brand color is now blue. */
-val GNetOrange = Color(0xFF4458B5)
+/**
+ * Color system, Hail-style (github.com/aistra0528/Hail Theme.kt):
+ * complete static Material 3 light/dark schemes declared as constants,
+ * generated from the indigo seed #4458B5 (Material Theme Builder tonal
+ * palettes: primary/secondary/tertiary/error/neutral/neutralVariant,
+ * every role assigned by tone). Material You dynamic color replaces the
+ * static schemes when enabled in Settings on Android 12+; there is no
+ * custom color derivation.
+ *
+ * Tonal palettes (tone -> hex), seed hue 229, tertiary hue 289:
+ *   primary        10 #0F1B4D  20 #17285F  30 #2F407C
+ *                  40 #4458B5  80 #B8C5FF  90 #CFD8FF
+ *   secondary      10 #14161F  20 #292D3D  30 #3F445A
+ *                  40 #565C76  80 #BEC3DA  90 #DCDFEF
+ *   tertiary       10 #201023  20 #3E2244  30 #5B3663
+ *                  40 #784983  80 #DEB0E8  90 #F1D4F7
+ *   error          10 #410002  20 #690005  30 #93000A
+ *                  40 #BA1A1A  80 #FFB4AB  90 #FFDAD6
+ *   neutral         0 #000000   4 #07080D   6 #0B0D13  10 #131620
+ *                  12 #181A25  17 #232634  20 #2A2D3C  22 #2F3242
+ *                  24 #333747  87 #D4D8E8  90 #DDE0EE  92 #E3E6F2
+ *                  94 #E9ECF6  95 #EDEFF8  96 #F0F2FA  98 #F7F8FD
+ *                 100 #FFFFFF
+ *   neutralVariant 30 #3F445A  50 #6E7491  60 #898FA9
+ *                  80 #C0C4D8  90 #DEE1ED
+ */
 
-/** Navy hero-card gradient stops from the Figma design. */
-val HeroNavyStart = Color(0xFF17285F)
-val HeroNavyMid = Color(0xFF202D64)
-val HeroNavyEnd = Color(0xFF3A4C91)
-val HeroButtonContainer = Color(0xFFCFD8FF)
-val HeroButtonContent = Color(0xFF17285F)
+private val LightColors = lightColorScheme(
+    primary = Color(0xFF4458B5),
+    onPrimary = Color(0xFFFFFFFF),
+    primaryContainer = Color(0xFFCFD8FF),
+    onPrimaryContainer = Color(0xFF0F1B4D),
+    inversePrimary = Color(0xFFB8C5FF),
+    secondary = Color(0xFF565C76),
+    onSecondary = Color(0xFFFFFFFF),
+    secondaryContainer = Color(0xFFDCDFEF),
+    onSecondaryContainer = Color(0xFF14161F),
+    tertiary = Color(0xFF784983),
+    onTertiary = Color(0xFFFFFFFF),
+    tertiaryContainer = Color(0xFFF1D4F7),
+    onTertiaryContainer = Color(0xFF201023),
+    background = Color(0xFFF7F8FD),
+    onBackground = Color(0xFF131620),
+    surface = Color(0xFFF7F8FD),
+    onSurface = Color(0xFF131620),
+    surfaceVariant = Color(0xFFDEE1ED),
+    onSurfaceVariant = Color(0xFF3F445A),
+    surfaceTint = Color(0xFF4458B5),
+    inverseSurface = Color(0xFF2A2D3C),
+    inverseOnSurface = Color(0xFFEDEFF8),
+    error = Color(0xFFBA1A1A),
+    onError = Color(0xFFFFFFFF),
+    errorContainer = Color(0xFFFFDAD6),
+    onErrorContainer = Color(0xFF410002),
+    outline = Color(0xFF6E7491),
+    outlineVariant = Color(0xFFC0C4D8),
+    scrim = Color(0xFF000000),
+    surfaceBright = Color(0xFFF7F8FD),
+    surfaceDim = Color(0xFFD4D8E8),
+    surfaceContainerLowest = Color(0xFFFFFFFF),
+    surfaceContainerLow = Color(0xFFF0F2FA),
+    surfaceContainer = Color(0xFFE9ECF6),
+    surfaceContainerHigh = Color(0xFFE3E6F2),
+    surfaceContainerHighest = Color(0xFFDDE0EE),
+    primaryFixed = Color(0xFFCFD8FF),
+    primaryFixedDim = Color(0xFFB8C5FF),
+    onPrimaryFixed = Color(0xFF0F1B4D),
+    onPrimaryFixedVariant = Color(0xFF2F407C),
+    secondaryFixed = Color(0xFFDCDFEF),
+    secondaryFixedDim = Color(0xFFBEC3DA),
+    onSecondaryFixed = Color(0xFF14161F),
+    onSecondaryFixedVariant = Color(0xFF3F445A),
+    tertiaryFixed = Color(0xFFF1D4F7),
+    tertiaryFixedDim = Color(0xFFDEB0E8),
+    onTertiaryFixed = Color(0xFF201023),
+    onTertiaryFixedVariant = Color(0xFF5B3663),
+)
+
+private val DarkColors = darkColorScheme(
+    primary = Color(0xFFB8C5FF),
+    onPrimary = Color(0xFF17285F),
+    primaryContainer = Color(0xFF2F407C),
+    onPrimaryContainer = Color(0xFFCFD8FF),
+    inversePrimary = Color(0xFF4458B5),
+    secondary = Color(0xFFBEC3DA),
+    onSecondary = Color(0xFF292D3D),
+    secondaryContainer = Color(0xFF3F445A),
+    onSecondaryContainer = Color(0xFFDCDFEF),
+    tertiary = Color(0xFFDEB0E8),
+    onTertiary = Color(0xFF3E2244),
+    tertiaryContainer = Color(0xFF5B3663),
+    onTertiaryContainer = Color(0xFFF1D4F7),
+    background = Color(0xFF0B0D13),
+    onBackground = Color(0xFFDDE0EE),
+    surface = Color(0xFF0B0D13),
+    onSurface = Color(0xFFDDE0EE),
+    surfaceVariant = Color(0xFF3F445A),
+    onSurfaceVariant = Color(0xFFC0C4D8),
+    surfaceTint = Color(0xFFB8C5FF),
+    inverseSurface = Color(0xFFDDE0EE),
+    inverseOnSurface = Color(0xFF2A2D3C),
+    error = Color(0xFFFFB4AB),
+    onError = Color(0xFF690005),
+    errorContainer = Color(0xFF93000A),
+    onErrorContainer = Color(0xFFFFDAD6),
+    outline = Color(0xFF898FA9),
+    outlineVariant = Color(0xFF3F445A),
+    scrim = Color(0xFF000000),
+    surfaceBright = Color(0xFF333747),
+    surfaceDim = Color(0xFF0B0D13),
+    surfaceContainerLowest = Color(0xFF07080D),
+    surfaceContainerLow = Color(0xFF131620),
+    surfaceContainer = Color(0xFF181A25),
+    surfaceContainerHigh = Color(0xFF232634),
+    surfaceContainerHighest = Color(0xFF2F3242),
+    primaryFixed = Color(0xFFCFD8FF),
+    primaryFixedDim = Color(0xFFB8C5FF),
+    onPrimaryFixed = Color(0xFF0F1B4D),
+    onPrimaryFixedVariant = Color(0xFF2F407C),
+    secondaryFixed = Color(0xFFDCDFEF),
+    secondaryFixedDim = Color(0xFFBEC3DA),
+    onSecondaryFixed = Color(0xFF14161F),
+    onSecondaryFixedVariant = Color(0xFF3F445A),
+    tertiaryFixed = Color(0xFFF1D4F7),
+    tertiaryFixedDim = Color(0xFFDEB0E8),
+    onTertiaryFixed = Color(0xFF201023),
+    onTertiaryFixedVariant = Color(0xFF5B3663),
+)
+
+/** B3 logo colors: dark loop-G, periwinkle arc, orange node. */
+val LogoDark = Color(0xFF12162C)
+val LogoPeriwinkle = Color(0xFF8CA5FF)
+val LogoNodeOrange = Color(0xFFFF8A3D)
+
+/** Semantic success green (connected state); tertiary is purple now. */
 val SuccessGreen = Color(0xFF2E7D5B)
 
 /** Bright success dot that stays readable on the navy hero in both themes. */
 val SuccessOnHero = Color(0xFF7BD3AC)
+
+/** Hero-card button pair: primary tone 90 container, tone 20 content. */
+val HeroButtonContainer = Color(0xFFCFD8FF)
+val HeroButtonContent = Color(0xFF17285F)
 
 /** Amber warning pair (latency 300-999 ms, warning log rows). Light amber
  *  container with dark amber content reads correctly on light and dark
@@ -47,68 +174,31 @@ val SuccessOnHero = Color(0xFF7BD3AC)
 val WarningContainer = Color(0xFFFDEBC8)
 val WarningContent = Color(0xFF8A5A00)
 
-private val LightColors = lightColorScheme(
-    primary = Color(0xFF4458B5),
-    onPrimary = Color.White,
-    primaryContainer = Color(0xFFCFD8FF),
-    onPrimaryContainer = Color(0xFF17285F),
-    secondary = Color(0xFF4B4D61),
-    onSecondary = Color.White,
-    secondaryContainer = Color(0xFFDEE3FF),
-    onSecondaryContainer = Color(0xFF191B26),
-    tertiary = SuccessGreen,
-    onTertiary = Color.White,
-    tertiaryContainer = Color(0xFFCDEEDD),
-    onTertiaryContainer = Color(0xFF0B3D2A),
-    error = Color(0xFFB3261E),
-    onError = Color.White,
-    errorContainer = Color(0xFFF9DEDC),
-    onErrorContainer = Color(0xFF410E0B),
-    background = Color(0xFFF9F9FF),
-    onBackground = Color(0xFF191B26),
-    surface = Color(0xFFFAF9FF),
-    onSurface = Color(0xFF191B26),
-    surfaceVariant = Color(0xFFEBEBF8),
-    onSurfaceVariant = Color(0xFF4B4D61),
-    outline = Color(0xFF77798F),
-    outlineVariant = Color(0xFFC7C9D9),
-    surfaceContainerLowest = Color.White,
-    surfaceContainerLow = Color(0xFFFAF9FF),
-    surfaceContainer = Color(0xFFEBEBF8),
-    surfaceContainerHigh = Color(0xFFEBEBF8),
-    surfaceContainerHighest = Color(0xFFDEE3FF),
+/**
+ * Hero gradient stops derived from the active scheme's
+ * primary/primaryContainer, darkened toward black so the hero stays a
+ * deep navy (or the dynamic-color equivalent) with light content in
+ * both themes.
+ */
+fun heroGradient(colorScheme: ColorScheme): List<Color> = listOf(
+    lerp(colorScheme.primary, Color.Black, 0.68f),
+    lerp(
+        lerp(colorScheme.primary, colorScheme.primaryContainer, 0.35f),
+        Color.Black,
+        0.55f,
+    ),
+    lerp(
+        lerp(colorScheme.primary, colorScheme.primaryContainer, 0.60f),
+        Color.Black,
+        0.30f,
+    ),
 )
 
-private val DarkColors = darkColorScheme(
-    primary = Color(0xFFB8C5FF),
-    onPrimary = Color(0xFF17285F),
-    primaryContainer = Color(0xFF2F407C),
-    onPrimaryContainer = Color(0xFFDEE3FF),
-    secondary = Color(0xFFC3C7DF),
-    onSecondary = Color(0xFF25283D),
-    secondaryContainer = Color(0xFF2F407C),
-    onSecondaryContainer = Color(0xFFEDF0FF),
-    tertiary = Color(0xFF7BD3AC),
-    onTertiary = Color(0xFF0B3D2A),
-    tertiaryContainer = Color(0xFF14532D),
-    onTertiaryContainer = Color(0xFFCDEEDD),
-    error = Color(0xFFF2B8B5),
-    onError = Color(0xFF601410),
-    errorContainer = Color(0xFF8C1D18),
-    onErrorContainer = Color(0xFFF9DEDC),
-    background = Color(0xFF121421),
-    onBackground = Color(0xFFEDF0FF),
-    surface = Color(0xFF202335),
-    onSurface = Color(0xFFEDF0FF),
-    surfaceVariant = Color(0xFF25283D),
-    onSurfaceVariant = Color(0xFFC3C7DF),
-    outline = Color(0xFF979CB7),
-    outlineVariant = Color(0xFF3A3E55),
-    surfaceContainerLowest = Color(0xFF121421),
-    surfaceContainerLow = Color(0xFF202335),
-    surfaceContainer = Color(0xFF25283D),
-    surfaceContainerHigh = Color(0xFF25283D),
-    surfaceContainerHighest = Color(0xFF2F407C),
+/** Hero gradient from a bare primary color (existing call sites). */
+fun heroGradient(primary: Color): List<Color> = listOf(
+    lerp(primary, Color.Black, 0.68f),
+    lerp(primary, Color.Black, 0.52f),
+    lerp(primary, Color.Black, 0.42f),
 )
 
 /**
@@ -221,148 +311,113 @@ private val GNetShapes = Shapes(
     extraLarge = RoundedCornerShape(28.dp),
 )
 
-
-/** Brand orange of the B3 logo node; default accent preset. */
-val LogoNodeOrange = Color(0xFFFF8A3D)
-val LogoPeriwinkle = Color(0xFF8CA5FF)
-val LogoDark = Color(0xFF12162C)
-
-/** Accent presets offered in Settings (name to ARGB). 0 = indigo. */
-val AccentPresets: List<Pair<String, Long>> = listOf(
-    "Indigo" to 0L,
-    "Node orange" to 0xFFFF8A3DL,
-    "Teal" to 0xFF0E9594L,
-    "Green" to 0xFF2E7D5BL,
-    "Violet" to 0xFF7C4DBDL,
-    "Pink" to 0xFFC2187AL,
-    "Red" to 0xFFB3261EL,
-    "Amber" to 0xFFF59E0BL,
-    "Sky" to 0xFF0288D1L,
-)
-
-/** HSL -> Color (h 0..360, s/l 0..1). */
-fun hslColor(h: Float, s: Float, l: Float): Color {
-    val c = (1f - abs(2f * l - 1f)) * s
-    val x = c * (1f - abs(((h / 60f) % 2f) - 1f))
-    val m = l - c / 2f
-    val (r, g, b) = when {
-        h < 60f -> Triple(c, x, 0f)
-        h < 120f -> Triple(x, c, 0f)
-        h < 180f -> Triple(0f, c, x)
-        h < 240f -> Triple(0f, x, c)
-        h < 300f -> Triple(x, 0f, c)
-        else -> Triple(c, 0f, x)
-    }
-    return Color(r + m, g + m, b + m)
-}
-
-/** Color -> (h 0..360, s 0..1, l 0..1). */
-fun Color.toHsl(): Triple<Float, Float, Float> {
-    val mx = max(red, max(green, blue))
-    val mn = min(red, min(green, blue))
-    val l = (mx + mn) / 2f
-    if (mx == mn) return Triple(0f, 0f, l)
-    val d = mx - mn
-    val s = if (l > 0.5f) d / (2f - mx - mn) else d / (mx + mn)
-    val h = when (mx) {
-        red -> 60f * (((green - blue) / d) % 6f)
-        green -> 60f * ((blue - red) / d + 2f)
-        else -> 60f * ((red - green) / d + 4f)
-    }
-    return Triple((h + 360f) % 360f, s, l)
-}
-
-/**
- * Tonal scheme generated from an accent seed: hue kept, saturation
- * clamped, lightness set per role. Not full HCT, but every role is
- * derived from the seed so the whole UI (and hero) recolors.
- */
-fun accentScheme(seed: Color, dark: Boolean): ColorScheme {
-    val (h, rawS, _) = seed.toHsl()
-    val s = rawS.coerceIn(0.35f, 0.85f)
-    fun tone(lightness: Float, satScale: Float = 1f): Color =
-        hslColor(h, (s * satScale).coerceIn(0f, 1f), lightness)
-    return if (!dark) {
-        LightColors.copy(
-            primary = tone(0.42f),
-            onPrimary = Color.White,
-            primaryContainer = tone(0.90f, 0.9f),
-            onPrimaryContainer = tone(0.16f),
-            secondary = tone(0.42f, 0.35f),
-            secondaryContainer = tone(0.90f, 0.45f),
-            onSecondaryContainer = tone(0.16f, 0.4f),
-            tertiary = tone(0.40f, 0.7f),
-            tertiaryContainer = tone(0.90f, 0.6f),
-            onTertiaryContainer = tone(0.15f, 0.7f),
-            background = tone(0.985f, 0.35f),
-            surface = tone(0.99f, 0.3f),
-            surfaceVariant = tone(0.93f, 0.4f),
-            onSurfaceVariant = tone(0.30f, 0.35f),
-            outline = tone(0.50f, 0.3f),
-            outlineVariant = tone(0.82f, 0.35f),
-            surfaceContainerLow = tone(0.985f, 0.3f),
-            surfaceContainer = tone(0.93f, 0.4f),
-            surfaceContainerHigh = tone(0.93f, 0.4f),
-            surfaceContainerHighest = tone(0.90f, 0.45f),
-        )
-    } else {
-        DarkColors.copy(
-            primary = tone(0.80f, 0.85f),
-            onPrimary = tone(0.18f),
-            primaryContainer = tone(0.32f, 0.8f),
-            onPrimaryContainer = tone(0.92f, 0.7f),
-            secondary = tone(0.80f, 0.35f),
-            secondaryContainer = tone(0.30f, 0.45f),
-            onSecondaryContainer = tone(0.92f, 0.4f),
-            tertiary = tone(0.78f, 0.65f),
-            tertiaryContainer = tone(0.28f, 0.6f),
-            onTertiaryContainer = tone(0.90f, 0.6f),
-            background = tone(0.09f, 0.4f),
-            surface = tone(0.14f, 0.35f),
-            surfaceVariant = tone(0.17f, 0.35f),
-            onSurfaceVariant = tone(0.80f, 0.3f),
-            outline = tone(0.65f, 0.3f),
-            outlineVariant = tone(0.26f, 0.35f),
-            surfaceContainerLowest = tone(0.09f, 0.4f),
-            surfaceContainerLow = tone(0.14f, 0.35f),
-            surfaceContainer = tone(0.17f, 0.35f),
-            surfaceContainerHigh = tone(0.17f, 0.35f),
-            surfaceContainerHighest = tone(0.30f, 0.45f),
-        )
-    }
-}
-
-/** Hero gradient stops derived from the active primary/accent. */
-fun heroGradient(primary: Color): List<Color> {
-    val (h, rawS, _) = primary.toHsl()
-    val s = rawS.coerceIn(0.40f, 0.85f)
-    return listOf(
-        hslColor(h, s, 0.16f),
-        hslColor(h, s, 0.20f),
-        hslColor(h, s, 0.34f),
+/** Every role lerped between the light and dark schemes, so the theme
+ *  crossfade moves the whole palette (containers, inverse, fixed). */
+private fun lerpScheme(light: ColorScheme, dark: ColorScheme, f: Float): ColorScheme =
+    (if (f < 0.5f) light else dark).copy(
+        primary = lerp(light.primary, dark.primary, f),
+        onPrimary = lerp(light.onPrimary, dark.onPrimary, f),
+        primaryContainer = lerp(light.primaryContainer, dark.primaryContainer, f),
+        onPrimaryContainer = lerp(
+            light.onPrimaryContainer, dark.onPrimaryContainer, f,
+        ),
+        inversePrimary = lerp(light.inversePrimary, dark.inversePrimary, f),
+        secondary = lerp(light.secondary, dark.secondary, f),
+        onSecondary = lerp(light.onSecondary, dark.onSecondary, f),
+        secondaryContainer = lerp(
+            light.secondaryContainer, dark.secondaryContainer, f,
+        ),
+        onSecondaryContainer = lerp(
+            light.onSecondaryContainer, dark.onSecondaryContainer, f,
+        ),
+        tertiary = lerp(light.tertiary, dark.tertiary, f),
+        onTertiary = lerp(light.onTertiary, dark.onTertiary, f),
+        tertiaryContainer = lerp(
+            light.tertiaryContainer, dark.tertiaryContainer, f,
+        ),
+        onTertiaryContainer = lerp(
+            light.onTertiaryContainer, dark.onTertiaryContainer, f,
+        ),
+        background = lerp(light.background, dark.background, f),
+        onBackground = lerp(light.onBackground, dark.onBackground, f),
+        surface = lerp(light.surface, dark.surface, f),
+        onSurface = lerp(light.onSurface, dark.onSurface, f),
+        surfaceVariant = lerp(light.surfaceVariant, dark.surfaceVariant, f),
+        onSurfaceVariant = lerp(
+            light.onSurfaceVariant, dark.onSurfaceVariant, f,
+        ),
+        surfaceTint = lerp(light.surfaceTint, dark.surfaceTint, f),
+        inverseSurface = lerp(light.inverseSurface, dark.inverseSurface, f),
+        inverseOnSurface = lerp(
+            light.inverseOnSurface, dark.inverseOnSurface, f,
+        ),
+        error = lerp(light.error, dark.error, f),
+        onError = lerp(light.onError, dark.onError, f),
+        errorContainer = lerp(light.errorContainer, dark.errorContainer, f),
+        onErrorContainer = lerp(
+            light.onErrorContainer, dark.onErrorContainer, f,
+        ),
+        outline = lerp(light.outline, dark.outline, f),
+        outlineVariant = lerp(light.outlineVariant, dark.outlineVariant, f),
+        scrim = lerp(light.scrim, dark.scrim, f),
+        surfaceBright = lerp(light.surfaceBright, dark.surfaceBright, f),
+        surfaceDim = lerp(light.surfaceDim, dark.surfaceDim, f),
+        surfaceContainerLowest = lerp(
+            light.surfaceContainerLowest, dark.surfaceContainerLowest, f,
+        ),
+        surfaceContainerLow = lerp(
+            light.surfaceContainerLow, dark.surfaceContainerLow, f,
+        ),
+        surfaceContainer = lerp(
+            light.surfaceContainer, dark.surfaceContainer, f,
+        ),
+        surfaceContainerHigh = lerp(
+            light.surfaceContainerHigh, dark.surfaceContainerHigh, f,
+        ),
+        surfaceContainerHighest = lerp(
+            light.surfaceContainerHighest, dark.surfaceContainerHighest, f,
+        ),
+        primaryFixed = lerp(light.primaryFixed, dark.primaryFixed, f),
+        primaryFixedDim = lerp(light.primaryFixedDim, dark.primaryFixedDim, f),
+        onPrimaryFixed = lerp(light.onPrimaryFixed, dark.onPrimaryFixed, f),
+        onPrimaryFixedVariant = lerp(
+            light.onPrimaryFixedVariant, dark.onPrimaryFixedVariant, f,
+        ),
+        secondaryFixed = lerp(light.secondaryFixed, dark.secondaryFixed, f),
+        secondaryFixedDim = lerp(
+            light.secondaryFixedDim, dark.secondaryFixedDim, f,
+        ),
+        onSecondaryFixed = lerp(
+            light.onSecondaryFixed, dark.onSecondaryFixed, f,
+        ),
+        onSecondaryFixedVariant = lerp(
+            light.onSecondaryFixedVariant, dark.onSecondaryFixedVariant, f,
+        ),
+        tertiaryFixed = lerp(light.tertiaryFixed, dark.tertiaryFixed, f),
+        tertiaryFixedDim = lerp(
+            light.tertiaryFixedDim, dark.tertiaryFixedDim, f,
+        ),
+        onTertiaryFixed = lerp(light.onTertiaryFixed, dark.onTertiaryFixed, f),
+        onTertiaryFixedVariant = lerp(
+            light.onTertiaryFixedVariant, dark.onTertiaryFixedVariant, f,
+        ),
     )
-}
 
 @Composable
 fun GNetTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
     dynamicColor: Boolean = false,
-    accentColor: Long = 0L,
     content: @Composable () -> Unit,
 ) {
-    val context = LocalContext.current
+    // Material You when enabled in Settings (settings.dynamicColor,
+    // passed in by MainActivity) on Android 12+; static schemes otherwise.
     val useDynamic = dynamicColor && Build.VERSION.SDK_INT >= 31
-    val lightScheme = when {
-        useDynamic -> dynamicLightColorScheme(context)
-        accentColor != 0L -> accentScheme(Color(accentColor), dark = false)
-        else -> LightColors
-    }
-    val darkScheme = when {
-        useDynamic -> dynamicDarkColorScheme(context)
-        accentColor != 0L -> accentScheme(Color(accentColor), dark = true)
-        else -> DarkColors
-    }
-    // Crossfade between the schemes by lerping every role in use.
+    val context = LocalContext.current
+    val lightScheme =
+        if (useDynamic) dynamicLightColorScheme(context) else LightColors
+    val darkScheme =
+        if (useDynamic) dynamicDarkColorScheme(context) else DarkColors
+    // Crossfade between the schemes by lerping every role.
     // (Crossfade{} would compose the content twice in separate slots and
     // reset remembered state such as the selected tab on theme change;
     // a color lerp keeps one composition and all of its state.)
@@ -371,104 +426,8 @@ fun GNetTheme(
         animationSpec = tween(durationMillis = 350),
         label = "themeCrossfade",
     )
-    val base = if (darkTheme) darkScheme else lightScheme
-    val colors = base.copy(
-        primary = lerp(lightScheme.primary, darkScheme.primary, progress),
-        onPrimary = lerp(lightScheme.onPrimary, darkScheme.onPrimary, progress),
-        primaryContainer = lerp(
-            lightScheme.primaryContainer, darkScheme.primaryContainer, progress,
-        ),
-        onPrimaryContainer = lerp(
-            lightScheme.onPrimaryContainer,
-            darkScheme.onPrimaryContainer,
-            progress,
-        ),
-        secondary = lerp(lightScheme.secondary, darkScheme.secondary, progress),
-        onSecondary = lerp(
-            lightScheme.onSecondary, darkScheme.onSecondary, progress,
-        ),
-        secondaryContainer = lerp(
-            lightScheme.secondaryContainer,
-            darkScheme.secondaryContainer,
-            progress,
-        ),
-        onSecondaryContainer = lerp(
-            lightScheme.onSecondaryContainer,
-            darkScheme.onSecondaryContainer,
-            progress,
-        ),
-        tertiary = lerp(lightScheme.tertiary, darkScheme.tertiary, progress),
-        onTertiary = lerp(
-            lightScheme.onTertiary, darkScheme.onTertiary, progress,
-        ),
-        tertiaryContainer = lerp(
-            lightScheme.tertiaryContainer,
-            darkScheme.tertiaryContainer,
-            progress,
-        ),
-        onTertiaryContainer = lerp(
-            lightScheme.onTertiaryContainer,
-            darkScheme.onTertiaryContainer,
-            progress,
-        ),
-        error = lerp(lightScheme.error, darkScheme.error, progress),
-        onError = lerp(lightScheme.onError, darkScheme.onError, progress),
-        errorContainer = lerp(
-            lightScheme.errorContainer, darkScheme.errorContainer, progress,
-        ),
-        onErrorContainer = lerp(
-            lightScheme.onErrorContainer,
-            darkScheme.onErrorContainer,
-            progress,
-        ),
-        background = lerp(
-            lightScheme.background, darkScheme.background, progress,
-        ),
-        onBackground = lerp(
-            lightScheme.onBackground, darkScheme.onBackground, progress,
-        ),
-        surface = lerp(lightScheme.surface, darkScheme.surface, progress),
-        onSurface = lerp(lightScheme.onSurface, darkScheme.onSurface, progress),
-        surfaceVariant = lerp(
-            lightScheme.surfaceVariant, darkScheme.surfaceVariant, progress,
-        ),
-        onSurfaceVariant = lerp(
-            lightScheme.onSurfaceVariant,
-            darkScheme.onSurfaceVariant,
-            progress,
-        ),
-        outline = lerp(lightScheme.outline, darkScheme.outline, progress),
-        outlineVariant = lerp(
-            lightScheme.outlineVariant, darkScheme.outlineVariant, progress,
-        ),
-        surfaceContainerLowest = lerp(
-            lightScheme.surfaceContainerLowest,
-            darkScheme.surfaceContainerLowest,
-            progress,
-        ),
-        surfaceContainerLow = lerp(
-            lightScheme.surfaceContainerLow,
-            darkScheme.surfaceContainerLow,
-            progress,
-        ),
-        surfaceContainer = lerp(
-            lightScheme.surfaceContainer,
-            darkScheme.surfaceContainer,
-            progress,
-        ),
-        surfaceContainerHigh = lerp(
-            lightScheme.surfaceContainerHigh,
-            darkScheme.surfaceContainerHigh,
-            progress,
-        ),
-        surfaceContainerHighest = lerp(
-            lightScheme.surfaceContainerHighest,
-            darkScheme.surfaceContainerHighest,
-            progress,
-        ),
-    )
     MaterialTheme(
-        colorScheme = colors,
+        colorScheme = lerpScheme(lightScheme, darkScheme, progress),
         typography = GNetTypography,
         shapes = GNetShapes,
         content = content,

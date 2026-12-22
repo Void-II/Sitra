@@ -12,8 +12,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.background
-import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -41,10 +39,10 @@ import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.MoreVert
-import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.Sync
 import androidx.compose.material.icons.outlined.Visibility
@@ -91,6 +89,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
+import com.gnet.app.data.DomainRule
 import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
@@ -126,19 +125,15 @@ fun SwitchRow(
         Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                title, style = MaterialTheme.typography.bodyLarge,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                subtitle, style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-        Spacer(Modifier.size(12.dp))
+        Text(
+            title, style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (subtitle.isNotBlank()) InfoButton(title, subtitle)
+        Spacer(Modifier.size(4.dp))
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
@@ -203,19 +198,21 @@ fun ScriptsScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     IconCircle(Icons.Outlined.Code)
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Add deployment",
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Text(
-                            "Saved IDs appear in the VPN account selector.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    Text(
+                        "Add deployment",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Add deployment",
+                        "Saved IDs appear in the VPN account selector. " +
+                            "The auth key is the shared secret — same " +
+                            "in Code.gs + worker.js. One deployment " +
+                            "per Google account; multiple IDs " +
+                            "round-robin and multiply your daily quota.",
+                    )
                 }
                 OutlinedTextField(
                     newId, { newId = it },
@@ -228,9 +225,6 @@ fun ScriptsScreen(
                     authKey, { authKey = it },
                     label = { Text("Auth key") },
                     placeholder = { Text("Enter auth key") },
-                    supportingText = {
-                        Text("Shared secret — same in Code.gs + worker.js.")
-                    },
                     singleLine = true, shape = FieldShape,
                     visualTransformation = if (authVisible) {
                         VisualTransformation.None
@@ -281,16 +275,9 @@ fun ScriptsScreen(
                 }
             }
         }
-        Text(
-            "One deployment per Google account. Multiple IDs round-robin " +
-                "and multiply your daily quota.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
         SectionLabel("Saved deployments")
         if (settings.scriptIds.isEmpty()) {
-            EmptyState("No deployment IDs yet — deploy Code.gs, then paste the ID above.")
+            EmptyState("No deployment IDs yet")
         }
         settings.scriptIds.forEachIndexed { index, id ->
             val status = stats.scripts.firstOrNull { it.id == id }
@@ -320,43 +307,27 @@ fun ScriptsScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
-                        Text(
-                            when {
-                                status == null -> "not used yet"
-                                status.blacklisted ->
-                                    "blacklisted (quota/429) — cooling down"
-                                else -> "${status.requests} requests · " +
-                                    "${status.errors} errors"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (status?.blacklisted == true) {
-                                MaterialTheme.colorScheme.error
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                        )
+                        when {
+                            status?.blacklisted == true ->
+                                SmallChip("Cooling down")
+                            status != null -> Text(
+                                "${status.requests} requests · " +
+                                    "${status.errors} errors",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                            else -> Unit
+                        }
                         scriptTests[id]?.let { result ->
                             Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.padding(top = 4.dp),
-                            ) {
-                                LatencyChip(result.ok, result.latencyMs)
-                                Text(
-                                    result.detail,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                            ) { LatencyChip(result.ok, result.latencyMs) }
                         }
                         if (id in scriptTesting) {
-                            Text(
-                                "Testing…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
+                            CircularProgressIndicator(
+                                Modifier.size(16.dp)
+                                    .padding(top = 4.dp),
                             )
                         }
                     }
@@ -440,13 +411,6 @@ fun ScriptsScreen(
             QuotaCard(settings)
         }
 
-        SectionLabel("Relay")
-        SwitchCard(
-            "Parallel relay",
-            "Fan each request out to all scripts, first answer wins " +
-                "(uses more quota).",
-            settings.parallelRelay,
-        ) { v -> vm.update { it.copy(parallelRelay = v) } }
         Spacer(Modifier.height(16.dp))
     }
 
@@ -495,33 +459,22 @@ fun ScriptsScreen(
 @Composable
 fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
     val context = LocalContext.current
-    val busy by vm.busy.collectAsState()
-    val ipScanResults by vm.ipScanResults.collectAsState()
-    val ipScanProgress by vm.ipScanProgress.collectAsState()
-    val googleIpMessage by vm.googleIpMessage.collectAsState()
-    val fingerprint by vm.caFingerprint.collectAsState()
-    val caInstalled by vm.caInstalled.collectAsState()
-    val caSelfTest by vm.caSelfTest.collectAsState()
     val relaySelfTest by vm.relaySelfTest.collectAsState()
     val relaySelfTesting by vm.relaySelfTesting.collectAsState()
-    LaunchedEffect(Unit) { vm.refreshCaInstalled() }
     val clipboard = LocalClipboardManager.current
 
-    var googleIp by remember(settings.googleIp) { mutableStateOf(settings.googleIp) }
     var upstream by remember(settings.upstreamSocks) {
         mutableStateOf(settings.upstreamSocks)
     }
-    var confirmRegen by remember { mutableStateOf(false) }
     var showImport by remember { mutableStateOf(false) }
     var showSniEditor by remember { mutableStateOf(false) }
     var showPassthrough by remember { mutableStateOf(false) }
+    var showDomainRule by remember { mutableStateOf(false) }
     // -1 = new group, >=0 = index into frontingGroups, null = closed.
     var editingFronting by remember { mutableStateOf<Int?>(null) }
     val frontingTests by vm.frontingTests.collectAsState()
     val frontingTesting by vm.frontingTesting.collectAsState()
     val frontingMessage by vm.frontingMessage.collectAsState()
-    var showCaSaved by remember { mutableStateOf(false) }
-    var caSaveError by remember { mutableStateOf<String?>(null) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json"),
@@ -533,37 +486,6 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 }
             }
         }
-    }
-    // Android forbids apps installing a CA directly, so the flow is:
-    // save the .crt wherever the user chooses, then send them to the
-    // system CA settings to install it from that file.
-    val caExportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/x-x509-ca-cert"),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            runCatching {
-                val stream = context.contentResolver.openOutputStream(uri)
-                    ?: error("could not open the chosen location")
-                stream.use { it.write(vm.caManager.caCertPem().toByteArray()) }
-            }.onSuccess {
-                caSaveError = null
-                LogStore.log("ca", "CA certificate saved to $uri")
-                showCaSaved = true
-            }.onFailure { e ->
-                caSaveError = "Saving the CA failed: ${e.message}"
-                LogStore.log("ca", "CA save failed: ${e.message}")
-            }
-        }
-    }
-    val openCaSettings = {
-        runCatching {
-            context.startActivity(Intent(Settings.ACTION_SECURITY_SETTINGS))
-        }.onFailure {
-            runCatching {
-                context.startActivity(Intent(Settings.ACTION_SETTINGS))
-            }
-        }
-        Unit
     }
 
     Column(
@@ -614,120 +536,9 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         }
         SwitchCard(
             "Dynamic color (Material You)",
-            "Use colors from your wallpaper (Android 12+). " +
-                "Overrides the accent color below.",
+            "Use colors from your wallpaper (Android 12+).",
             settings.dynamicColor,
         ) { v -> vm.update { it.copy(dynamicColor = v) } }
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    "Accent color",
-                    style = MaterialTheme.typography.bodyLarge,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Text(
-                    "Recolors the whole app, hero included. " +
-                        "Dynamic color takes precedence when on.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                AccentPresets.chunked(5).forEach { rowPresets ->
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        rowPresets.forEach { (name, argb) ->
-                            val selected = settings.accentColor == argb
-                            Column(
-                                horizontalAlignment =
-                                    Alignment.CenterHorizontally,
-                                modifier = Modifier.weight(1f),
-                            ) {
-                                Box(
-                                    Modifier.size(44.dp)
-                                        .clip(
-                                            androidx.compose.foundation
-                                                .shape.CircleShape,
-                                        )
-                                        .background(
-                                            if (argb == 0L) {
-                                                MaterialTheme.colorScheme
-                                                    .primary
-                                            } else {
-                                                androidx.compose.ui.graphics
-                                                    .Color(argb)
-                                            },
-                                        )
-                                        .clickable {
-                                            vm.update {
-                                                it.copy(accentColor = argb)
-                                            }
-                                        },
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    if (selected) {
-                                        Icon(
-                                            Icons.Outlined.Check, name,
-                                            Modifier.size(20.dp),
-                                            tint = androidx.compose.ui
-                                                .graphics.Color.White,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    name,
-                                    style = MaterialTheme.typography
-                                        .bodySmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        repeat(5 - rowPresets.size) {
-                            Spacer(Modifier.weight(1f))
-                        }
-                    }
-                }
-                var customHex by remember(settings.accentColor) {
-                    mutableStateOf(
-                        if (settings.accentColor == 0L) ""
-                        else "#%06X".format(
-                            settings.accentColor and 0xFFFFFF,
-                        ),
-                    )
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        customHex, { customHex = it },
-                        label = { Text("Custom accent (#RRGGBB)") },
-                        placeholder = { Text("#FF8A3D") },
-                        singleLine = true, shape = FieldShape,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        shape = PillShape,
-                        onClick = {
-                            val hex = customHex.trim()
-                                .removePrefix("#")
-                            val rgb = hex.toLongOrNull(16)
-                            if (rgb != null && hex.length == 6) {
-                                vm.update {
-                                    it.copy(
-                                        accentColor =
-                                            0xFF000000L or rgb,
-                                    )
-                                }
-                            }
-                        },
-                    ) { Text("Apply") }
-                }
-            }
-        }
         SwitchCard(
             "Auto-connect on app start",
             "Start the VPN/proxy as soon as G-net opens.",
@@ -740,13 +551,22 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 "so pipe them untouched to the pinned Google IP.",
             settings.googlePipe,
         ) { v -> vm.update { it.copy(googlePipe = v) } }
-        // Traffic shaping (v0.6.0).
-        SectionLabel("Traffic shaping")
+        // Traffic shaping (v0.6.0) + relay options.
+        SectionLabel("Traffic and relay")
         RelayCard {
             Column(
                 Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                SwitchRow(
+                    "Parallel relay",
+                    "Fan each request out to all scripts, first " +
+                        "answer wins (uses more quota).",
+                    settings.parallelRelay,
+                ) { v -> vm.update { it.copy(parallelRelay = v) } }
+                HorizontalDivider(
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                )
                 SwitchRow(
                     "Block DNS-over-HTTPS (DoH)",
                     "Reject known DoH hosts so browsers use G-net's " +
@@ -836,11 +656,8 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text(
-                        if (settings.passthroughHosts.isEmpty()) {
-                            "Empty. Listed hosts (exact or *.suffix) " +
-                                "raw-pipe untouched — no MITM, no relay."
-                        } else {
+                    if (settings.passthroughHosts.isNotEmpty()) {
+                        Text(
                             "${settings.passthroughHosts.size} host(s): " +
                                 settings.passthroughHosts
                                     .take(3).joinToString(", ") +
@@ -848,12 +665,18 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                     "…"
                                 } else {
                                     ""
-                                })
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                                }),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
                 }
+                InfoButton(
+                    "Passthrough hosts",
+                    "Listed hosts (exact or *.suffix) raw-pipe " +
+                        "untouched — no MITM, no relay.",
+                )
                 Button(
                     onClick = { showPassthrough = true },
                     shape = PillShape,
@@ -861,35 +684,151 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             }
         }
 
-        // Fronting groups (P3).
-        SectionLabel("Fronting groups")
-        InfoBanner(
-            "Direct-mode domain fronting: member domains connect to " +
-                "the front IP with SNI = front SNI; the real host " +
-                "travels inside TLS. Cross-tenant warning: this only " +
-                "works while the member domains are really served by " +
-                "that CDN edge — a wrong edge sees (and may log or " +
-                "reject) another tenant's Host header. Test a group " +
-                "before enabling it.",
-        )
-        AnimatedVisibility(
-            visible = frontingMessage != null,
-            enter = fadeIn(tween(durationMillis = 250)) +
-                expandVertically(tween(durationMillis = 250)),
-            exit = fadeOut(tween(durationMillis = 180)) +
-                shrinkVertically(tween(durationMillis = 180)),
-        ) {
-            Text(
-                frontingMessage ?: "",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        // Per-domain rules (single home: Settings).
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel("Per-domain rules", Modifier.weight(1f))
+            InfoButton(
+                "Per-domain rules",
+                "First matching rule wins over the current outbound.",
             )
         }
-        if (settings.frontingGroups.isEmpty()) {
-            EmptyState(
-                "No fronting groups — add one, or merge the catalog " +
-                    "groups below.",
+        if (settings.domainRules.isEmpty()) {
+            EmptyState("No rules")
+        } else {
+            RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
+                Column {
+                    settings.domainRules.forEachIndexed { index, rule ->
+                        AnimatedAppear(
+                            delayMillis = (index * 40).coerceAtMost(240),
+                        ) {
+                            Row(
+                                Modifier.padding(
+                                    horizontal = 16.dp, vertical = 12.dp,
+                                ),
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(12.dp),
+                            ) {
+                                IconCircle(Icons.Outlined.Shield)
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        rule.pattern,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        settings.outboundLabel(
+                                            rule.outboundId,
+                                        ) + " (${rule.outboundId})",
+                                        style = MaterialTheme.typography
+                                            .bodySmall,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                var menu by remember(rule.pattern) {
+                                    mutableStateOf(false)
+                                }
+                                Box {
+                                    IconButton(onClick = { menu = true }) {
+                                        Icon(
+                                            Icons.Outlined.MoreVert,
+                                            "Rule options",
+                                        )
+                                    }
+                                    DropdownMenu(
+                                        expanded = menu,
+                                        onDismissRequest = { menu = false },
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = { Text("Delete") },
+                                            leadingIcon = {
+                                                Icon(
+                                                    Icons.Outlined.Delete,
+                                                    null,
+                                                    Modifier.size(18.dp),
+                                                )
+                                            },
+                                            onClick = {
+                                                vm.update {
+                                                    it.copy(
+                                                        domainRules =
+                                                            it.domainRules -
+                                                                rule,
+                                                    )
+                                                }
+                                                menu = false
+                                            },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (index != settings.domainRules.lastIndex) {
+                            HorizontalDivider(
+                                Modifier.padding(start = 70.dp, end = 16.dp),
+                                color = MaterialTheme.colorScheme
+                                    .outlineVariant,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        OutlinedButton(
+            onClick = { showDomainRule = true },
+            shape = PillShape,
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+        ) {
+            Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
+            Spacer(Modifier.size(6.dp))
+            Text("Add domain rule", fontWeight = FontWeight.SemiBold)
+        }
+
+        // Fronting groups (P3).
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel("Fronting groups", Modifier.weight(1f))
+            InfoButton(
+                "Fronting groups",
+                "Direct-mode domain fronting: member domains connect " +
+                    "to the front IP with SNI = front SNI; the real " +
+                    "host travels inside TLS. Cross-tenant warning: " +
+                    "this only works while the member domains are " +
+                    "really served by that CDN edge — a wrong edge " +
+                    "sees (and may log or reject) another tenant's " +
+                    "Host header. Test a group before enabling it.",
             )
+        }
+        LaunchedEffect(frontingMessage) {
+            frontingMessage?.let { LogStore.log("fronting", it) }
+        }
+        if (frontingMessage != null) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                val failed = frontingMessage?.contains("could not") == true
+                Icon(
+                    if (failed) Icons.Outlined.Close
+                    else Icons.Outlined.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = if (failed) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.tertiary
+                    },
+                )
+                SmallChip(if (failed) "Resolve failed" else "Pinned")
+            }
+        }
+        if (settings.frontingGroups.isEmpty()) {
+            EmptyState("No fronting groups")
         }
         settings.frontingGroups.forEachIndexed { index, group ->
             AnimatedAppear(delayMillis = (index * 40).coerceAtMost(240)) {
@@ -963,25 +902,10 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 CircularProgressIndicator(
                                     Modifier.size(16.dp),
                                 )
-                                Text(
-                                    "Working…",
-                                    style = MaterialTheme.typography
-                                        .bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                )
+                                Spacer(Modifier.weight(1f))
                             } else if (test != null) {
                                 LatencyChip(test.ok, test.latencyMs)
-                                Text(
-                                    test.detail,
-                                    style = MaterialTheme.typography
-                                        .bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                Spacer(Modifier.weight(1f))
                             } else {
                                 Spacer(Modifier.weight(1f))
                             }
@@ -1051,18 +975,16 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         quotaText,
                         { quotaText = it.filter(Char::isDigit) },
                         label = { Text("Quota items / day / account") },
-                        supportingText = {
-                            Text(
-                                "Apps Script daily allowance per " +
-                                    "account (default 20,000). Resets " +
-                                    "midnight Pacific.",
-                            )
-                        },
                         singleLine = true, shape = FieldShape,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Number,
                         ),
                         modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Quota items / day / account",
+                        "Apps Script daily allowance per account " +
+                            "(default 20,000). Resets midnight Pacific.",
                     )
                     Button(
                         shape = PillShape,
@@ -1086,17 +1008,15 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             "Full tunnel via Worker Durable Objects",
             "Experimental: tunnel raw TCP through the Worker's " +
                 "Durable Object instead of MITM + relay (no CA " +
-                "needed for tunneled apps).",
+                "needed for tunneled apps). Warning: needs the " +
+                "Worker deployed with its Durable Object binding " +
+                "(wrangler deploy — the dashboard paste deploy " +
+                "can't create it), is quota-heavy (long-lived " +
+                "connections burn Apps Script/Worker allowance), " +
+                "and is off by default. Enable only if your " +
+                "Worker is set up for it.",
             settings.tunnelEnabled,
         ) { v -> vm.update { it.copy(tunnelEnabled = v) } }
-        InfoBanner(
-            "Warning: tunnel mode needs the Worker deployed with its " +
-                "Durable Object binding (wrangler deploy — the " +
-                "dashboard paste deploy can't create it), is " +
-                "quota-heavy (long-lived connections burn Apps " +
-                "Script/Worker allowance), and is off by default. " +
-                "Enable only if your Worker is set up for it.",
-        )
 
         // Diagnostics and cache.
         SectionLabel("Diagnostics and cache")
@@ -1112,12 +1032,15 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        "${settings.sniPool.size} domains · edit and test " +
-                            "the SNI list.",
+                        "${settings.sniPool.size} domains",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                InfoButton(
+                    "SNI list",
+                    "Edit and test the SNI list rotated per connection.",
+                )
                 Button(
                     onClick = { showSniEditor = true },
                     shape = PillShape,
@@ -1135,24 +1058,27 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    Text(
-                        "Fetch example.com over https + http via " +
-                            "the current outbound and via Apps " +
-                            "Script direct. Isolates script vs " +
-                            "Worker vs target.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
+                InfoButton(
+                    "Relay self-test",
+                    "Fetch example.com over https + http via the " +
+                        "current outbound and via Apps Script direct. " +
+                        "Isolates script vs Worker vs target. " +
+                        "Details go to Logs.",
+                )
                 Button(
                     onClick = { vm.testRelayPaths() },
                     enabled = !relaySelfTesting,
                     shape = PillShape,
                 ) {
-                    Text(
-                        if (relaySelfTesting) "Testing…" else "Test relay",
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    if (relaySelfTesting) {
+                        CircularProgressIndicator(
+                            Modifier.size(16.dp),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.size(6.dp))
+                    }
+                    Text("Test relay", fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1169,6 +1095,22 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Mode",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Connection mode",
+                        "VPN mode routes device traffic through the " +
+                            "tunnel. Proxy mode uses the local ports " +
+                            "below. If DNS is slow, set Android " +
+                            "Private DNS to Automatic/Off — G-net " +
+                            "handles DNS in VPN mode.",
+                    )
+                }
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     SegmentedButton(
                         selected = !settings.vpnMode,
@@ -1197,14 +1139,6 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         },
                     ) { Text("VPN") }
                 }
-                Text(
-                    "VPN mode routes device traffic through the tunnel. " +
-                        "Proxy mode uses the local ports below. If DNS " +
-                        "is slow, set Android Private DNS to " +
-                        "Automatic/Off — G-net handles DNS in VPN mode.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
 
@@ -1245,11 +1179,10 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Text(
+                    Spacer(Modifier.weight(1f))
+                    InfoButton(
+                        "Local proxy ports",
                         "Port changes apply on next connect.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
                     )
                     Button(
                         shape = PillShape,
@@ -1269,26 +1202,16 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
 
         // Hotspot sharing.
         SectionLabel("Sharing")
+        val lanIp = remember { localLanIp() }
         SwitchCard(
             "Hotspot sharing",
-            "Listen on 0.0.0.0 so hotspot/LAN devices can use the proxy.",
+            "Listen on 0.0.0.0 so hotspot/LAN devices can use the " +
+                "proxy. On the other device set HTTP proxy " +
+                "${lanIp ?: "<this phone IP>"}:${settings.httpPort} " +
+                "or SOCKS5 ${lanIp ?: "<this phone IP>"}:" +
+                "${settings.socksPort}. Restart G-net after toggling.",
             settings.listenAll,
         ) { v -> vm.update { it.copy(listenAll = v) } }
-        AnimatedVisibility(
-            visible = settings.listenAll,
-            enter = fadeIn(tween(durationMillis = 250)) +
-                expandVertically(tween(durationMillis = 250)),
-            exit = fadeOut(tween(durationMillis = 180)) +
-                shrinkVertically(tween(durationMillis = 180)),
-        ) {
-            val lanIp = remember { localLanIp() }
-            InfoBanner(
-                "On the other device set HTTP proxy " +
-                    "${lanIp ?: "<this phone IP>"}:${settings.httpPort} or " +
-                    "SOCKS5 ${lanIp ?: "<this phone IP>"}:${settings.socksPort}. " +
-                    "Restart G-net after toggling.",
-            )
-        }
 
         // Upstream SOCKS5.
         SectionLabel("Upstream SOCKS5 (raw TCP)")
@@ -1297,15 +1220,21 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 Modifier.padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                OutlinedTextField(
-                    upstream, { upstream = it },
-                    label = { Text("host:port — e.g. local Xray 127.0.0.1:10808") },
-                    supportingText = {
-                        Text("Telegram / non-HTTP traffic chains here. Empty = direct.")
-                    },
-                    singleLine = true, shape = FieldShape,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        upstream, { upstream = it },
+                        label = {
+                            Text("host:port — e.g. local Xray 127.0.0.1:10808")
+                        },
+                        singleLine = true, shape = FieldShape,
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Upstream SOCKS5",
+                        "Telegram / non-HTTP traffic chains here. " +
+                            "Empty = direct.",
+                    )
+                }
                 OutlinedButton(
                     onClick = { vm.update { it.copy(upstreamSocks = upstream.trim()) } },
                     shape = PillShape,
@@ -1314,200 +1243,25 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             }
         }
 
-        // Google IP scan (P5).
-        SectionLabel("Google IP scan")
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Text(
-                    "Pinned Google frontend IP used for the SNI leg. " +
-                        "Scan known frontends and tap a fast, working " +
-                        "result to apply it.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    OutlinedTextField(
-                        googleIp, { googleIp = it },
-                        label = { Text("Current Google IP") },
-                        singleLine = true,
-                        shape = FieldShape,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Button(
-                        shape = PillShape,
-                        onClick = {
-                            vm.update { it.copy(googleIp = googleIp.trim()) }
-                        },
-                    ) { Text("Save") }
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        onClick = { vm.scanGoogleIps() },
-                        enabled = ipScanProgress == null && busy == null,
-                        shape = PillShape,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Text(
-                            if (ipScanProgress != null) {
-                                "Scanning…"
-                            } else {
-                                "Scan IPs"
-                            },
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                    OutlinedButton(
-                        onClick = { vm.autoDetectGoogleIp() },
-                        enabled = ipScanProgress == null && busy == null,
-                        shape = PillShape,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Auto-detect") }
-                    OutlinedButton(
-                        onClick = { vm.testSniPool() },
-                        enabled = busy == null,
-                        shape = PillShape,
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Test SNI pool") }
-                }
-                Text(
-                    "Auto-detect resolves www.google.com via system " +
-                        "DNS — on a poisoned/filtered resolver that " +
-                        "address can be wrong, so verify with Scan IPs.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                AnimatedVisibility(
-                    visible = googleIpMessage != null,
-                    enter = fadeIn(tween(durationMillis = 250)) +
-                        expandVertically(tween(durationMillis = 250)),
-                    exit = fadeOut(tween(durationMillis = 180)) +
-                        shrinkVertically(tween(durationMillis = 180)),
-                ) {
-                    Text(
-                        googleIpMessage ?: "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                    )
-                }
-                AnimatedVisibility(
-                    visible = ipScanProgress != null,
-                    enter = fadeIn(tween(durationMillis = 250)) +
-                        expandVertically(tween(durationMillis = 250)),
-                    exit = fadeOut(tween(durationMillis = 180)) +
-                        shrinkVertically(tween(durationMillis = 180)),
-                ) {
-                    val (done, total) = ipScanProgress ?: (0 to 1)
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            CircularProgressIndicator(Modifier.size(18.dp))
-                            Spacer(Modifier.size(8.dp))
-                            Text(
-                                "Scanning Google IPs… $done/$total",
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        LinearProgressIndicator(
-                            progress = {
-                                if (total > 0) {
-                                    done.toFloat() / total.toFloat()
-                                } else {
-                                    0f
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-                AnimatedVisibility(
-                    visible = busy != null,
-                    enter = fadeIn(tween(durationMillis = 250)) +
-                        expandVertically(tween(durationMillis = 250)),
-                    exit = fadeOut(tween(durationMillis = 180)) +
-                        shrinkVertically(tween(durationMillis = 180)),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.size(18.dp))
-                        Spacer(Modifier.size(8.dp))
-                        Text(
-                            busy ?: "",
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                ipScanResults.forEachIndexed { index, r ->
-                    AnimatedAppear(
-                        delayMillis = (index * 30).coerceAtMost(240),
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clickable(enabled = r.ok) {
-                                    googleIp = r.target
-                                    vm.update {
-                                        it.copy(googleIp = r.target)
-                                    }
-                                }
-                                .padding(vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement =
-                                Arrangement.spacedBy(8.dp),
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    r.target,
-                                    style = MaterialTheme.typography
-                                        .bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    r.detail,
-                                    style = MaterialTheme.typography
-                                        .bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (r.target == settings.googleIp) {
-                                SmallChip("current")
-                            }
-                            LatencyChip(r.ok, r.latencyMs)
-                            if (r.ok && r.target != settings.googleIp) {
-                                TextButton(onClick = {
-                                    googleIp = r.target
-                                    vm.update {
-                                        it.copy(googleIp = r.target)
-                                    }
-                                }) { Text("Use") }
-                            }
-                        }
-                    }
-                }
-                if (ipScanResults.isNotEmpty()) {
-                    Text(
-                        "Tap a result (or Use) to pin it as the " +
-                            "Google IP. Fastest working IP first.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-        }
-
         // Outbound management.
-        SectionLabel("Outbound management (Cloudflare KV)")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel(
+                "Outbound management (Cloudflare KV)",
+                Modifier.weight(1f),
+            )
+            InfoButton(
+                "Outbound management",
+                "No Worker? Leave WORKER_URL empty in Code.gs — " +
+                    "Apps Script then fetches directly (Google " +
+                    "egress, no outbounds/proxy/VLESS). The built-in " +
+                    "Apps Script direct outbound does the same per " +
+                    "route even with a Worker configured: no Worker " +
+                    "hop, Google egress. Outbound management still " +
+                    "needs the Worker. Direct fronting mode (VPN " +
+                    "tab) also works without a Worker for Google " +
+                    "domains.",
+            )
+        }
         RelayCard {
             Column(
                 Modifier.padding(18.dp),
@@ -1533,19 +1287,21 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     singleLine = true, shape = FieldShape,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    adminKey, { adminKey = it },
-                    label = { Text("Admin key") },
-                    supportingText = {
-                        Text(
-                            "Separate from the relay auth key. " +
-                                "Stored encrypted on-device.",
-                        )
-                    },
-                    singleLine = true, shape = FieldShape,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        adminKey, { adminKey = it },
+                        label = { Text("Admin key") },
+                        singleLine = true, shape = FieldShape,
+                        visualTransformation =
+                            PasswordVisualTransformation(),
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Admin key",
+                        "Separate from the relay auth key. Stored " +
+                            "encrypted on-device.",
+                    )
+                }
                 Button(
                     shape = PillShape,
                     onClick = {
@@ -1558,40 +1314,36 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("Save management settings") }
-                Text(
-                    "No Worker? Leave WORKER_URL empty in Code.gs — Apps " +
-                        "Script then fetches directly (Google egress, no " +
-                        "outbounds/proxy/VLESS). The built-in Apps Script " +
-                        "direct outbound (VPN Routing / Outbounds tab) " +
-                        "does the same per route even with a Worker " +
-                        "configured: no Worker hop, Google egress. " +
-                        "Outbound management still needs the Worker. " +
-                        "Direct fronting mode (VPN tab) also works " +
-                        "without a Worker for Google domains.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
 
         // Config.
-        SectionLabel("Config")
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel("Config", Modifier.weight(1f))
+            InfoButton(
+                "Config",
+                "Download saves the config JSON to a file " +
+                    "(export). Upload loads a config JSON you paste " +
+                    "(import). Copy puts the config JSON on the " +
+                    "clipboard.",
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = { exportLauncher.launch("gnet-config.json") },
                 shape = PillShape,
                 modifier = Modifier.weight(1f),
-            ) { Text("Export JSON") }
+            ) { Text("Download JSON", maxLines = 1) }
             OutlinedButton(
                 onClick = { showImport = true },
                 shape = PillShape,
                 modifier = Modifier.weight(1f),
-            ) { Text("Import JSON") }
+            ) { Text("Upload JSON", maxLines = 1) }
             OutlinedButton(
                 onClick = { clipboard.setText(AnnotatedString(vm.exportConfig())) },
                 shape = PillShape,
                 modifier = Modifier.weight(1f),
-            ) { Text("Copy") }
+            ) { Text("Copy JSON", maxLines = 1) }
         }
 
         // Reset (About moved to its own tab in v0.7).
@@ -1607,13 +1359,19 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         if (confirmReset) {
             AlertDialog(
                 onDismissRequest = { confirmReset = false },
-                title = { Text("Reset settings?") },
-                text = {
-                    Text(
-                        "Ports, SNI list, theme, mode and other options " +
-                            "return to defaults. Accounts, auth/admin keys " +
-                            "and outbounds are kept.",
-                    )
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "Reset settings?",
+                            modifier = Modifier.weight(1f),
+                        )
+                        InfoButton(
+                            "Reset settings",
+                            "Ports, SNI list, theme, mode and other " +
+                                "options return to defaults. Accounts, " +
+                                "auth/admin keys and outbounds are kept.",
+                        )
+                    }
                 },
                 confirmButton = {
                     Button(
@@ -1647,24 +1405,37 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
     }
 
     relaySelfTest?.let { results ->
+        LaunchedEffect(results) {
+            results.forEach { r ->
+                LogStore.log(
+                    "relay-self-test",
+                    "${r.target}: " +
+                        if (r.ok) "OK ${r.latencyMs}ms"
+                        else "FAIL (${r.detail})",
+                )
+            }
+        }
         AlertDialog(
             onDismissRequest = { vm.dismissRelaySelfTest() },
             title = { Text("Relay self-test") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     results.forEach { r ->
-                        Text(
-                            "${if (r.ok) "OK" else "FAIL"} ${r.target} — " +
-                                "${r.latencyMs}ms",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            r.detail,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                r.target,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            LatencyChip(r.ok, r.latencyMs)
+                        }
                     }
                 }
             },
@@ -1743,7 +1514,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         var text by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showImport = false },
-            title = { Text("Import config JSON") },
+            title = { Text("Upload config JSON") },
             text = {
                 OutlinedTextField(
                     text, { text = it },
@@ -1757,12 +1528,302 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     shape = PillShape,
                     enabled = text.isNotBlank(),
                     onClick = { vm.importConfig(text); showImport = false },
-                ) { Text("Import") }
+                ) { Text("Upload") }
             },
             dismissButton = {
                 TextButton(onClick = { showImport = false }) { Text("Cancel") }
             },
         )
+    }
+
+    if (showDomainRule) {
+        var pattern by remember { mutableStateOf("") }
+        var outboundId by remember {
+            mutableStateOf(settings.selectedOutboundId)
+        }
+        var menu by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { showDomainRule = false },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Add domain rule",
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Add domain rule",
+                        "First matching rule wins over the current " +
+                            "outbound.",
+                    )
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        pattern, { pattern = it },
+                        label = { Text("Domain (e.g. chatgpt.com)") },
+                        singleLine = true, shape = FieldShape,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Box {
+                        OutlinedButton(
+                            onClick = { menu = true },
+                            shape = PillShape,
+                        ) {
+                            Text(
+                                "Outbound: " +
+                                    settings.outboundLabel(outboundId),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        DropdownMenu(
+                            menu,
+                            onDismissRequest = { menu = false },
+                        ) {
+                            settings.selectorOutbounds().forEach { o ->
+                                val selected = o.id == outboundId
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(
+                                                settings.outboundLabel(o.id),
+                                                maxLines = 1,
+                                                overflow =
+                                                    TextOverflow.Ellipsis,
+                                            )
+                                            Text(
+                                                o.id,
+                                                style = MaterialTheme
+                                                    .typography.bodySmall,
+                                                color = MaterialTheme
+                                                    .colorScheme
+                                                    .onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow =
+                                                    TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    },
+                                    leadingIcon = {
+                                        if (selected) {
+                                            SelectedMark()
+                                        } else {
+                                            Spacer(Modifier.size(18.dp))
+                                        }
+                                    },
+                                    onClick = {
+                                        outboundId = o.id
+                                        menu = false
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    shape = PillShape,
+                    enabled = pattern.isNotBlank(),
+                    onClick = {
+                        vm.update {
+                            it.copy(
+                                domainRules = it.domainRules +
+                                    DomainRule(pattern.trim(), outboundId),
+                            )
+                        }
+                        showDomainRule = false
+                    },
+                ) { Text("Add") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDomainRule = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+}
+
+/**
+ * Google IP scan card (extracted from Settings for the VPN tab):
+ * pinned Google frontend IP, scan/auto-detect/test-SNI actions, and
+ * clean results (IP + ms chip; tap/Use applies). Details go to Logs.
+ */
+@Composable
+fun GoogleIpScanCard(vm: GNetViewModel) {
+    val settings by vm.settings.collectAsState()
+    val busy by vm.busy.collectAsState()
+    val ipScanResults by vm.ipScanResults.collectAsState()
+    val ipScanProgress by vm.ipScanProgress.collectAsState()
+    val googleIpMessage by vm.googleIpMessage.collectAsState()
+    var googleIp by remember(settings.googleIp) {
+        mutableStateOf(settings.googleIp)
+    }
+    LaunchedEffect(googleIpMessage) {
+        googleIpMessage?.let { LogStore.log("scan-ips", it) }
+    }
+    LaunchedEffect(ipScanResults) {
+        ipScanResults.forEach { r ->
+            LogStore.log(
+                "scan-ips",
+                "${r.target}: " +
+                    if (r.ok) "OK ${r.latencyMs}ms"
+                    else "FAIL (${r.detail})",
+            )
+        }
+    }
+    RelayCard {
+        Column(
+            Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Google IP scan",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                InfoButton(
+                    "Google IP scan",
+                    "Pinned Google frontend IP used for the SNI leg. " +
+                        "Scan known frontends and tap a fast, " +
+                        "working result to apply it; fastest working " +
+                        "IP first. Auto-detect resolves " +
+                        "www.google.com via system DNS — on a " +
+                        "poisoned/filtered resolver that address can " +
+                        "be wrong, so verify with Scan IPs.",
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                OutlinedTextField(
+                    googleIp, { googleIp = it },
+                    label = { Text("Current Google IP") },
+                    singleLine = true, shape = FieldShape,
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    shape = PillShape,
+                    onClick = {
+                        vm.update { it.copy(googleIp = googleIp.trim()) }
+                    },
+                ) { Text("Save") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { vm.scanGoogleIps() },
+                    enabled = ipScanProgress == null && busy == null,
+                    shape = PillShape,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    if (ipScanProgress != null) {
+                        CircularProgressIndicator(
+                            Modifier.size(16.dp),
+                            color = MaterialTheme.colorScheme.onPrimary,
+                        )
+                        Spacer(Modifier.size(6.dp))
+                    }
+                    Text("Scan IPs", fontWeight = FontWeight.SemiBold)
+                }
+                OutlinedButton(
+                    onClick = { vm.autoDetectGoogleIp() },
+                    enabled = ipScanProgress == null && busy == null,
+                    shape = PillShape,
+                    modifier = Modifier.weight(1f),
+                ) { Text("Auto-detect") }
+                OutlinedButton(
+                    onClick = { vm.testSniPool() },
+                    enabled = busy == null,
+                    shape = PillShape,
+                    modifier = Modifier.weight(1f),
+                ) { Text("Test SNI pool") }
+            }
+            if (googleIpMessage != null &&
+                !googleIpMessage!!.startsWith("Resolving")
+            ) {
+                val failed = googleIpMessage!!.startsWith("Could not")
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        if (failed) Icons.Outlined.Close
+                        else Icons.Outlined.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = if (failed) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.tertiary
+                        },
+                    )
+                    SmallChip(
+                        if (failed) "Auto-detect failed"
+                        else "Auto-detected",
+                    )
+                }
+            }
+            ipScanProgress?.let { (done, total) ->
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(18.dp))
+                        Spacer(Modifier.size(8.dp))
+                        SmallChip("$done/$total")
+                    }
+                    LinearProgressIndicator(
+                        progress = {
+                            if (total > 0) {
+                                done.toFloat() / total.toFloat()
+                            } else {
+                                0f
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
+            if (busy != null && ipScanProgress == null) {
+                CircularProgressIndicator(Modifier.size(18.dp))
+            }
+            ipScanResults.forEachIndexed { index, r ->
+                AnimatedAppear(
+                    delayMillis = (index * 30).coerceAtMost(240),
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable(enabled = r.ok) {
+                                googleIp = r.target
+                                vm.update { it.copy(googleIp = r.target) }
+                            }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            r.target,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (r.target == settings.googleIp) SelectedMark()
+                        LatencyChip(r.ok, r.latencyMs)
+                        if (r.ok && r.target != settings.googleIp) {
+                            TextButton(onClick = {
+                                googleIp = r.target
+                                vm.update { it.copy(googleIp = r.target) }
+                            }) { Text("Use") }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1791,19 +1852,24 @@ private fun SniEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("SNI list") },
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("SNI list", modifier = Modifier.weight(1f))
+                InfoButton(
+                    "SNI list",
+                    "Domains rotated per connection. Paste a whole " +
+                        "list into any row to split it. Test results " +
+                        "show ms only; details go to Logs.",
+                )
+            }
+        },
         text = {
             Column(
                 Modifier.heightIn(max = 560.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    "${cleanedRows().size} domains · rotated per connection. " +
-                        "Paste a whole list into any row to split it.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                SmallChip("${cleanedRows().size} domains")
                 rows.forEachIndexed { index, row ->
                     val cleaned = cleanSniDomain(row)
                     val valid = row.isBlank() || isValidSniDomain(row)
@@ -1862,23 +1928,9 @@ private fun SniEditorDialog(
                                 )
                             } else if (result != null) {
                                 LatencyChip(result.ok, result.latencyMs)
-                                Text(
-                                    result.detail,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
                             } else if (sniTesting && row.isNotBlank()) {
                                 CircularProgressIndicator(
                                     Modifier.size(14.dp),
-                                )
-                                Text(
-                                    "Testing…",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
                                 )
                             }
                         }
@@ -1913,10 +1965,7 @@ private fun SniEditorDialog(
                         )
                         Spacer(Modifier.size(6.dp))
                     }
-                    Text(
-                        if (sniTesting) "Testing…" else "Test all",
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Text("Test all", fontWeight = FontWeight.SemiBold)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
@@ -2117,9 +2166,9 @@ fun LogsScreen(showHeader: Boolean = true) {
         if (visible.isEmpty()) {
             EmptyState(
                 if (lines.isEmpty()) {
-                    "Nothing yet — connect or run a test."
+                    "No logs yet"
                 } else {
-                    "No ${filter.label.lowercase()} entries."
+                    "No ${filter.label.lowercase()} entries"
                 },
             )
         } else {
@@ -2149,20 +2198,6 @@ fun LogsScreen(showHeader: Boolean = true) {
             }
         }
 
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Icon(
-                Icons.Outlined.Schedule, null, Modifier.size(16.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            Text(
-                "Most recent events first",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
         Spacer(Modifier.height(8.dp))
     }
 }
@@ -2356,29 +2391,25 @@ private fun HostListEditorDialog(
     var rows by remember { mutableStateOf(initial.ifEmpty { listOf("") }) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(title, modifier = Modifier.weight(1f))
+                if (description.isNotBlank()) InfoButton(title, description)
+            }
+        },
         text = {
             Column(
                 Modifier.heightIn(max = 520.dp)
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Text(
-                    description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 HostRowsEditor(
                     rows = rows,
                     onRowsChange = { rows = it },
                     placeholder = placeholder,
                     addLabel = "Add host",
                 )
-                Text(
-                    "${cleanedHostRows(rows).size} host(s) will be saved.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                SmallChip("${cleanedHostRows(rows).size} host(s)")
             }
         },
         confirmButton = {
@@ -2425,7 +2456,27 @@ private fun FrontingGroupEditorDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(if (existing == null) "Add fronting group" else "Edit fronting group")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    if (existing == null) {
+                        "Add fronting group"
+                    } else {
+                        "Edit fronting group"
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                InfoButton(
+                    "Fronting group",
+                    "Member domains connect to the front IP with " +
+                        "SNI = front SNI (the SNI presented to DPI / " +
+                        "the edge). Pin an edge IP, or leave Front " +
+                        "IP blank and use Re-resolve in the list. " +
+                        "Cross-tenant warning: only works while " +
+                        "member domains are really served by that " +
+                        "edge — a wrong edge sees another tenant's " +
+                        "Host header. Test before enabling.",
+                )
+            }
         },
         text = {
             Column(
@@ -2433,15 +2484,6 @@ private fun FrontingGroupEditorDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Text(
-                    "Member domains connect to the front IP with " +
-                        "SNI = front SNI. Cross-tenant warning: only " +
-                        "works while member domains are really served " +
-                        "by that edge — a wrong edge sees another " +
-                        "tenant's Host header. Test before enabling.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 OutlinedTextField(
                     name, { name = it },
                     label = { Text("Name") },
@@ -2453,14 +2495,12 @@ private fun FrontingGroupEditorDialog(
                     frontSni, { frontSni = it },
                     label = { Text("Front SNI") },
                     placeholder = { Text("www.google.com") },
-                    supportingText = {
-                        Text(
-                            if (frontSni.isNotBlank() && !sniValid) {
-                                "Invalid domain"
-                            } else {
-                                "SNI presented to DPI / the edge."
-                            },
-                        )
+                    supportingText = if (
+                        frontSni.isNotBlank() && !sniValid
+                    ) {
+                        { Text("Invalid domain") }
+                    } else {
+                        null
                     },
                     isError = frontSni.isNotBlank() && !sniValid,
                     singleLine = true, shape = FieldShape,
@@ -2470,15 +2510,10 @@ private fun FrontingGroupEditorDialog(
                     frontIp, { frontIp = it },
                     label = { Text("Front IP (optional)") },
                     placeholder = { Text("Blank = auto-resolve front SNI") },
-                    supportingText = {
-                        Text(
-                            if (!ipValid) {
-                                "Invalid IPv4 address"
-                            } else {
-                                "Pin an edge IP, or leave blank and " +
-                                    "use Re-resolve in the list."
-                            },
-                        )
+                    supportingText = if (!ipValid) {
+                        { Text("Invalid IPv4 address") }
+                    } else {
+                        null
                     },
                     isError = !ipValid,
                     singleLine = true, shape = FieldShape,

@@ -19,7 +19,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
@@ -54,7 +53,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.KeyboardType
@@ -62,7 +60,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import com.gnet.app.core.OutboundApi
 import com.gnet.app.core.OutboundTestResult
-import com.gnet.app.data.DomainRule
+import com.gnet.app.data.LogStore
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.Outbound
 import com.gnet.app.data.RemoteOutbound
@@ -95,7 +93,6 @@ fun OutboundsScreen(
     var showAdd by remember { mutableStateOf(false) }
     var autoFastest by remember { mutableStateOf(false) }
     val clipboard = LocalClipboardManager.current
-    var showRule by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf<RemoteOutbound?>(null) }
 
     LaunchedEffect(Unit) {
@@ -133,23 +130,43 @@ fun OutboundsScreen(
                         containerColor = MaterialTheme.colorScheme.surface
                             .copy(alpha = 0.55f),
                     )
-                    Column {
+                    Column(Modifier.weight(1f)) {
                         Text(
                             "Outbound sync",
                             style = MaterialTheme.typography.titleMedium,
                         )
-                        Text(
-                            when {
-                                settings.adminKey.isBlank() ->
-                                    "Set the admin key in Settings to manage outbounds."
-                                syncState != null -> syncState!!
-                                remote == null -> "Not synced yet"
-                                else -> "${remote!!.size} outbound(s) in Cloudflare KV"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        when {
+                            settings.adminKey.isBlank() ->
+                                SmallChip("Admin key not set")
+                            remote == null -> SmallChip("Not synced")
+                            else -> SmallChip(
+                                "${remote!!.size} outbound(s)",
+                            )
+                        }
                     }
+                    InfoButton(
+                        "Outbound sync",
+                        "Definitions live in Cloudflare KV, managed " +
+                            "via ${if (settings.manageViaScript) {
+                                "Apps Script relay"
+                            } else {
+                                "direct Worker API"
+                            }}. Set the admin key in Settings to " +
+                            "manage outbounds. KV is eventually " +
+                            "consistent — changes may take ~a minute " +
+                            "to apply everywhere. Choose an outbound " +
+                            "on the VPN tab. Apps Script direct needs " +
+                            "no Worker — Google fetches the target " +
+                            "itself.",
+                    )
+                }
+                LaunchedEffect(syncState) {
+                    syncState?.let { LogStore.log("admin", it) }
+                }
+                if (syncState?.contains("failed", ignoreCase = true) ==
+                    true
+                ) {
+                    SmallChip("Sync failed")
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     Button(
@@ -262,14 +279,6 @@ fun OutboundsScreen(
                 }
             }
         }
-        Text(
-            "Managed via ${if (settings.manageViaScript) "Apps Script relay" else "direct Worker API"}. " +
-                "KV is eventually consistent — changes may take ~a minute " +
-                "to apply everywhere.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-
         // Saved outbounds: built-in Apps Script direct pinned on top,
         // then the Cloudflare KV routes.
         SectionLabel("Saved outbounds")
@@ -347,24 +356,9 @@ fun OutboundsScreen(
                                         )
                                     }
                                 }
+                                if (isCurrent) SelectedMark()
                                 tests[outbound.id]?.let { result ->
                                     LatencyChip(result.ok, result.ms)
-                                }
-                                if (isCurrent) {
-                                    Row(
-                                        verticalAlignment =
-                                            Alignment.CenterVertically,
-                                        horizontalArrangement =
-                                            Arrangement.spacedBy(2.dp),
-                                    ) {
-                                        Icon(
-                                            Icons.Outlined.Check, null,
-                                            Modifier.size(14.dp),
-                                            tint = MaterialTheme.colorScheme
-                                                .primary,
-                                        )
-                                        SmallChip("Selected")
-                                    }
                                 }
                                 var menu by remember(outbound.id) {
                                     mutableStateOf(false)
@@ -454,40 +448,16 @@ fun OutboundsScreen(
                                     }
                                 }
                             }
-                            tests[outbound.id]?.let { result ->
-                                Text(
-                                    if (result.ok) {
-                                        "Reachable" +
-                                            (result.status?.let { " · HTTP $it" }
-                                                ?: "") +
-                                            (result.ms?.let { " · $it ms" } ?: "")
-                                    } else {
-                                        "Failed: ${result.error ?: "test failed"}" +
-                                            (result.ms?.let { " · $it ms" } ?: "")
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (result.ok) {
-                                        MaterialTheme.colorScheme.tertiary
-                                    } else {
-                                        MaterialTheme.colorScheme.error
-                                    },
-                                    modifier = Modifier.padding(start = 54.dp),
-                                )
-                            }
                         }
                         }
                     }
             }
         }
         if (remote == null) {
-            EmptyState("Not synced yet — tap Sync to load outbounds from KV.")
+            EmptyState("Not synced yet")
         } else if (remoteList.isEmpty()) {
-            EmptyState("No outbounds in KV yet — add your first proxy above.")
+            EmptyState("No outbounds in KV yet")
         }
-        InfoBanner(
-            "Choose an outbound on the VPN tab. Apps Script direct " +
-                "needs no Worker — Google fetches the target itself.",
-        )
 
         // Local-only entries.
         // script-direct is pinned under Saved outbounds, never local.
@@ -535,7 +505,7 @@ fun OutboundsScreen(
                                 )
                             }
                             if (settings.selectedOutboundId == outbound.id) {
-                                SmallChip("Selected")
+                                SelectedMark()
                             }
                             if (outbound.id != "direct") {
                                 var menu by remember(outbound.id) {
@@ -601,101 +571,6 @@ fun OutboundsScreen(
             AddLocalOutbound(vm)
         }
 
-        // Per-domain rules.
-        SectionLabel("Per-domain rules")
-        Text(
-            "First matching rule wins over the current outbound.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (settings.domainRules.isEmpty()) {
-            EmptyState("No rules — everything uses the current outbound.")
-        } else {
-            RelayCard(containerColor = MaterialTheme.colorScheme.surface) {
-                Column {
-                    settings.domainRules.forEachIndexed { index, rule ->
-                        AnimatedAppear(
-                            delayMillis = (index * 40).coerceAtMost(240),
-                        ) {
-                        Row(
-                            Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            IconCircle(Icons.Outlined.Public)
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    rule.pattern,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    "→ " +
-                                        settings.outboundLabel(
-                                            rule.outboundId,
-                                        ) +
-                                        if (rule.outboundId ==
-                                            SCRIPT_DIRECT_ID
-                                        ) {
-                                            " · No Worker · Google egress"
-                                        } else {
-                                            " (${rule.outboundId})"
-                                        },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            var menu by remember(rule.pattern) {
-                                mutableStateOf(false)
-                            }
-                            Box {
-                                IconButton(onClick = { menu = true }) {
-                                    Icon(Icons.Outlined.MoreVert, "Rule options")
-                                }
-                                DropdownMenu(
-                                    expanded = menu,
-                                    onDismissRequest = { menu = false },
-                                ) {
-                                    DropdownMenuItem(
-                                        text = { Text("Delete") },
-                                        onClick = {
-                                            vm.update {
-                                                it.copy(
-                                                    domainRules =
-                                                        it.domainRules - rule,
-                                                )
-                                            }
-                                            menu = false
-                                        },
-                                    )
-                                }
-                            }
-                        }
-                        }
-                        if (index != settings.domainRules.lastIndex) {
-                            HorizontalDivider(
-                                Modifier.padding(start = 70.dp, end = 16.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-        OutlinedButton(
-            onClick = { showRule = true },
-            shape = PillShape,
-            modifier = Modifier.fillMaxWidth().height(48.dp),
-        ) {
-            Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
-            Spacer(Modifier.size(6.dp))
-            Text("Add domain rule", fontWeight = FontWeight.SemiBold)
-        }
         Spacer(Modifier.height(16.dp))
     }
 
@@ -719,12 +594,19 @@ fun OutboundsScreen(
     confirmDelete?.let { outbound ->
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
-            title = { Text("Delete outbound?") },
-            text = {
-                Text(
-                    "'${outbound.id}' will be removed from Cloudflare KV. " +
-                        "This may take ~a minute to apply everywhere.",
-                )
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Delete outbound?",
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Delete outbound",
+                        "'${outbound.id}' will be removed from " +
+                            "Cloudflare KV. This may take ~a minute " +
+                            "to apply everywhere.",
+                    )
+                }
             },
             confirmButton = {
                 Button(
@@ -741,115 +623,7 @@ fun OutboundsScreen(
         )
     }
 
-    if (showRule) {
-        var pattern by remember { mutableStateOf("") }
-        var outboundId by remember { mutableStateOf(settings.selectedOutboundId) }
-        var menu by remember { mutableStateOf(false) }
-        AlertDialog(
-            onDismissRequest = { showRule = false },
-            title = { Text("Add domain rule") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        pattern, { pattern = it },
-                        label = { Text("Domain (e.g. chatgpt.com)") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Box {
-                        OutlinedButton(
-                            onClick = { menu = true },
-                            shape = PillShape,
-                        ) {
-                            Text(
-                                "Outbound: " +
-                                    settings.outboundLabel(outboundId),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        DropdownMenu(menu, onDismissRequest = { menu = false }) {
-                            settings.selectorOutbounds().forEach { o ->
-                                val selected = o.id == outboundId
-                                DropdownMenuItem(
-                                    text = {
-                                        Column {
-                                            Text(
-                                                settings.outboundLabel(o.id),
-                                                maxLines = 1,
-                                                overflow =
-                                                    TextOverflow.Ellipsis,
-                                            )
-                                            Text(
-                                                if (o.id ==
-                                                    SCRIPT_DIRECT_ID
-                                                ) {
-                                                    "No Worker · " +
-                                                        "Google egress"
-                                                } else {
-                                                    o.id
-                                                },
-                                                style = MaterialTheme
-                                                    .typography.bodySmall,
-                                                color = MaterialTheme
-                                                    .colorScheme
-                                                    .onSurfaceVariant,
-                                                maxLines = 1,
-                                                overflow =
-                                                    TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    },
-                                    leadingIcon = {
-                                        Icon(
-                                            Icons.Outlined.Check,
-                                            contentDescription =
-                                                if (selected) {
-                                                    "Selected"
-                                                } else {
-                                                    null
-                                                },
-                                            modifier = Modifier.size(18.dp)
-                                                .alpha(
-                                                    if (selected) 1f else 0f,
-                                                ),
-                                            tint = MaterialTheme.colorScheme
-                                                .primary,
-                                        )
-                                    },
-                                    onClick = {
-                                        outboundId = o.id
-                                        menu = false
-                                    },
-                                )
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    shape = PillShape,
-                    enabled = pattern.isNotBlank(),
-                    onClick = {
-                        vm.update {
-                            it.copy(
-                                domainRules = it.domainRules +
-                                    DomainRule(pattern.trim(), outboundId),
-                            )
-                        }
-                        showRule = false
-                    },
-                ) { Text("Add") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showRule = false }) { Text("Cancel") }
-            },
-        )
-    }
 }
-
 
 /** Pinned built-in route: Worker fetch() direct. Always shown, even
  *  before/without KV sync (v0.6.x bug hid it after sync). */
@@ -887,20 +661,8 @@ private fun DirectRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (isCurrent) SelectedMark()
                 test?.let { result -> LatencyChip(result.ok, result.ms) }
-                if (isCurrent) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Icon(
-                            Icons.Outlined.Check, null,
-                            Modifier.size(14.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        SmallChip("Selected")
-                    }
-                }
                 var menu by remember { mutableStateOf(false) }
                 Box {
                     IconButton(onClick = { menu = true }) {
@@ -931,27 +693,6 @@ private fun DirectRow(
                         )
                     }
                 }
-            }
-            test?.let { result ->
-                Text(
-                    if (result.ok) {
-                        "Reachable" +
-                            (result.status?.let { " · HTTP $it" } ?: "") +
-                            (result.ms?.let { " · $it ms" } ?: "")
-                    } else {
-                        "Failed: ${result.error ?: "test failed"}" +
-                            (result.ms?.let { " · $it ms" } ?: "")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (result.ok) {
-                        MaterialTheme.colorScheme.tertiary
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    },
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 54.dp),
-                )
             }
         }
     }
@@ -994,20 +735,8 @@ private fun ScriptDirectRow(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
+                if (isCurrent) SelectedMark()
                 test?.let { result -> LatencyChip(result.ok, result.ms) }
-                if (isCurrent) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Icon(
-                            Icons.Outlined.Check, null,
-                            Modifier.size(14.dp),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
-                        SmallChip("Selected")
-                    }
-                }
                 var menu by remember { mutableStateOf(false) }
                 Box {
                     IconButton(onClick = { menu = true }) {
@@ -1042,27 +771,6 @@ private fun ScriptDirectRow(
                     }
                 }
             }
-            test?.let { result ->
-                Text(
-                    if (result.ok) {
-                        "Reachable" +
-                            (result.status?.let { " · HTTP $it" } ?: "") +
-                            (result.ms?.let { " · $it ms" } ?: "")
-                    } else {
-                        "Failed: ${result.error ?: "test failed"}" +
-                            (result.ms?.let { " · $it ms" } ?: "")
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (result.ok) {
-                        MaterialTheme.colorScheme.tertiary
-                    } else {
-                        MaterialTheme.colorScheme.error
-                    },
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 54.dp),
-                )
-            }
         }
     }
 }
@@ -1088,7 +796,19 @@ private fun AddLocalOutbound(vm: GNetViewModel) {
         var inline by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { show = false },
-            title = { Text("Local inline outbound") },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Local inline outbound",
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Local inline outbound",
+                        "Sent through Google — KV outbounds are " +
+                            "preferred.",
+                    )
+                }
+            },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
@@ -1099,9 +819,6 @@ private fun AddLocalOutbound(vm: GNetViewModel) {
                     OutlinedTextField(
                         inline, { inline = it },
                         label = { Text("Inline outbound JSON") },
-                        supportingText = {
-                            Text("Sent through Google — KV outbounds are preferred.")
-                        },
                         shape = FieldShape,
                         modifier = Modifier.fillMaxWidth(), minLines = 2,
                     )
@@ -1165,13 +882,25 @@ private fun OutboundFormDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Text(
-                when {
-                    existing == null -> "Add outbound"
-                    isDuplicate -> "Duplicate outbound"
-                    else -> "Edit outbound"
-                },
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    when {
+                        existing == null -> "Add outbound"
+                        isDuplicate -> "Duplicate outbound"
+                        else -> "Edit outbound"
+                    },
+                    modifier = Modifier.weight(1f),
+                )
+                InfoButton(
+                    "Outbound",
+                    "The ID is sent as `o` in relay envelopes. " +
+                        "Direct: the Worker fetches the target " +
+                        "itself. Secrets are masked by the Worker; " +
+                        "leave the password/UUID blank when editing " +
+                        "to keep the stored value, or type a new " +
+                        "one to replace it.",
+                )
+            }
         },
         text = {
             Column(
@@ -1195,7 +924,6 @@ private fun OutboundFormDialog(
                 OutlinedTextField(
                     id, { id = it },
                     label = { Text("ID") },
-                    supportingText = { Text("Sent as `o` in relay envelopes.") },
                     singleLine = true, shape = FieldShape,
                     modifier = Modifier.fillMaxWidth(),
                     enabled = existing == null || isDuplicate,
@@ -1308,22 +1036,9 @@ private fun OutboundFormDialog(
                     modifier = Modifier.fillMaxWidth(),
                         )
                     }
-                    else -> Text(
-                        "Direct: the Worker fetches the target itself.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    else -> Unit
                 }
 
-                if (existing != null && !isDuplicate) {
-                    Text(
-                        "Secrets are masked by the Worker. Leave the " +
-                            "password/UUID blank when editing to keep the " +
-                            "stored value, or type a new one to replace it.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
             }
         },
         confirmButton = {

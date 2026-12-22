@@ -24,11 +24,15 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Check
+import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -104,19 +108,53 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
             Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(
-                "Certificate authority",
-                style = MaterialTheme.typography.titleMedium,
-            )
-            Text(
-                "Your personal CA was generated randomly on this device " +
-                    "and never leaves it. Android does not let apps " +
-                    "install a CA directly, so save the certificate file " +
-                    "first, then install it from system settings. Never " +
-                    "install a CA from anyone else.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "Certificate authority",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.weight(1f),
+                )
+                InfoButton(
+                    "Certificate authority",
+                    "Your personal CA was generated randomly on this " +
+                        "device and never leaves it. Android does " +
+                        "not let apps install a CA directly, so save " +
+                        "the certificate file first, then install it " +
+                        "from system settings. Never install a CA " +
+                        "from anyone else. Until the CA is " +
+                        "installed, HTTPS fails in Chrome and only " +
+                        "plain HTTP works." +
+                        (fingerprint?.let { "
+
+SHA-256: $it" } ?: "") +
+                        "
+
+1. Tap \"Save CA file\" and choose a " +
+                        "location (e.g. Downloads).
+" +
+                        "2. Tap \"Open CA settings\".
+" +
+                        "3. Go to Encryption & credentials, then " +
+                        "Install a certificate, then CA certificate, " +
+                        "and pick the saved relay-ca.crt file.
+" +
+                        "On Samsung: Biometrics and security, then " +
+                        "Other security settings, then Install from " +
+                        "device storage, then CA certificate.
+" +
+                        "Tip: search 'CA certificate' in the " +
+                        "Settings search bar to jump straight to the " +
+                        "installer. A screen lock " +
+                        "(PIN/pattern/password) is required — " +
+                        "Android refuses CA installs without one.
+" +
+                        "Important: choose \"CA certificate\" when " +
+                        "installing — not Wi-Fi or VPN/app " +
+                        "certificate. Chrome trusts user CAs, but " +
+                        "most apps don't; Google domains pipe " +
+                        "directly, so they work either way.",
+                )
+            }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -130,52 +168,6 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
                     Text("Check again")
                 }
             }
-            AnimatedVisibility(
-                visible = caInstalled == false,
-                enter = fadeIn(tween(durationMillis = 250)) +
-                    expandVertically(tween(durationMillis = 250)),
-                exit = fadeOut(tween(durationMillis = 180)) +
-                    shrinkVertically(tween(durationMillis = 180)),
-            ) {
-                Text(
-                    "Until the CA is installed, HTTPS fails in Chrome " +
-                        "and only plain HTTP works.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
-            }
-            fingerprint?.let {
-                Text(
-                    "SHA-256: $it",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Text(
-                "1. Tap \"Save CA file\" and choose a location " +
-                    "(e.g. Downloads).\n" +
-                    "2. Tap \"Open CA settings\".\n" +
-                    "3. Go to Encryption & credentials, then Install a " +
-                    "certificate, then CA certificate, and pick the " +
-                    "saved relay-ca.crt file.\n" +
-                    "On Samsung: Biometrics and security, then Other " +
-                    "security settings, then Install from device " +
-                    "storage, then CA certificate.\n" +
-                    "Tip: search 'CA certificate' in the Settings " +
-                    "search bar to jump straight to the installer. " +
-                    "A screen lock (PIN/pattern/password) is " +
-                    "required — Android refuses CA installs " +
-                    "without one.\n" +
-                    "Important: choose \"CA certificate\" when " +
-                    "installing — not Wi-Fi or VPN/app certificate. " +
-                    "Chrome trusts user CAs, but most apps don't; " +
-                    "Google domains pipe directly, so they work " +
-                    "either way.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
             caSaveError?.let {
                 Text(
                     it,
@@ -207,16 +199,36 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
                     modifier = Modifier.weight(1f),
                 ) { Text("Regenerate CA") }
             }
-            caSelfTest?.let {
-                Text(
-                    it,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (it.startsWith("Leaf chain OK")) {
-                        MaterialTheme.colorScheme.primary
+            LaunchedEffect(caSelfTest) {
+                caSelfTest?.takeIf { it != "Testing…" }?.let {
+                    LogStore.log("ca", "MITM self-test: $it")
+                }
+            }
+            caSelfTest?.let { result ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (result == "Testing…") {
+                        CircularProgressIndicator(Modifier.size(16.dp))
                     } else {
-                        MaterialTheme.colorScheme.error
-                    },
-                )
+                        val ok = result.startsWith("Leaf chain OK")
+                        Icon(
+                            if (ok) Icons.Outlined.Check
+                            else Icons.Outlined.Close,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = if (ok) {
+                                MaterialTheme.colorScheme.tertiary
+                            } else {
+                                MaterialTheme.colorScheme.error
+                            },
+                        )
+                        SmallChip(
+                            if (ok) "MITM passed" else "MITM failed",
+                        )
+                    }
+                }
             }
         }
     }
@@ -224,17 +236,24 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
     if (showCaSaved) {
         AlertDialog(
             onDismissRequest = { showCaSaved = false },
-            title = { Text("CA certificate saved") },
-            text = {
-                Text(
-                    "Now install it from system settings:\n\n" +
-                        "Encryption & credentials, then Install a " +
-                        "certificate, then CA certificate, then pick " +
-                        "relay-ca.crt where you saved it.\n\n" +
-                        "On Samsung: Biometrics and security, then " +
-                        "Other security settings, then Install from " +
-                        "device storage, then CA certificate.",
-                )
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "CA certificate saved",
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Install the CA",
+                        "Install it from system settings: " +
+                            "Encryption & credentials, then Install " +
+                            "a certificate, then CA certificate, " +
+                            "then pick relay-ca.crt where you saved " +
+                            "it. On Samsung: Biometrics and " +
+                            "security, then Other security settings, " +
+                            "then Install from device storage, then " +
+                            "CA certificate.",
+                    )
+                }
             },
             confirmButton = {
                 Button(
@@ -252,13 +271,19 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
     if (confirmRegen) {
         AlertDialog(
             onDismissRequest = { confirmRegen = false },
-            title = { Text("Regenerate CA?") },
-            text = {
-                Text(
-                    "A new random CA replaces the current one. You'll " +
-                        "need to install the new certificate; the old " +
-                        "one stops working.",
-                )
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "Regenerate CA?",
+                        modifier = Modifier.weight(1f),
+                    )
+                    InfoButton(
+                        "Regenerate CA",
+                        "A new random CA replaces the current one. " +
+                            "You'll need to install the new " +
+                            "certificate; the old one stops working.",
+                    )
+                }
             },
             confirmButton = {
                 Button(
@@ -303,13 +328,23 @@ fun DownloaderScreen() {
                             "New download",
                             style = MaterialTheme.typography.titleMedium,
                         )
-                        Text(
-                            "Coming in v0.8",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        SmallChip("Coming in v0.8")
                     }
+                    InfoButton(
+                        "Downloader",
+                        "How it will work:\n1. Chunked range " +
+                            "downloads through the relay: the app " +
+                            "requests byte ranges, so huge files " +
+                            "arrive in pieces the relay can carry, " +
+                            "with resume.\n2. GitHub Actions + " +
+                            "Drive pipeline for sources that block " +
+                            "the relay or lack Range support: an " +
+                            "Action downloads the file, encrypts and " +
+                            "splits it, uploads the parts to Drive, " +
+                            "and G-net acts as the download manager " +
+                            "that fetches, verifies, decrypts and " +
+                            "reassembles them.",
+                    )
                 }
                 OutlinedTextField(
                     url, { url = it },
@@ -328,30 +363,7 @@ fun DownloaderScreen() {
                 ) { Text("Download (v0.8)", fontWeight = FontWeight.SemiBold) }
             }
         }
-        SectionLabel("How it will work")
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
-                    "1. Chunked range downloads through the relay: the " +
-                        "app requests byte ranges, so huge files arrive " +
-                        "in pieces the relay can carry, with resume.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    "2. GitHub Actions + Drive pipeline for sources " +
-                        "that block the relay or lack Range support: an " +
-                        "Action downloads the file, encrypts and splits " +
-                        "it, uploads the parts to Drive, and G-net acts " +
-                        "as the download manager that fetches, verifies, " +
-                        "decrypts and reassembles them.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-            }
-        }
-        EmptyState("No downloads yet.")
+        EmptyState("No downloads yet")
         Spacer(Modifier.height(16.dp))
     }
 }
@@ -383,31 +395,23 @@ fun TelegramScreen() {
                             "Telegram client",
                             style = MaterialTheme.typography.titleMedium,
                         )
-                        Text(
-                            "Coming after v0.8",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+                        SmallChip("Coming after v0.8")
                     }
+                    InfoButton(
+                        "Telegram client",
+                        "MTProto cannot ride the HTTP relay " +
+                            "directly, so G-net will embed " +
+                            "Telegram's official TDLib library and " +
+                            "point it at the local G-net proxy. " +
+                            "Login with your phone number, code and " +
+                            "2FA password, then chats and media flow " +
+                            "through the relay like everything else. " +
+                            "You will need your own api_id and " +
+                            "api_hash from my.telegram.org (API " +
+                            "development tools). Keep them private; " +
+                            "they identify your app, not your account.",
+                    )
                 }
-                Text(
-                    "MTProto cannot ride the HTTP relay directly, so " +
-                        "G-net will embed Telegram's official TDLib " +
-                        "library and point it at the local G-net proxy. " +
-                        "Login with your phone number, code and 2FA " +
-                        "password, then chats and media flow through " +
-                        "the relay like everything else.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    "You will need your own api_id and api_hash from " +
-                        "my.telegram.org (API development tools). Keep " +
-                        "them private; they identify your app, not " +
-                        "your account.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
                 Button(
                     onClick = {},
                     enabled = false,
@@ -437,7 +441,7 @@ fun AboutScreen(settings: GNetSettings) {
             ) {
                 GNetLogo(Modifier.size(72.dp))
                 Text(
-                    "G-net 0.7.0",
+                    "G-net 0.7.1",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                 )
@@ -450,48 +454,35 @@ fun AboutScreen(settings: GNetSettings) {
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                Text(
-                    "App, then Apps Script, then Cloudflare Worker, " +
-                        "then outbound.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         }
-        SectionLabel("Setup summary")
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text(
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel("Setup summary", Modifier.weight(1f))
+            InfoButton(
+                "Setup summary",
+                "App, then Apps Script, then Cloudflare Worker, " +
+                    "then outbound.
+
+" +
                     "1. Worker: deploy worker.js, set AUTH_KEY and " +
-                        "ADMIN_KEY secrets, bind KV namespace as " +
-                        "OUTBOUNDS_KV.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
+                    "ADMIN_KEY secrets, bind KV namespace as " +
+                    "OUTBOUNDS_KV.
+" +
                     "2. Apps Script: paste Code.gs, set the same " +
-                        "AUTH_KEY and your WORKER_URL (or leave it " +
-                        "empty for script-direct only), deploy as Web " +
-                        "App (execute as you, access: Anyone). Saving " +
-                        "does not update a deployment — create a new " +
-                        "version after edits.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    "3. App: add the deployment ID and auth key under " +
-                        "VPN, then Setup, then Deployments. Save and " +
-                        "install the CA under Setup, then CA " +
-                        "Certificate.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    "Codes below are as of this app version (0.7.0).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+                    "AUTH_KEY and your WORKER_URL (or leave it " +
+                    "empty for script-direct only), deploy as Web " +
+                    "App (execute as you, access: Anyone). Saving " +
+                    "does not update a deployment — create a new " +
+                    "version after edits.
+" +
+                    "3. App: add the deployment ID and auth key " +
+                    "under VPN, then Setup, then Deployments. Save " +
+                    "and install the CA under Setup, then CA " +
+                    "Certificate.
+
+" +
+                    "Codes below are as of this app version (0.7.1).",
+            )
         }
         SectionLabel("Related codes")
         CodeAssetCard(
@@ -506,25 +497,15 @@ fun AboutScreen(settings: GNetSettings) {
             title = "wrangler.toml (Worker config)",
             assetName = "code/wrangler.toml",
         )
-        SectionLabel("Credits")
-        RelayCard {
-            Column(
-                Modifier.padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    "Inspired by MasterHttpRelayVPN / mhrv-rs " +
-                        "(therealaleph, MIT license): Apps Script relay, " +
-                        "SNI fronting, quota tracking ideas.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    "Built with Kotlin, Jetpack Compose and Material 3.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            SectionLabel("Credits", Modifier.weight(1f))
+            InfoButton(
+                "Credits",
+                "Inspired by MasterHttpRelayVPN / mhrv-rs " +
+                    "(therealaleph, MIT license): Apps Script relay, " +
+                    "SNI fronting, quota tracking ideas. Built with " +
+                    "Kotlin, Jetpack Compose and Material 3.",
+            )
         }
         Spacer(Modifier.height(16.dp))
     }
@@ -555,15 +536,13 @@ private fun CodeAssetCard(title: String, assetName: String) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            Text(
-                when (val c = code) {
-                    null -> "Loading…"
-                    else -> "${c.lines().size} lines · " +
-                        "${c.toByteArray().size / 1024} KB"
-                },
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            when (val c = code) {
+                null -> CircularProgressIndicator(Modifier.size(16.dp))
+                else -> SmallChip(
+                    "${c.lines().size} lines · " +
+                        "${c.toByteArray().size / 1024} KB",
+                )
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     shape = PillShape,

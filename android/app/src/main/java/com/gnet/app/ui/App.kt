@@ -1,7 +1,6 @@
 package com.gnet.app.ui
 
 import android.app.Activity
-import android.net.Uri
 import android.net.VpnService
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -36,6 +35,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.matchParentSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -88,7 +88,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
@@ -103,10 +102,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gnet.app.data.GNetSettings
+import com.gnet.app.data.LogStore
 import com.gnet.app.data.Mode
-import com.gnet.app.data.SCRIPT_DIRECT_ID
 import com.gnet.app.data.Stats
 import com.gnet.app.data.StatsStore
+import com.gnet.app.data.TrafficTotalsStore
 import com.gnet.app.service.ProxyService
 import kotlinx.coroutines.delay
 
@@ -147,6 +147,10 @@ fun GNetRoot(vm: GNetViewModel) {
             }
         }
     }
+
+    // Persistent lifetime traffic totals (hero card); init is
+    // idempotent and merges any pre-init in-process deltas.
+    LaunchedEffect(Unit) { TrafficTotalsStore.init(context) }
 
     var showLogs by remember { mutableStateOf(false) }
     Scaffold(
@@ -305,6 +309,7 @@ private fun VpnScreen(
     val sniResults by vm.sniResults.collectAsState()
     val sniTesting by vm.sniTesting.collectAsState()
     val caInstalled by vm.caInstalled.collectAsState()
+    val lifetime by TrafficTotalsStore.totals.collectAsState()
     var showSniTest by remember { mutableStateOf(false) }
     // Accordion state (in-session).
     var routingExpanded by remember { mutableStateOf(false) }
@@ -313,6 +318,19 @@ private fun VpnScreen(
     var deploymentsExpanded by remember { mutableStateOf(false) }
     var outboundsExpanded by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { vm.refreshCaInstalled() }
+    // Probe details (HTTP status, byte counts, failure reason) go to
+    // Logs; the hero only shows a status dot/check/cross + ms chip.
+    LaunchedEffect(probeResults) {
+        probeResults
+            .filter { it.target == "relay" || it.target == "error" }
+            .forEach {
+                LogStore.log(
+                    "test-relay",
+                    if (it.ok) "OK ${it.latencyMs}ms (${it.detail})"
+                    else "FAIL (${it.detail})",
+                )
+            }
+    }
 
     // Session timer + live speed, sampled once a second while running.
     var nowMs by remember { mutableStateOf(System.currentTimeMillis()) }
@@ -357,37 +375,14 @@ private fun VpnScreen(
             ProxyService.start(context)
         }
     }
-    val exportLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.CreateDocument("application/json"),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            runCatching {
-                context.contentResolver.openOutputStream(uri)?.use {
-                    it.write(vm.exportConfig().toByteArray())
-                }
-            }
-        }
-    }
-    val importLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.OpenDocument(),
-    ) { uri: Uri? ->
-        if (uri != null) {
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use {
-                    vm.importConfig(it.readBytes().decodeToString())
-                }
-            }
-        }
-    }
-
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader("VPN", "Manage and test your connection.")
-
-        // Navy hero card.
+        // Navy hero card. Height wraps its content: the decorative
+        // rings are matchParentSize (never drive the height) and
+        // there are no fixed/min heights or filler spacers.
         Box(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp))
                 .background(
@@ -397,7 +392,7 @@ private fun VpnScreen(
                 ),
         ) {
             // Decorative concentric rings, top-right.
-            Canvas(Modifier.fillMaxWidth().height(210.dp)) {
+            Canvas(Modifier.matchParentSize()) {
                 val center = Offset(size.width - 52.dp.toPx(), 52.dp.toPx())
                 listOf(44.dp, 72.dp, 100.dp).forEach { radius ->
                     drawCircle(
@@ -409,14 +404,38 @@ private fun VpnScreen(
                 }
             }
             Column(Modifier.padding(20.dp)) {
-                val relayLatencyTop = probeResults
-                    .firstOrNull { it.target == "relay" && it.ok }
+                val relayResult = probeResults.firstOrNull {
+                    it.target == "relay" || it.target == "error"
+                }
                 Row(
                     Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Top,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Spacer(Modifier.weight(1f))
-                    if (relayLatencyTop != null) {
+                    Box(
+                        Modifier.size(10.dp).clip(CircleShape)
+                            .background(
+                                if (stats.running) SuccessOnHero
+                                else Color.White.copy(alpha = 0.45f),
+                            ),
+                    )
+                    Spacer(Modifier.size(10.dp))
+                    Crossfade(
+                        targetState = stats.running,
+                        animationSpec = tween(durationMillis = 300),
+                        label = "heroStatus",
+                        modifier = Modifier.weight(1f),
+                    ) { running ->
+                        Text(
+                            if (running) "Connected" else "Not connected",
+                            color = Color.White,
+                            style = MaterialTheme.typography.headlineMedium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    // Clean probe result only: check/cross + ms chip.
+                    // The detail text is in Logs (see effect above).
+                    if (relayResult != null) {
                         Surface(
                             shape = PillShape,
                             color = Color.Black.copy(alpha = 0.35f),
@@ -428,37 +447,33 @@ private fun VpnScreen(
                                 verticalAlignment =
                                     Alignment.CenterVertically,
                                 horizontalArrangement =
-                                    Arrangement.spacedBy(6.dp),
+                                    Arrangement.spacedBy(4.dp),
                             ) {
-                                Box(
-                                    Modifier.size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(SuccessOnHero),
+                                Icon(
+                                    if (relayResult.ok) Icons.Outlined.Check
+                                    else Icons.Outlined.Close,
+                                    contentDescription =
+                                        if (relayResult.ok) "Relay OK"
+                                        else "Relay failed",
+                                    modifier = Modifier.size(14.dp),
+                                    tint = if (relayResult.ok) {
+                                        SuccessOnHero
+                                    } else {
+                                        Color(0xFFFFB4AB)
+                                    },
                                 )
-                                Text(
-                                    "${relayLatencyTop.latencyMs} ms",
-                                    color = Color.White,
-                                    style = MaterialTheme.typography
-                                        .labelMedium,
-                                    maxLines = 1,
-                                )
+                                if (relayResult.ok) {
+                                    Text(
+                                        "${relayResult.latencyMs} ms",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography
+                                            .labelMedium,
+                                        maxLines = 1,
+                                    )
+                                }
                             }
                         }
                     }
-                }
-                Spacer(Modifier.height(4.dp))
-                Crossfade(
-                    targetState = stats.running,
-                    animationSpec = tween(durationMillis = 300),
-                    label = "heroStatus",
-                ) { running ->
-                    Text(
-                        if (running) "Connected" else "Not connected",
-                        color = Color.White,
-                        style = MaterialTheme.typography.headlineMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
                 }
                 Spacer(Modifier.height(4.dp))
                 Crossfade(
@@ -466,12 +481,7 @@ private fun VpnScreen(
                         stats.running ->
                             "via " + settings.outboundLabel(
                                 settings.selectedOutboundId,
-                            ) + if (stats.vpnActive) {
-                                " · VPN active"
-                            } else {
-                                " · proxy HTTP ${settings.httpPort} / " +
-                                    "SOCKS5 ${settings.socksPort}"
-                            }
+                            ) + if (stats.vpnActive) " · VPN active" else ""
                         settings.vpnMode ->
                             "Connect to start your VPN session."
                         else -> "Connect to start the local proxy."
@@ -487,59 +497,51 @@ private fun VpnScreen(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                val relayLatency = probeResults
-                    .firstOrNull { it.target == "relay" && it.ok }
+                Spacer(Modifier.height(12.dp))
+                // Persistent lifetime totals (survive restarts; see
+                // TrafficTotalsStore), replacing the old Session card.
+                Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    HeroTotalCell(
+                        icon = Icons.Outlined.Upload,
+                        label = "Uploaded total",
+                        value = formatBytes(lifetime.up),
+                        modifier = Modifier.weight(1f),
+                    )
+                    HeroTotalCell(
+                        icon = Icons.Outlined.Download,
+                        label = "Downloaded total",
+                        value = formatBytes(lifetime.down),
+                        modifier = Modifier.weight(1f),
+                    )
+                }
                 AnimatedVisibility(
-                    visible = sessionText != null || relayLatency != null,
+                    visible = sessionText != null,
                     enter = fadeIn(tween(durationMillis = 250)) +
                         expandVertically(tween(durationMillis = 250)),
                     exit = fadeOut(tween(durationMillis = 180)) +
                         shrinkVertically(tween(durationMillis = 180)),
                 ) {
                     Column {
-                    Spacer(Modifier.height(12.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (sessionText != null) {
-                            Surface(
-                                shape = PillShape,
-                                color = Color.White.copy(alpha = 0.16f),
-                            ) {
-                                Text(
-                                    "$sessionText · Down " +
-                                        "${formatBytes(downRate)}/s · Up " +
-                                        "${formatBytes(upRate)}/s",
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(
-                                        horizontal = 10.dp, vertical = 4.dp,
-                                    ),
-                                )
-                            }
+                        Spacer(Modifier.height(10.dp))
+                        Surface(
+                            shape = PillShape,
+                            color = Color.White.copy(alpha = 0.16f),
+                        ) {
+                            Text(
+                                "$sessionText · Down " +
+                                    "${formatBytes(downRate)}/s · Up " +
+                                    "${formatBytes(upRate)}/s",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1,
+                                modifier = Modifier.padding(
+                                    horizontal = 10.dp, vertical = 4.dp,
+                                ),
+                            )
                         }
-                        if (relayLatency != null) {
-                            Surface(
-                                shape = PillShape,
-                                color = Color.White.copy(alpha = 0.16f),
-                            ) {
-                                Text(
-                                    "Relay ${relayLatency.latencyMs} ms",
-                                    color = HeroButtonContainer,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    maxLines = 1,
-                                    modifier = Modifier.padding(
-                                        horizontal = 10.dp, vertical = 4.dp,
-                                    ),
-                                )
-                            }
-                        }
-                    }
                     }
                 }
-                Spacer(Modifier.height(16.dp))
+                Spacer(Modifier.height(14.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val (connectSource, connectScale) = rememberPressScale()
                     Button(
@@ -607,33 +609,6 @@ private fun VpnScreen(
         }
 
         AnimatedVisibility(
-            visible = stats.lastError != null,
-            enter = fadeIn(tween(durationMillis = 250)) +
-                expandVertically(tween(durationMillis = 250)),
-            exit = fadeOut(tween(durationMillis = 180)) +
-                shrinkVertically(tween(durationMillis = 180)),
-        ) {
-            Text(
-                stats.lastError ?: "",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-        AnimatedVisibility(
-            visible = busy != null,
-            enter = fadeIn(tween(durationMillis = 250)) +
-                expandVertically(tween(durationMillis = 250)),
-            exit = fadeOut(tween(durationMillis = 180)) +
-                shrinkVertically(tween(durationMillis = 180)),
-        ) {
-            Text(
-                busy ?: "",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        AnimatedVisibility(
             visible = settings.mode == Mode.APPS_SCRIPT &&
                 (settings.scriptIds.isEmpty() || settings.authKey.isBlank()),
             enter = fadeIn(tween(durationMillis = 250)) +
@@ -648,12 +623,22 @@ private fun VpnScreen(
                 shape = CardShape,
                 modifier = Modifier.fillMaxWidth(),
             ) {
-                Text(
-                    "Add your Apps Script deployment ID and auth key under " +
-                        "Setup, then Deployments, before connecting.",
-                    Modifier.padding(16.dp),
-                    color = MaterialTheme.colorScheme.onErrorContainer,
-                )
+                Row(
+                    Modifier.padding(start = 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "Add a deployment and auth key before connecting.",
+                        Modifier.weight(1f).padding(vertical = 16.dp),
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                    InfoButton(
+                        "Deployment required",
+                        "Add your Apps Script deployment ID and auth " +
+                            "key under Setup, then Deployments, before " +
+                            "connecting.",
+                    )
+                }
             }
         }
 
@@ -677,12 +662,21 @@ private fun VpnScreen(
                     Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        "CA certificate not installed — HTTPS will fail " +
-                            "in Chrome (only HTTP works). Save the CA file " +
-                            "and install it from system settings.",
-                        color = MaterialTheme.colorScheme.onErrorContainer,
-                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            "CA certificate not installed.",
+                            Modifier.weight(1f),
+                            color = MaterialTheme.colorScheme
+                                .onErrorContainer,
+                        )
+                        InfoButton(
+                            "CA certificate",
+                            "Without the CA certificate, HTTPS will " +
+                                "fail in Chrome and only HTTP works. " +
+                                "Save the CA file and install it from " +
+                                "system settings.",
+                        )
+                    }
                     Button(
                         onClick = {
                             setupExpanded = true
@@ -697,18 +691,29 @@ private fun VpnScreen(
         // Dual quota (Google + Cloudflare).
         DualQuotaCard(settings)
 
-        // Routing accordion.
+        // Routing accordion. Explanations live behind InfoButton
+        // on the right side of the control they describe; menus show
+        // a SelectedMark check instead of any "Selected" text.
         Accordion(
             title = "Routing",
             expanded = routingExpanded,
             onToggle = { routingExpanded = !routingExpanded },
         ) {
         // Relay mode chips.
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             FilterChip(
                 selected = settings.mode == Mode.APPS_SCRIPT,
                 onClick = { vm.update { it.copy(mode = Mode.APPS_SCRIPT) } },
-                label = { Text("Apps Script relay", maxLines = 1) },
+                label = {
+                    Text(
+                        "Apps Script relay", maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 leadingIcon = {
                     Icon(
                         if (settings.mode == Mode.APPS_SCRIPT) {
@@ -720,23 +725,37 @@ private fun VpnScreen(
                     )
                 },
                 shape = PillShape,
+                modifier = Modifier.weight(1f),
             )
             FilterChip(
                 selected = settings.mode == Mode.DIRECT,
                 onClick = { vm.update { it.copy(mode = Mode.DIRECT) } },
-                label = { Text("Direct fronting", maxLines = 1) },
+                label = {
+                    Text(
+                        "Direct fronting", maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
                 leadingIcon = if (settings.mode == Mode.DIRECT) {
                     { Icon(Icons.Outlined.Check, null, Modifier.size(18.dp)) }
                 } else {
                     null
                 },
                 shape = PillShape,
+                modifier = Modifier.weight(1f),
+            )
+            InfoButton(
+                "Relay mode",
+                "Apps Script relay routes traffic through your " +
+                    "deployment. Direct fronting connects directly " +
+                    "using a front SNI.",
             )
         }
 
         // Routing selectors.
         var outboundMenu by remember { mutableStateOf(false) }
-        Box {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) {
             SelectorField(
                 icon = Icons.Outlined.SwapHoriz,
                 label = "Outbound",
@@ -754,39 +773,15 @@ private fun VpnScreen(
                         outbound.id == settings.selectedOutboundId
                     DropdownMenuItem(
                         text = {
-                            Column {
-                                Text(
-                                    settings.outboundLabel(outbound.id),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    if (outbound.id == SCRIPT_DIRECT_ID) {
-                                        "No Worker · Google egress"
-                                    } else {
-                                        outbound.id
-                                    },
-                                    style = MaterialTheme.typography
-                                        .bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
+                            Text(
+                                settings.outboundLabel(outbound.id),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         },
                         leadingIcon = {
-                            Icon(
-                                Icons.Outlined.Check,
-                                contentDescription = if (selected) {
-                                    "Selected"
-                                } else {
-                                    null
-                                },
-                                modifier = Modifier.size(18.dp)
-                                    .alpha(if (selected) 1f else 0f),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                            if (selected) SelectedMark()
+                            else Spacer(Modifier.size(18.dp))
                         },
                         onClick = {
                             vm.update {
@@ -798,8 +793,16 @@ private fun VpnScreen(
                 }
             }
         }
+        InfoButton(
+            "Outbound",
+            "Where relayed traffic exits. Apps Script direct skips " +
+                "the Worker and exits from Google; other outbounds " +
+                "exit via the Worker.",
+        )
+        }
         var accountMenu by remember { mutableStateOf(false) }
-        Box {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) {
             SelectorField(
                 icon = Icons.Outlined.Person,
                 label = "Account",
@@ -821,26 +824,14 @@ private fun VpnScreen(
                     DropdownMenuItem(
                         text = {
                             Text(
-                                settings.scriptLabel(id, index) + "  ·  " +
-                                    if (id.length > 18) {
-                                        id.take(10) + "…" + id.takeLast(6)
-                                    } else id,
+                                settings.scriptLabel(id, index),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         },
                         leadingIcon = {
-                            Icon(
-                                Icons.Outlined.Check,
-                                contentDescription = if (index == 0) {
-                                    "Selected"
-                                } else {
-                                    null
-                                },
-                                modifier = Modifier.size(18.dp)
-                                    .alpha(if (index == 0) 1f else 0f),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                            if (index == 0) SelectedMark()
+                            else Spacer(Modifier.size(18.dp))
                         },
                         onClick = {
                             // Move the chosen account to the front; the
@@ -857,9 +848,16 @@ private fun VpnScreen(
                 }
             }
         }
+        InfoButton(
+            "Account",
+            "The Apps Script deployment used first. Choosing one " +
+                "moves it to the front of the rotation pool.",
+        )
+        }
 
         var sniMenu by remember { mutableStateOf(false) }
-        Box {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) {
             SelectorField(
                 icon = Icons.Outlined.Timeline,
                 label = "SNI",
@@ -873,19 +871,8 @@ private fun VpnScreen(
                 DropdownMenuItem(
                     text = { Text("Rotate all (auto)", maxLines = 1) },
                     leadingIcon = {
-                        Icon(
-                            Icons.Outlined.Check,
-                            contentDescription =
-                                if (settings.selectedSni.isBlank()) {
-                                    "Selected"
-                                } else {
-                                    null
-                                },
-                            modifier = Modifier.size(18.dp).alpha(
-                                if (settings.selectedSni.isBlank()) 1f else 0f,
-                            ),
-                            tint = MaterialTheme.colorScheme.primary,
-                        )
+                        if (settings.selectedSni.isBlank()) SelectedMark()
+                        else Spacer(Modifier.size(18.dp))
                     },
                     onClick = {
                         vm.update { it.copy(selectedSni = "") }
@@ -898,33 +885,19 @@ private fun VpnScreen(
                         text = {
                             Text(
                                 domain +
-                                    if (result != null) {
-                                        if (result.ok) {
-                                            "  ·  ${result.latencyMs} ms"
-                                        } else "  ·  failed"
+                                    if (result?.ok == true) {
+                                        "  ·  ${result.latencyMs} ms"
                                     } else "",
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         },
                         leadingIcon = {
-                            Icon(
-                                Icons.Outlined.Check,
-                                contentDescription =
-                                    if (settings.selectedSni == domain) {
-                                        "Selected"
-                                    } else {
-                                        null
-                                    },
-                                modifier = Modifier.size(18.dp).alpha(
-                                    if (settings.selectedSni == domain) {
-                                        1f
-                                    } else {
-                                        0f
-                                    },
-                                ),
-                                tint = MaterialTheme.colorScheme.primary,
-                            )
+                            if (settings.selectedSni == domain) {
+                                SelectedMark()
+                            } else {
+                                Spacer(Modifier.size(18.dp))
+                            }
                         },
                         onClick = {
                             vm.update { it.copy(selectedSni = domain) }
@@ -934,8 +907,18 @@ private fun VpnScreen(
                 }
             }
         }
+        InfoButton(
+            "SNI",
+            "Domain presented in the TLS handshake to the Google " +
+                "IP. Rotate all cycles the whole pool; pin one " +
+                "domain if it tests fastest or most reliable.",
+        )
+        }
 
         }
+
+        // Google IP scan, visible on the VPN tab under Routing.
+        GoogleIpScanCard(vm)
 
         // Setup accordion: CA / Deployments / Outbounds.
         Accordion(
@@ -968,8 +951,11 @@ private fun VpnScreen(
             }
         }
 
-        // SNI test + config upload/download.
-        Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        // SNI test (config export/import lives in Settings).
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             val (sniSource, sniScale) = rememberPressScale()
             FilledTonalButton(
                 interactionSource = sniSource,
@@ -980,52 +966,11 @@ private fun VpnScreen(
             ) {
                 Text("SNI test", fontWeight = FontWeight.SemiBold)
             }
-            OutlinedButton(
-                onClick = {
-                    importLauncher.launch(
-                        arrayOf("application/json", "*/*"),
-                    )
-                },
-                shape = PillShape,
-                modifier = Modifier.weight(1f).height(48.dp),
-            ) {
-                Icon(Icons.Outlined.Upload, null, Modifier.size(18.dp))
-                Spacer(Modifier.size(6.dp))
-                Text("Upload", fontWeight = FontWeight.SemiBold)
-            }
-            OutlinedButton(
-                onClick = { exportLauncher.launch("gnet-config.json") },
-                shape = PillShape,
-                modifier = Modifier.weight(1f).height(48.dp),
-            ) {
-                Icon(Icons.Outlined.Download, null, Modifier.size(18.dp))
-                Spacer(Modifier.size(6.dp))
-                Text("Download", fontWeight = FontWeight.SemiBold)
-            }
-        }
-
-        // Stats.
-        SectionLabel("Session")
-        RelayCard {
-            Column(
-                Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(Modifier.fillMaxWidth()) {
-                    StatCell("Requests", stats.requests.toString(), Modifier.weight(1f))
-                    StatCell("Errors", stats.errors.toString(), Modifier.weight(1f))
-                    StatCell(
-                        "Cache",
-                        "${stats.cacheHits}/${stats.cacheHits + stats.cacheMisses}",
-                        Modifier.weight(1f),
-                    )
-                }
-                Row(Modifier.fillMaxWidth()) {
-                    StatCell("Uploaded", formatBytes(stats.bytesUp), Modifier.weight(1f))
-                    StatCell("Downloaded", formatBytes(stats.bytesDown), Modifier.weight(1f))
-                    Spacer(Modifier.weight(1f))
-                }
-            }
+            InfoButton(
+                "SNI test",
+                "TLS handshake to ${settings.googleIp} per domain. " +
+                    "Tap a domain to pin it as the SNI.",
+            )
         }
 
         Spacer(Modifier.height(16.dp))
@@ -1036,18 +981,21 @@ private fun VpnScreen(
             .minByOrNull { it.latencyMs }
         AlertDialog(
             onDismissRequest = { showSniTest = false },
-            title = { Text("SNI test") },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("SNI test", Modifier.weight(1f))
+                    InfoButton(
+                        "SNI test",
+                        "TLS handshake to ${settings.googleIp} per " +
+                            "domain. Tap a domain to pin it as the SNI.",
+                    )
+                }
+            },
             text = {
                 Column(
                     Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Text(
-                        "TLS handshake to ${settings.googleIp} per domain. " +
-                            "Tap a domain to pin it as the SNI.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     settings.sniPool.forEachIndexed { index, domain ->
                         val result = sniResults[cleanSniDomain(domain)]
                         AnimatedAppear(
@@ -1065,39 +1013,58 @@ private fun VpnScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
+                            Text(
+                                domain,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            // Selected mark sits left of the other tags.
                             if (settings.selectedSni == domain) {
-                                Icon(
-                                    Icons.Outlined.Check, "Selected SNI",
-                                    Modifier.size(18.dp),
-                                    tint = MaterialTheme.colorScheme.primary,
-                                )
-                            }
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    domain,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                if (result != null) {
-                                    Text(
-                                        result.detail,
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme
-                                            .onSurfaceVariant,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                                SelectedMark()
                             }
                             if (fastest != null &&
                                 result?.target == fastest.target
                             ) {
                                 SmallChip("Fastest")
                             }
+                            // Clean result only: check/cross + ms.
+                            // Detail text is in Logs.
                             if (result != null) {
-                                LatencyChip(result.ok, result.latencyMs)
+                                Row(
+                                    verticalAlignment =
+                                        Alignment.CenterVertically,
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        if (result.ok) {
+                                            Icons.Outlined.Check
+                                        } else {
+                                            Icons.Outlined.Close
+                                        },
+                                        contentDescription =
+                                            if (result.ok) "OK"
+                                            else "Failed",
+                                        modifier = Modifier.size(16.dp),
+                                        tint = if (result.ok) {
+                                            MaterialTheme.colorScheme
+                                                .primary
+                                        } else {
+                                            MaterialTheme.colorScheme.error
+                                        },
+                                    )
+                                    if (result.ok) {
+                                        Text(
+                                            "${result.latencyMs} ms",
+                                            style = MaterialTheme
+                                                .typography.labelMedium,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
                             } else if (sniTesting) {
                                 CircularProgressIndicator(
                                     Modifier.size(16.dp),
@@ -1120,7 +1087,7 @@ private fun VpnScreen(
                             Spacer(Modifier.size(8.dp))
                         }
                         Text(
-                            if (sniTesting) "Testing…" else "Test all",
+                            "Test all",
                             fontWeight = FontWeight.SemiBold,
                         )
                     }
@@ -1196,21 +1163,46 @@ private fun HeroShield(running: Boolean) {
     }
 }
 
+/** Lifetime uploaded/downloaded total cell on the navy hero. */
 @Composable
-private fun StatCell(label: String, value: String, modifier: Modifier = Modifier) {
-    Column(modifier) {
-        Text(
-            value, style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Text(
-            label, style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
+private fun HeroTotalCell(
+    icon: ImageVector,
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = Color.White.copy(alpha = 0.16f),
+        modifier = modifier,
+    ) {
+        Row(
+            Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                icon, null, Modifier.size(18.dp),
+                tint = Color.White.copy(alpha = 0.75f),
+            )
+            Spacer(Modifier.size(8.dp))
+            Column {
+                Text(
+                    value,
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    label,
+                    color = Color.White.copy(alpha = 0.75f),
+                    style = MaterialTheme.typography.labelSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 

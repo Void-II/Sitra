@@ -1,12 +1,20 @@
 package com.gnet.app.data
 
+import android.content.Context
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 /** In-memory log ring buffer shown in the Logs tab.
@@ -126,15 +134,22 @@ object StatsStore {
     fun onRequest(up: Long = 0, down: Long = 0) {
         requests.incrementAndGet()
         bytesUp.addAndGet(up); bytesDown.addAndGet(down)
+        TrafficTotalsStore.onDelta(up, down)
         publish()
     }
 
     fun onBytes(up: Long = 0, down: Long = 0) {
-        bytesUp.addAndGet(up); bytesDown.addAndGet(down); publish()
+        bytesUp.addAndGet(up); bytesDown.addAndGet(down)
+        TrafficTotalsStore.onDelta(up, down)
+        publish()
     }
 
     fun onError(message: String) {
         errors.incrementAndGet()
+        // Details belong in Logs, not in the UI (v0.7.1): every error
+        // that used to surface as on-screen debug text is logged here,
+        // at the single choke point, even when the caller didn't log.
+        LogStore.log("error", message)
         _stats.update { it.copy(lastError = message) }
         publish()
     }
@@ -153,5 +168,99 @@ object StatsStore {
                 cacheHits = cacheHits.get(), cacheMisses = cacheMisses.get(),
             )
         }
+    }
+}
+
+/** Lifetime (persistent, cumulative) uploaded/downloaded bytes. */
+data class LifetimeTraffic(
+    val up: Long = 0,
+    val down: Long = 0,
+)
+
+/**
+ * Persistent cumulative traffic totals shown in the VPN hero card.
+ *
+ * Deltas are taken at the source — [StatsStore.onBytes] /
+ * [StatsStore.onRequest], the same increments that feed the session
+ * counters — instead of sampling session stats from the UI. That way
+ * traffic is counted while another tab is open or the UI is in the
+ * background, and there is no last-seen bookkeeping to get wrong when
+ * the session counters reset on process/service restart: a restart
+ * simply starts a fresh session counter while these totals keep
+ * accumulating from the persisted base.
+ *
+ * Persistence: separate DataStore keys via [SettingsStore] (not the
+ * settings JSON), so config export/import can never reset or clobber
+ * them. Deltas are coalesced and flushed every [FLUSH_INTERVAL_MS];
+ * at most that interval of traffic is lost if the process is killed
+ * abruptly. [init] is called once from the UI root; until it runs
+ * (e.g. the service restarted the process without the UI) deltas are
+ * held in memory as pending and merged with the persisted base on
+ * init, so nothing counted in-process is dropped.
+ */
+object TrafficTotalsStore {
+    private const val FLUSH_INTERVAL_MS = 2_000L
+
+    private val _totals = MutableStateFlow(LifetimeTraffic())
+    val totals: StateFlow<LifetimeTraffic> = _totals.asStateFlow()
+
+    private val pendingUp = AtomicLong()
+    private val pendingDown = AtomicLong()
+    private val started = AtomicBoolean(false)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    @Volatile
+    private var store: SettingsStore? = null
+
+    /** Idempotent; safe to call on every UI-root composition. */
+    fun init(context: Context) {
+        if (!started.compareAndSet(false, true)) return
+        val settingsStore = SettingsStore(context.applicationContext)
+        store = settingsStore
+        scope.launch {
+            // Merge the persisted base under whatever already
+            // accumulated in this process before init ran. Flushing
+            // only starts after this, so pre-init deltas are still
+            // entirely in pending and cannot be double-counted.
+            val persisted = runCatching {
+                settingsStore.trafficTotals.first()
+            }.getOrDefault(LifetimeTraffic())
+            _totals.update {
+                LifetimeTraffic(
+                    up = persisted.up + it.up,
+                    down = persisted.down + it.down,
+                )
+            }
+            while (true) {
+                delay(FLUSH_INTERVAL_MS)
+                flush()
+            }
+        }
+    }
+
+    /** Record one traffic delta (same values as the session stats). */
+    fun onDelta(up: Long, down: Long) {
+        val safeUp = up.coerceAtLeast(0)
+        val safeDown = down.coerceAtLeast(0)
+        if (safeUp == 0L && safeDown == 0L) return
+        pendingUp.addAndGet(safeUp)
+        pendingDown.addAndGet(safeDown)
+        _totals.update {
+            it.copy(up = it.up + safeUp, down = it.down + safeDown)
+        }
+    }
+
+    private suspend fun flush() {
+        val settingsStore = store ?: return
+        val up = pendingUp.getAndSet(0)
+        val down = pendingDown.getAndSet(0)
+        if (up == 0L && down == 0L) return
+        runCatching { settingsStore.addTrafficTotals(up, down) }
+            .onFailure {
+                // Retry on the next tick; totals already include
+                // these bytes, only persistence is behind.
+                pendingUp.addAndGet(up)
+                pendingDown.addAndGet(down)
+            }
     }
 }

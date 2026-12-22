@@ -5,6 +5,7 @@ import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import kotlinx.coroutines.flow.Flow
@@ -30,6 +31,11 @@ class SettingsStore(private val context: Context) {
 
     private val key = stringPreferencesKey("settings_json")
     private val adminKeyKey = stringPreferencesKey("admin_key_enc")
+    // Lifetime traffic totals live in their own keys, outside the
+    // settings JSON: config export/import and settings saves must
+    // never reset or clobber the cumulative counters.
+    private val totalBytesUpKey = longPreferencesKey("total_bytes_up")
+    private val totalBytesDownKey = longPreferencesKey("total_bytes_down")
 
     val settings: Flow<GNetSettings> = context.dataStore.data.map { prefs ->
         val raw = prefs[key]
@@ -46,6 +52,37 @@ class SettingsStore(private val context: Context) {
             if (settings.adminKey.isBlank()) prefs.remove(adminKeyKey)
             else prefs[adminKeyKey] = encrypt(settings.adminKey)
         }
+    }
+
+    /** Persisted lifetime traffic totals (see TrafficTotalsStore). */
+    val trafficTotals: Flow<LifetimeTraffic> =
+        context.dataStore.data.map { prefs ->
+            LifetimeTraffic(
+                up = prefs[totalBytesUpKey] ?: 0L,
+                down = prefs[totalBytesDownKey] ?: 0L,
+            )
+        }
+
+    /**
+     * Atomically add traffic deltas to the persisted lifetime totals
+     * and return the new totals. DataStore [edit] is serialized, so
+     * concurrent flushes cannot lose an increment.
+     */
+    suspend fun addTrafficTotals(
+        upDelta: Long,
+        downDelta: Long,
+    ): LifetimeTraffic {
+        var result = LifetimeTraffic()
+        context.dataStore.edit { prefs ->
+            val up = (prefs[totalBytesUpKey] ?: 0L) +
+                upDelta.coerceAtLeast(0)
+            val down = (prefs[totalBytesDownKey] ?: 0L) +
+                downDelta.coerceAtLeast(0)
+            prefs[totalBytesUpKey] = up
+            prefs[totalBytesDownKey] = down
+            result = LifetimeTraffic(up = up, down = down)
+        }
+        return result
     }
 
     suspend fun importJson(raw: String): GNetSettings {
