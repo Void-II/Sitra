@@ -51,6 +51,8 @@ fun TelegramScreen(vm: GNetViewModel) {
     val settings by vm.settings.collectAsState()
     val auth by TelegramManager.auth.collectAsState()
     val error by TelegramManager.error.collectAsState()
+    val status by TelegramManager.status.collectAsState()
+    val otherDeviceLink by TelegramManager.otherDeviceLink.collectAsState()
     val chats by TelegramManager.chats.collectAsState()
     val messages by TelegramManager.messages.collectAsState()
     val openChatId by TelegramManager.openChatId.collectAsState()
@@ -60,6 +62,8 @@ fun TelegramScreen(vm: GNetViewModel) {
     var code by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var draft by remember { mutableStateOf("") }
+    var firstName by remember { mutableStateOf("") }
+    var lastName by remember { mutableStateOf("") }
 
     val openChat = chats.firstOrNull { it.id == openChatId }
     if (auth == TgAuth.READY && openChat != null) {
@@ -146,6 +150,7 @@ fun TelegramScreen(vm: GNetViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         PageHeader("Telegram", "Chats through the G-net proxy.")
+        SmallChip(status)
         if (auth == TgAuth.READY) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 SmallChip("Logged in")
@@ -282,6 +287,12 @@ fun TelegramScreen(vm: GNetViewModel) {
                                 ),
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            OutlinedButton(
+                                onClick = { TelegramManager.resendCode() },
+                                shape = PillShape,
+                                modifier = Modifier.fillMaxWidth()
+                                    .height(44.dp),
+                            ) { Text("Resend code") }
                             Button(
                                 onClick = { TelegramManager.submitCode(code) },
                                 shape = PillShape,
@@ -306,6 +317,69 @@ fun TelegramScreen(vm: GNetViewModel) {
                                 modifier = Modifier.fillMaxWidth()
                                     .height(48.dp),
                             ) { Text("Verify password") }
+                        }
+                        TgAuth.SENDING_CODE -> {
+                            Row(
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(10.dp),
+                            ) {
+                                androidx.compose.material3
+                                    .CircularProgressIndicator(
+                                        Modifier.height(20.dp),
+                                    )
+                                Text(status)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    TelegramManager.resetSession()
+                                },
+                                shape = PillShape,
+                                modifier = Modifier.fillMaxWidth()
+                                    .height(44.dp),
+                            ) { Text("Cancel and reset session") }
+                        }
+                        TgAuth.WAIT_REGISTRATION -> {
+                            OutlinedTextField(
+                                firstName, { firstName = it },
+                                label = { Text("First name") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedTextField(
+                                lastName, { lastName = it },
+                                label = { Text("Last name") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            Button(
+                                onClick = {
+                                    TelegramManager.registerUser(
+                                        firstName, lastName,
+                                    )
+                                },
+                                enabled = firstName.isNotBlank(),
+                                shape = PillShape,
+                                modifier = Modifier.fillMaxWidth()
+                                    .height(48.dp),
+                            ) { Text("Register") }
+                        }
+                        TgAuth.WAIT_OTHER_DEVICE -> {
+                            Text(
+                                "Open this link on a device where " +
+                                    "you are already logged in, or " +
+                                    "scan it as a QR code:",
+                                style = MaterialTheme.typography
+                                    .bodyMedium,
+                            )
+                            Text(
+                                otherDeviceLink ?: "",
+                                style = MaterialTheme.typography
+                                    .bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .primary,
+                            )
                         }
                         else -> {
                             Button(
@@ -336,6 +410,16 @@ fun TelegramScreen(vm: GNetViewModel) {
                                 )
                             }
                         }
+                    }
+                    if (auth != TgAuth.IDLE) {
+                        OutlinedButton(
+                            onClick = {
+                                TelegramManager.resetSession()
+                            },
+                            shape = PillShape,
+                            modifier = Modifier.fillMaxWidth()
+                                .height(44.dp),
+                        ) { Text("Reset session") }
                     }
                     if (error != null) {
                         Text(

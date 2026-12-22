@@ -326,12 +326,6 @@ fun ScriptsScreen(
                             )
                         }
                     }
-                    scriptTests[id]?.let { result ->
-                        LatencyChip(
-                            result.ok, result.latencyMs,
-                            greenMaxMs = 2000, amberMaxMs = 4000,
-                        )
-                    }
                     var menu by remember(id) { mutableStateOf(false) }
                     Box {
                         IconButton(onClick = { menu = true }) {
@@ -401,6 +395,12 @@ fun ScriptsScreen(
                                 },
                             )
                         }
+                    }
+                    scriptTests[id]?.let { result ->
+                        LatencyChip(
+                            result.ok, result.latencyMs,
+                            greenMaxMs = 2000, amberMaxMs = 4000,
+                        )
                     }
                 }
             }
@@ -2042,7 +2042,6 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        LatencyChip(r.ok, r.latencyMs)
                         if (r.target == settings.googleIp) SelectedMark()
                         if (r.ok && r.target != settings.googleIp) {
                             TextButton(onClick = {
@@ -2050,6 +2049,7 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                                 vm.update { it.copy(googleIp = r.target) }
                             }) { Text("Use") }
                         }
+                        LatencyChip(r.ok, r.latencyMs)
                     }
                 }
             }

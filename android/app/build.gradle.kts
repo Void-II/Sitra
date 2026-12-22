@@ -12,8 +12,8 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 24
-        versionName = "0.10.0"
+        versionCode = 25
+        versionName = "0.10.1"
         // TDLib native lib is ~21MB per ABI; ship arm64 only.
         ndk { abiFilters += "arm64-v8a" }
     }

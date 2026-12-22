@@ -17,7 +17,11 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-enum class TgAuth { IDLE, STARTING, WAIT_PHONE, WAIT_CODE, WAIT_PASSWORD, READY, CLOSED, ERROR }
+enum class TgAuth {
+    IDLE, STARTING, WAIT_PHONE, SENDING_CODE, WAIT_CODE,
+    WAIT_PASSWORD, WAIT_REGISTRATION, WAIT_OTHER_DEVICE,
+    READY, CLOSED, ERROR,
+}
 
 data class TgChat(
     val id: Long,
@@ -50,6 +54,11 @@ object TelegramManager {
     val auth: StateFlow<TgAuth> = _auth
     private val _error = MutableStateFlow<String?>(null)
     val error: StateFlow<String?> = _error
+    private val _status = MutableStateFlow("Not started")
+    val status: StateFlow<String> = _status
+    private val _otherDeviceLink = MutableStateFlow<String?>(null)
+    val otherDeviceLink: StateFlow<String?> = _otherDeviceLink
+    private var startedConfig: String? = null
     private val _chats = MutableStateFlow<List<TgChat>>(emptyList())
     val chats: StateFlow<List<TgChat>> = _chats
     private val _messages = MutableStateFlow<List<TgMessage>>(emptyList())
@@ -66,42 +75,103 @@ object TelegramManager {
         useProxy: Boolean,
         proxyPort: Int,
     ) {
+        val config = "$apiId|$apiHash|$useProxy|$proxyPort"
         if (client != null && _auth.value != TgAuth.CLOSED &&
             _auth.value != TgAuth.ERROR
-        ) return
+        ) {
+            if (startedConfig == config) return
+            // Credentials or proxy settings changed after first start:
+            // the old client would ignore them forever. Close it and
+            // start fresh with the new configuration.
+            LogStore.log("telegram", "config changed, restarting client")
+            runCatching { client?.send(TdApi.Close(), null, null) }
+            client = null
+        }
         appContext = context.applicationContext
         this.apiId = apiId
         this.apiHash = apiHash
         this.useProxy = useProxy
         this.proxyPort = proxyPort
+        startedConfig = config
         _error.value = null
         _auth.value = TgAuth.STARTING
+        _status.value = "Starting TDLib..."
         runCatching {
-            Client.execute(TdApi.SetLogVerbosityLevel(1))
+            Client.execute(TdApi.SetLogVerbosityLevel(2))
             client = Client.create(
                 Client.ResultHandler { obj -> onUpdate(obj) },
-                null, null,
+                Client.ExceptionHandler { e ->
+                    LogStore.log("telegram", "update handler: ${e.message}")
+                },
+                Client.ExceptionHandler { e ->
+                    LogStore.log("telegram", "default handler: ${e.message}")
+                    _error.value = e.message
+                },
             )
         }.onFailure {
             _auth.value = TgAuth.ERROR
             _error.value = it.message ?: "TDLib failed to start"
+            _status.value = "Failed to start"
             LogStore.log("telegram", "start failed: ${it.message}")
         }
     }
 
+    /** Close the client and wipe the local TDLib database. */
+    fun resetSession() {
+        val c = client
+        client = null
+        startedConfig = null
+        chatCache.clear()
+        _chats.value = emptyList()
+        _messages.value = emptyList()
+        _openChatId.value = null
+        _error.value = null
+        _auth.value = TgAuth.IDLE
+        _status.value = "Session reset"
+        if (c != null) {
+            // Destroy deletes the database (incl. any stale enabled
+            // proxy) so the next start is completely clean.
+            runCatching { c.send(TdApi.Destroy(), null, null) }
+        } else {
+            appContext?.let { ctx ->
+                File(ctx.filesDir, "tdlib").deleteRecursively()
+                File(ctx.filesDir, "tdlib-files").deleteRecursively()
+            }
+        }
+        LogStore.log("telegram", "session reset")
+    }
+
     private fun send(
         function: TdApi.Function<*>,
+        onError: ((TdApi.Error) -> Unit)? = null,
         handler: (TdApi.Object) -> Unit = {},
     ) {
-        val c = client ?: return
+        val c = client ?: run {
+            LogStore.log(
+                "telegram",
+                "send ${function.javaClass.simpleName} with no client",
+            )
+            return
+        }
         c.send(function, Client.ResultHandler { obj ->
             if (obj is TdApi.Error) {
                 _error.value = obj.message
-                LogStore.log("telegram", "error ${obj.code}: ${obj.message}")
+                LogStore.log(
+                    "telegram",
+                    "${function.javaClass.simpleName} " +
+                        "error ${obj.code}: ${obj.message}",
+                )
+                onError?.invoke(obj)
             } else {
                 handler(obj)
             }
-        }, null)
+        }, Client.ExceptionHandler { e ->
+            LogStore.log(
+                "telegram",
+                "${function.javaClass.simpleName} exception: ${e.message}",
+            )
+            _error.value = e.message
+        })
     }
 
     private fun onUpdate(obj: TdApi.Object) {
@@ -122,66 +192,202 @@ object TelegramManager {
     }
 
     private fun onAuth(state: TdApi.AuthorizationState) {
+        LogStore.log("telegram", "auth ${state.javaClass.simpleName}")
         when (state) {
             is TdApi.AuthorizationStateWaitTdlibParameters -> {
                 val ctx = appContext ?: return
+                val dbDir = File(ctx.filesDir, "tdlib").apply { mkdirs() }
+                val filesDir =
+                    File(ctx.filesDir, "tdlib-files").apply { mkdirs() }
+                _status.value = "Setting parameters..."
                 send(
                     TdApi.SetTdlibParameters(
                         false,
-                        File(ctx.filesDir, "tdlib").absolutePath,
-                        File(ctx.filesDir, "tdlib-files").absolutePath,
+                        dbDir.absolutePath,
+                        filesDir.absolutePath,
                         ByteArray(0),
                         true, true, true, false,
                         apiId, apiHash,
                         "en",
                         Build.MODEL ?: "Android",
                         Build.VERSION.RELEASE ?: "",
-                        "0.10.0",
+                        "0.10.1",
                     ),
+                    onError = {
+                        _auth.value = TgAuth.ERROR
+                        _status.value = "Parameter error: ${it.message}"
+                    },
                 ) {
-                    // Proxy before phone: enable local SOCKS5 first.
-                    if (useProxy) {
-                        send(
-                            TdApi.AddProxy(
-                                TdApi.Proxy(
-                                    "127.0.0.1", proxyPort,
-                                    TdApi.ProxyTypeSocks5("", ""),
-                                ),
-                                true, "g-net",
-                            ),
-                        )
-                    }
+                    reconcileProxies()
                 }
             }
-            is TdApi.AuthorizationStateWaitPhoneNumber ->
+            is TdApi.AuthorizationStateWaitPhoneNumber -> {
                 _auth.value = TgAuth.WAIT_PHONE
-            is TdApi.AuthorizationStateWaitCode ->
+                _status.value = "Waiting for phone number"
+            }
+            is TdApi.AuthorizationStateWaitCode -> {
                 _auth.value = TgAuth.WAIT_CODE
-            is TdApi.AuthorizationStateWaitPassword ->
+                val info = state.codeInfo
+                val type = info?.type?.javaClass?.simpleName
+                    ?.removePrefix("AuthenticationCodeType") ?: "code"
+                _status.value = "Code sent via $type" +
+                    (info?.timeout?.takeIf { it > 0 }
+                        ?.let { " (resend in ${it}s)" } ?: "")
+            }
+            is TdApi.AuthorizationStateWaitPassword -> {
                 _auth.value = TgAuth.WAIT_PASSWORD
+                _status.value = "Waiting for 2FA password" +
+                    (state.passwordHint?.takeIf { it.isNotBlank() }
+                        ?.let { " (hint: $it)" } ?: "")
+            }
+            is TdApi.AuthorizationStateWaitRegistration -> {
+                _auth.value = TgAuth.WAIT_REGISTRATION
+                _status.value = "New account: enter your name"
+            }
+            is TdApi.AuthorizationStateWaitOtherDeviceConfirmation -> {
+                _auth.value = TgAuth.WAIT_OTHER_DEVICE
+                _otherDeviceLink.value = state.link
+                _status.value = "Confirm login on another device"
+            }
             is TdApi.AuthorizationStateReady -> {
                 _auth.value = TgAuth.READY
+                _status.value = "Logged in"
+                _error.value = null
                 loadChats()
             }
             is TdApi.AuthorizationStateClosed -> {
                 _auth.value = TgAuth.CLOSED
+                _status.value = "Closed"
                 client = null
+                startedConfig = null
             }
-            else -> LogStore.log(
-                "telegram",
-                "auth state ${state.javaClass.simpleName}",
-            )
+            else -> _status.value =
+                "Auth: ${state.javaClass.simpleName}"
         }
     }
 
-    fun submitPhone(phone: String) =
-        send(TdApi.SetAuthenticationPhoneNumber(phone.trim(), null))
+    /**
+     * Remove every proxy stored in the TDLib database, then add the
+     * local G-net SOCKS5 proxy if requested. Without this, a proxy
+     * enabled in a previous session stays enabled forever — including
+     * "direct" runs where nothing listens on the local port, which
+     * silently stalls authentication before any code is sent.
+     */
+    private fun reconcileProxies() {
+        send(TdApi.GetProxies()) { obj ->
+            val existing = (obj as? TdApi.AddedProxies)?.proxies
+                ?: emptyArray()
+            existing.forEach { added ->
+                LogStore.log(
+                    "telegram",
+                    "removing stored proxy id=${added.id} " +
+                        "enabled=${added.isEnabled}",
+                )
+                send(TdApi.RemoveProxy(added.id))
+            }
+            if (useProxy) {
+                _status.value =
+                    "Enabling G-net proxy 127.0.0.1:$proxyPort..."
+                send(
+                    TdApi.AddProxy(
+                        TdApi.Proxy(
+                            "127.0.0.1", proxyPort,
+                            TdApi.ProxyTypeSocks5("", ""),
+                        ),
+                        true, "g-net",
+                    ),
+                    onError = {
+                        _status.value =
+                            "Proxy error: ${it.message}"
+                    },
+                ) {
+                    _status.value =
+                        "Proxy on 127.0.0.1:$proxyPort"
+                    LogStore.log(
+                        "telegram",
+                        "proxy enabled 127.0.0.1:$proxyPort",
+                    )
+                }
+            } else {
+                send(TdApi.DisableProxy())
+                _status.value = "Direct connection (no proxy)"
+                LogStore.log("telegram", "proxy disabled (direct)")
+            }
+        }
+    }
 
-    fun submitCode(code: String) =
-        send(TdApi.CheckAuthenticationCode(code.trim()))
+    fun submitPhone(phone: String) {
+        val normalized = phone.trim()
+            .replace(Regex("[\\s\\-()]"), "")
+            .let { if (it.startsWith("+")) it else "+$it" }
+        _error.value = null
+        _auth.value = TgAuth.SENDING_CODE
+        _status.value = "Sending code to $normalized..."
+        LogStore.log("telegram", "submitPhone $normalized")
+        send(
+            TdApi.SetAuthenticationPhoneNumber(
+                normalized,
+                TdApi.PhoneNumberAuthenticationSettings(
+                    false, false, false, false, false,
+                    null, emptyArray(),
+                ),
+            ),
+            onError = {
+                _auth.value = TgAuth.WAIT_PHONE
+                _status.value = "Send failed: ${it.message}"
+            },
+        ) {
+            _status.value = "Code requested, waiting..."
+        }
+    }
 
-    fun submitPassword(password: String) =
-        send(TdApi.CheckAuthenticationPassword(password))
+    fun resendCode() {
+        _error.value = null
+        _status.value = "Resending code..."
+        send(
+            TdApi.ResendAuthenticationCode(
+                TdApi.ResendCodeReasonUserRequest(),
+            ),
+            onError = {
+                _status.value = "Resend failed: ${it.message}"
+            },
+        )
+    }
+
+    fun submitCode(code: String) {
+        _error.value = null
+        _status.value = "Checking code..."
+        send(
+            TdApi.CheckAuthenticationCode(code.trim()),
+            onError = {
+                _status.value = "Code rejected: ${it.message}"
+            },
+        )
+    }
+
+    fun submitPassword(password: String) {
+        _error.value = null
+        _status.value = "Checking password..."
+        send(
+            TdApi.CheckAuthenticationPassword(password),
+            onError = {
+                _status.value = "Password rejected: ${it.message}"
+            },
+        )
+    }
+
+    fun registerUser(firstName: String, lastName: String) {
+        _error.value = null
+        _status.value = "Registering..."
+        send(
+            TdApi.RegisterUser(
+                firstName.trim(), lastName.trim(), false,
+            ),
+            onError = {
+                _status.value = "Registration failed: ${it.message}"
+            },
+        )
+    }
 
     fun logOut() = send(TdApi.LogOut())
 
@@ -265,9 +471,13 @@ object TelegramCredentials {
     private const val PREFS = "gnet_telegram"
     private const val ALIAS = "gnet_telegram_key"
 
+    const val DEFAULT_API_ID = "17349"
+    const val DEFAULT_API_HASH =
+        "344583e45741c457fe1862106095a5eb"
+
     data class Creds(
-        val apiId: String = "",
-        val apiHash: String = "",
+        val apiId: String = DEFAULT_API_ID,
+        val apiHash: String = DEFAULT_API_HASH,
         val phone: String = "",
         val useProxy: Boolean = true,
     )
@@ -275,9 +485,11 @@ object TelegramCredentials {
     fun load(context: Context): Creds {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         return Creds(
-            apiId = p.getString("api_id", "") ?: "",
+            apiId = p.getString("api_id", null)
+                ?.takeIf { it.isNotBlank() } ?: DEFAULT_API_ID,
             apiHash = p.getString("api_hash_enc", null)
-                ?.let { decrypt(it) } ?: "",
+                ?.let { decrypt(it) }
+                ?.takeIf { it.isNotBlank() } ?: DEFAULT_API_HASH,
             phone = p.getString("phone", "") ?: "",
             useProxy = p.getBoolean("use_proxy", true),
         )
