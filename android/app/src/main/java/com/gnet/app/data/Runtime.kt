@@ -250,6 +250,18 @@ object TrafficTotalsStore {
         }
     }
 
+    /** Reset lifetime totals to zero, persisted. Pending deltas are
+     *  dropped so the next flush cannot resurrect them. */
+    fun reset() {
+        pendingUp.set(0)
+        pendingDown.set(0)
+        _totals.value = LifetimeTraffic()
+        val settingsStore = store ?: return
+        scope.launch {
+            runCatching { settingsStore.resetTrafficTotals() }
+        }
+    }
+
     private suspend fun flush() {
         val settingsStore = store ?: return
         val up = pendingUp.getAndSet(0)

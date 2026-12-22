@@ -183,7 +183,14 @@ data class GNetSettings(
     val accentSeed: String = "",
     /** Cloudflare Workers free-plan requests/day assumption. */
     val cfQuotaPerDay: Int = 100_000,
+    /** Per-utility "Use G-net" switch (Utilities tab): true routes
+     *  the utility's network calls through the relay envelope,
+     *  false connects directly from the app. Missing = true. */
+    val utilityUseGnet: Map<String, Boolean> = emptyMap(),
 ) {
+    fun useGnetFor(utility: String): Boolean =
+        utilityUseGnet[utility] ?: true
+
     /** Display name for a deployment: custom label or "Account NN". */
     fun scriptLabel(id: String, index: Int): String =
         scriptLabels[id]?.takeIf { it.isNotBlank() }
@@ -258,6 +265,9 @@ data class GNetSettings(
         put("amoled", amoled)
         put("accentSeed", accentSeed)
         put("cfQuotaPerDay", cfQuotaPerDay)
+        put("utilityUseGnet", JSONObject().apply {
+            utilityUseGnet.forEach { (k, v) -> put(k, v) }
+        })
         put("scriptLabels", JSONObject().apply {
             scriptLabels.forEach { (k, v) -> put(k, v) }
         })
@@ -386,6 +396,12 @@ data class GNetSettings(
                 amoled = json.optBoolean("amoled", false),
                 accentSeed = json.optString("accentSeed"),
                 cfQuotaPerDay = json.optInt("cfQuotaPerDay", 100_000).coerceAtLeast(1),
+                utilityUseGnet = json.optJSONObject("utilityUseGnet")
+                    ?.let { obj ->
+                        obj.keys().asSequence()
+                            .map { it to obj.optBoolean(it, true) }
+                            .toMap()
+                    } ?: emptyMap(),
                 scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
                     obj.keys().asSequence()
                         .map { it to obj.optString(it) }

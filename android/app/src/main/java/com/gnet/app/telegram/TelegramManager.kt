@@ -11,6 +11,8 @@ import com.gnet.app.core.RelayClient
 import com.gnet.app.core.RelayItem
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
+import com.gnet.app.data.TgAccount
+import com.gnet.app.data.UtilityAccounts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -19,6 +21,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -64,7 +68,12 @@ data class TgMessage(
  * Parallel relay fan-out is forced off: duplicating an MTProto packet
  * to several scripts would send it twice.
  */
-class RelayBridge(private val settings: GNetSettings) {
+class RelayBridge(
+    private val settings: GNetSettings,
+    /** Utilities "Use G-net" switch: false = direct HTTPS POST to
+     *  the web DC from the app, no relay envelope. */
+    private val useGnet: Boolean = true,
+) {
     // Always a dedicated client with parallel fan-out off: duplicating
     // an MTProto packet to several scripts would send it twice, and
     // the shared proxy relay may have fan-out enabled.
@@ -81,6 +90,7 @@ class RelayBridge(private val settings: GNetSettings) {
     private var selectedSkipped = false
 
     fun post(url: String, body: ByteArray): ByteArray {
+        if (!useGnet) return postDirect(url, body)
         // Telegram obeys the SELECTED outbound, like web traffic:
         // forcing Worker 'direct' egressed from a Cloudflare edge IP
         // and Telegram flood-limited sendCode from it (live
@@ -206,6 +216,44 @@ class RelayBridge(private val settings: GNetSettings) {
         throw failure
     }
 
+    /** Direct apiw1 POST (Use G-net off). Same packet bytes; the
+     *  DC sees the phone's own IP. */
+    private fun postDirect(url: String, body: ByteArray): ByteArray {
+        val dc = url.substringAfter("://").substringBefore('/')
+        val startedNs = System.nanoTime()
+        val conn = URL(url).openConnection() as HttpURLConnection
+        conn.requestMethod = "POST"
+        conn.connectTimeout = 20_000
+        conn.readTimeout = 60_000
+        conn.instanceFollowRedirects = false
+        conn.setRequestProperty(
+            "Content-Type", "application/x-www-form-urlencoded",
+        )
+        conn.setRequestProperty("Accept-Encoding", "identity")
+        conn.doOutput = true
+        conn.setFixedLengthStreamingMode(body.size)
+        conn.outputStream.use { it.write(body) }
+        val status = conn.responseCode
+        val stream = if (status in 200..299) conn.inputStream
+            else conn.errorStream
+        val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+        conn.disconnect()
+        val ms = (System.nanoTime() - startedNs) / 1_000_000
+        LogStore.log(
+            "telegram",
+            "packet dc=$dc endpoint=$url outbound=direct-app " +
+                "up=${body.size}B down=${bytes.size}B " +
+                "status=$status ${ms}ms",
+        )
+        if (status !in 200..299) {
+            throw IllegalStateException(
+                "Telegram DC direct HTTP $status endpoint=$url " +
+                    "body=${bodyPreview(bytes)}",
+            )
+        }
+        return bytes
+    }
+
     /** Printable preview of an error body, for logs/UI. */
     private fun bodyPreview(bytes: ByteArray): String {
         if (bytes.isEmpty()) return "<empty>"
@@ -270,18 +318,30 @@ object TelegramManager {
         val fingerprint =
             "$apiId|${apiHash.hashCode()}|" +
                 settings.selectedOutboundId + "|" +
-                settings.scriptIds.joinToString(",")
+                settings.scriptIds.joinToString(",") + "|" +
+                settings.useGnetFor("telegram") + "|" +
+                TelegramCredentials.activeAccountId(context)
         if (module != null && fingerprint == startedWith &&
             _auth.value != TgAuth.IDLE && _auth.value != TgAuth.ERROR
         ) return
         startedWith = fingerprint
         _auth.value = TgAuth.STARTING
-        _status.value = "Starting Telegram over relay..."
+        _status.value = if (settings.useGnetFor("telegram")) {
+            "Starting Telegram over relay..."
+        } else {
+            "Starting Telegram directly..."
+        }
         _error.value = null
         scope.launch {
             runCatching {
                 val mod = ensurePython(context)
-                mod.callAttr("set_bridge", RelayBridge(settings))
+                mod.callAttr(
+                    "set_bridge",
+                    RelayBridge(
+                        settings,
+                        useGnet = settings.useGnetFor("telegram"),
+                    ),
+                )
                 val session = TelegramCredentials.loadSession(context)
                 val result = JSONObject(
                     mod.callAttr(
@@ -383,6 +443,82 @@ object TelegramManager {
 
     fun hasStoredSession(context: Context): Boolean =
         TelegramCredentials.loadSession(context).isNotBlank()
+
+    /** Switch the active Telegram account and reconnect with its
+     *  session/api pair. Stops the live client first. */
+    fun switchAccount(
+        context: Context,
+        accountId: String,
+        settings: GNetSettings,
+    ) {
+        appContext = context.applicationContext
+        scope.launch {
+            runCatching { module?.callAttr("stop") }
+            val state = UtilityAccounts.update(context) {
+                it.copy(activeTgId = accountId)
+            }
+            val account = state.activeTg ?: return@launch
+            startedWith = ""
+            _chats.value = emptyList()
+            _messages.value = emptyList()
+            _openChatId.value = null
+            _auth.value = TgAuth.IDLE
+            val apiId = account.apiId.toIntOrNull()
+                ?: TelegramCredentials.load(context).apiId
+                    .toIntOrNull() ?: 0
+            val apiHash = account.apiHash.ifBlank {
+                TelegramCredentials.load(context).apiHash
+            }
+            start(context, apiId, apiHash, settings)
+        }
+    }
+
+    /** Add an account (session may be blank for phone login) and
+     *  make it active. */
+    fun addAccount(
+        context: Context,
+        name: String,
+        session: String,
+        apiId: String,
+        apiHash: String,
+        phone: String,
+        settings: GNetSettings,
+    ) {
+        val account = TgAccount(
+            name = name.ifBlank { "Account" },
+            session = session.filterNot { it.isWhitespace() },
+            apiId = apiId, apiHash = apiHash, phone = phone,
+        )
+        UtilityAccounts.update(context) {
+            it.copy(
+                tgAccounts = it.tgAccounts + account,
+                activeTgId = account.id,
+            )
+        }
+        switchAccount(context, account.id, settings)
+    }
+
+    fun removeAccount(context: Context, accountId: String) {
+        scope.launch {
+            runCatching { module?.callAttr("stop") }
+            UtilityAccounts.update(context) { state ->
+                val rest = state.tgAccounts
+                    .filterNot { it.id == accountId }
+                state.copy(
+                    tgAccounts = rest,
+                    activeTgId = if (state.activeTgId == accountId) {
+                        rest.firstOrNull()?.id ?: ""
+                    } else state.activeTgId,
+                )
+            }
+            startedWith = ""
+            _chats.value = emptyList()
+            _messages.value = emptyList()
+            _openChatId.value = null
+            _auth.value = TgAuth.IDLE
+            _status.value = "Account removed"
+        }
+    }
 
     /** Pause/resume update polling with tab visibility (quota). */
     fun setPolling(active: Boolean) {
@@ -649,12 +785,54 @@ object TelegramCredentials {
             .apply()
     }
 
-    fun loadSession(context: Context): String =
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    fun activeAccountId(context: Context): String =
+        ensureMigrated(context).activeTg?.id ?: ""
+
+    /** Legacy single session/api pair becomes account #1 once. */
+    private fun ensureMigrated(
+        context: Context,
+    ): UtilityAccounts.State {
+        var state = UtilityAccounts.load(context)
+        if (state.tgAccounts.isNotEmpty()) return state
+        val legacy = context
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getString("session_enc", null)
             ?.let { decrypt(it) } ?: ""
+        val creds = load(context)
+        val account = TgAccount(
+            name = creds.phone.ifBlank { "Account 1" },
+            session = legacy,
+            apiId = creds.apiId,
+            apiHash = creds.apiHash,
+            phone = creds.phone,
+        )
+        state = state.copy(
+            tgAccounts = listOf(account),
+            activeTgId = account.id,
+        )
+        UtilityAccounts.save(context, state)
+        return state
+    }
+
+    fun accounts(context: Context): UtilityAccounts.State =
+        ensureMigrated(context)
+
+    fun loadSession(context: Context): String =
+        ensureMigrated(context).activeTg?.session ?: ""
 
     fun saveSession(context: Context, session: String) {
+        val state = ensureMigrated(context)
+        val active = state.activeTg ?: return
+        UtilityAccounts.save(
+            context,
+            state.copy(
+                tgAccounts = state.tgAccounts.map {
+                    if (it.id == active.id) it.copy(session = session)
+                    else it
+                },
+            ),
+        )
+        // Keep the legacy slot in sync for downgrade safety.
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(
                 "session_enc",
@@ -663,11 +841,7 @@ object TelegramCredentials {
             .apply()
     }
 
-    fun clearSession(context: Context) {
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .remove("session_enc")
-            .apply()
-    }
+    fun clearSession(context: Context) = saveSession(context, "")
 
     private fun secretKey(): SecretKey {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }

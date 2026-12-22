@@ -92,6 +92,14 @@ class SettingsStore(private val context: Context) {
         return result
     }
 
+    /** Zero the persisted lifetime traffic totals (VPN card reset). */
+    suspend fun resetTrafficTotals() {
+        context.dataStore.edit { prefs ->
+            prefs[totalBytesUpKey] = 0L
+            prefs[totalBytesDownKey] = 0L
+        }
+    }
+
     suspend fun importJson(raw: String): GNetSettings {
         val parsed = GNetSettings.fromJson(JSONObject(raw))
         save(parsed)

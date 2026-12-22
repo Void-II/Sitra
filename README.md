@@ -966,3 +966,28 @@ Honest caveats:
   are converted via `arrayBuffer()` in order; sends always use
   exact ArrayBuffers. Regression test added (52/52).
 - **Redeploy worker.js** (keep secrets + KV); Code.gs unchanged.
+
+## v0.12.0
+
+- **Utilities tab** replaces the Downloader/Telegram tabs:
+  Browser (inactive), Downloader, Telegram, Cloudflare (new),
+  GitHub (inactive), Email (inactive). Each utility has a persisted
+  "Use G-net" switch: on routes its calls through the relay
+  envelope + selected outbound, off connects directly from the app
+  (applied by Cloudflare and Telegram; Downloader behavior
+  unchanged, switch stored).
+- **Cloudflare manager** (API token, multi-account, tokens
+  KeyStore-encrypted): Workers list/create from scratch/upload
+  file/edit/deploy/delete; KV namespaces create + key
+  explore/get/put/delete; D1 create + tables + SQL console;
+  worker variables, secrets (write-only, names listed) and
+  KV/D1 bindings; domain/zone check. Single-file module Workers;
+  D1 explore is basic (tables + run SQL + rows).
+- **Telegram multi-account**: per-account session + api pair,
+  switch/add (session import or phone login)/remove; the legacy
+  single session migrates in as account #1.
+- Fixes: back button closes logs / utility page / returns to the
+  VPN home tab before exiting; Config download/upload/copy button
+  text centered; About version centered (and updated); lifetime
+  upload/download totals get a reset button on the VPN card.
+- App only; no backend redeploy needed for this version.

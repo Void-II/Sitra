@@ -23,6 +23,8 @@ import android.content.Intent
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -48,6 +50,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gnet.app.data.UtilityAccounts
 import com.gnet.app.telegram.TelegramCredentials
 import com.gnet.app.telegram.TelegramManager
 import com.gnet.app.telegram.TgAuth
@@ -246,7 +249,152 @@ fun TelegramScreen(vm: GNetViewModel) {
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        PageHeader("Telegram", "Chats through the G-net relay.")
+        PageHeader(
+            "Telegram",
+            if (settings.useGnetFor("telegram")) {
+                "Chats through the G-net relay."
+            } else {
+                "Chats direct from the app (Use G-net off)."
+            },
+        )
+        // Multi-account: switch/add/remove; each account keeps its
+        // own session + api pair, encrypted.
+        var tgAccounts by remember {
+            mutableStateOf(TelegramCredentials.accounts(context))
+        }
+        var accountMenu by remember { mutableStateOf(false) }
+        var showAddAccount by remember { mutableStateOf(false) }
+        RelayCard {
+            Row(
+                Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Account",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                    Text(
+                        tgAccounts.activeTg?.name
+                            ?.ifBlank { "Account" } ?: "Account",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.clickable {
+                            accountMenu = true
+                        },
+                    )
+                    DropdownMenu(
+                        expanded = accountMenu,
+                        onDismissRequest = { accountMenu = false },
+                    ) {
+                        tgAccounts.tgAccounts.forEach { account ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        account.name
+                                            .ifBlank { "Account" },
+                                        maxLines = 1,
+                                    )
+                                },
+                                leadingIcon = {
+                                    if (account.id ==
+                                        tgAccounts.activeTg?.id
+                                    ) {
+                                        SelectedMark()
+                                    } else {
+                                        Spacer(Modifier.size(18.dp))
+                                    }
+                                },
+                                onClick = {
+                                    accountMenu = false
+                                    TelegramManager.switchAccount(
+                                        context, account.id, settings,
+                                    )
+                                    tgAccounts =
+                                        UtilityAccounts.load(context)
+                                },
+                            )
+                        }
+                    }
+                }
+                TextButton(onClick = { showAddAccount = true }) {
+                    Text("Add")
+                }
+                if (tgAccounts.tgAccounts.size > 1) {
+                    TextButton(onClick = {
+                        tgAccounts.activeTg?.let {
+                            TelegramManager.removeAccount(
+                                context, it.id,
+                            )
+                        }
+                        tgAccounts = UtilityAccounts.load(context)
+                    }) { Text("Remove") }
+                }
+            }
+        }
+        if (showAddAccount) {
+            var newName by remember { mutableStateOf("") }
+            var newSession by remember { mutableStateOf("") }
+            AlertDialog(
+                onDismissRequest = { showAddAccount = false },
+                title = { Text("Add Telegram account") },
+                text = {
+                    Column(
+                        verticalArrangement =
+                            Arrangement.spacedBy(10.dp),
+                    ) {
+                        OutlinedTextField(
+                            newName, { newName = it },
+                            label = { Text("Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        OutlinedTextField(
+                            newSession, { newSession = it },
+                            label = {
+                                Text(
+                                    "Session string (optional; " +
+                                        "blank = phone login)",
+                                )
+                            },
+                            visualTransformation =
+                                PasswordVisualTransformation(),
+                            minLines = 2,
+                            maxLines = 4,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            showAddAccount = false
+                            TelegramManager.addAccount(
+                                context = context,
+                                name = newName.trim(),
+                                session = newSession,
+                                apiId = creds.apiId,
+                                apiHash = creds.apiHash,
+                                phone = "",
+                                settings = settings,
+                            )
+                            tgAccounts =
+                                UtilityAccounts.load(context)
+                        },
+                        shape = PillShape,
+                    ) { Text("Add") }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { showAddAccount = false },
+                    ) { Text("Cancel") }
+                },
+            )
+        }
         SmallChip(status)
         if (auth == TgAuth.READY) {
             Row(verticalAlignment = Alignment.CenterVertically) {

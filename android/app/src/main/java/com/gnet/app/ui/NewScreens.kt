@@ -302,12 +302,12 @@ fun AboutScreen(settings: GNetSettings) {
         PageHeader("About", "Version, setup and all related codes.")
         RelayCard {
             Column(
-                Modifier.padding(18.dp),
+                Modifier.fillMaxWidth().padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "G-net 0.11.9",
+                    "G-net 0.12.0",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -320,6 +320,9 @@ fun AboutScreen(settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    textAlign = androidx.compose.ui.text.style
+                        .TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
         }
@@ -342,7 +345,7 @@ fun AboutScreen(settings: GNetSettings) {
                     "under VPN, then Setup, then Deployments. Save " +
                     "and install the CA under Setup, then CA " +
                     "Certificate.\n\n" +
-                    "Codes below are as of this app version (0.11.10).",
+                    "Codes below are as of this app version (0.12.0).",
             )
         }
         SectionLabel("Related codes")

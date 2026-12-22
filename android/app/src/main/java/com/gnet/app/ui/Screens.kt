@@ -1568,17 +1568,38 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 onClick = { exportLauncher.launch("gnet-config.json") },
                 shape = PillShape,
                 modifier = Modifier.weight(1f),
-            ) { Text("Download JSON", maxLines = 1) }
+            ) {
+                Text(
+                    "Download JSON", maxLines = 1,
+                    textAlign = androidx.compose.ui.text.style
+                        .TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             OutlinedButton(
                 onClick = { showImport = true },
                 shape = PillShape,
                 modifier = Modifier.weight(1f),
-            ) { Text("Upload JSON", maxLines = 1) }
+            ) {
+                Text(
+                    "Upload JSON", maxLines = 1,
+                    textAlign = androidx.compose.ui.text.style
+                        .TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             OutlinedButton(
                 onClick = { clipboard.setText(AnnotatedString(vm.exportConfig())) },
                 shape = PillShape,
                 modifier = Modifier.weight(1f),
-            ) { Text("Copy JSON", maxLines = 1) }
+            ) {
+                Text(
+                    "Copy JSON", maxLines = 1,
+                    textAlign = androidx.compose.ui.text.style
+                        .TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
 
         SectionLabel("Reset")

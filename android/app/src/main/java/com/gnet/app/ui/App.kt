@@ -3,6 +3,7 @@ package com.gnet.app.ui
 import androidx.compose.animation.animateColorAsState
 import android.app.Activity
 import android.net.VpnService
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -51,6 +52,8 @@ import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.PowerSettingsNew
+import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.SwapHoriz
@@ -108,8 +111,7 @@ import kotlinx.coroutines.delay
 
 enum class Tab(val label: String, val icon: ImageVector) {
     VPN("VPN", Icons.Outlined.Shield),
-    DOWNLOADER("Downloader", Icons.Outlined.Download),
-    TELEGRAM("Telegram", Icons.Outlined.Send),
+    UTILITIES("Utilities", Icons.Outlined.Apps),
     SETTINGS("Settings", Icons.Outlined.Settings),
     ABOUT("About", Icons.Outlined.Info),
 }
@@ -149,6 +151,23 @@ fun GNetRoot(vm: GNetViewModel) {
     LaunchedEffect(Unit) { TrafficTotalsStore.init(context) }
 
     var showLogs by remember { mutableStateOf(false) }
+    var utilityPage by remember {
+        mutableStateOf(UtilityPage.LIST)
+    }
+    // Back: close logs, then utility sub-page, then go home (VPN)
+    // before ever exiting the app.
+    BackHandler(
+        enabled = showLogs || tab != Tab.VPN ||
+            utilityPage != UtilityPage.LIST,
+    ) {
+        when {
+            showLogs -> showLogs = false
+            tab == Tab.UTILITIES &&
+                utilityPage != UtilityPage.LIST ->
+                utilityPage = UtilityPage.LIST
+            else -> tab = Tab.VPN
+        }
+    }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -206,8 +225,9 @@ fun GNetRoot(vm: GNetViewModel) {
                     Tab.VPN -> VpnScreen(vm, settings, stats) {
                         tab = Tab.SETTINGS
                     }
-                    Tab.DOWNLOADER -> DownloaderScreen(settings)
-                    Tab.TELEGRAM -> TelegramScreen(vm)
+                    Tab.UTILITIES -> UtilitiesScreen(
+                        vm, utilityPage,
+                    ) { utilityPage = it }
                     Tab.SETTINGS -> SettingsScreen(vm, settings)
                     Tab.ABOUT -> AboutScreen(settings)
                 }
@@ -539,7 +559,10 @@ private fun VpnScreen(
                 androidx.compose.material3.HorizontalDivider(
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
-                Row(Modifier.padding(top = 16.dp)) {
+                Row(
+                    Modifier.padding(top = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     HeroTotalCell(
                         Icons.Outlined.Download, "Downloaded total",
                         formatBytes(lifetime.down), Modifier.weight(1f),
@@ -548,6 +571,17 @@ private fun VpnScreen(
                         Icons.Outlined.Upload, "Uploaded total",
                         formatBytes(lifetime.up), Modifier.weight(1f),
                     )
+                    androidx.compose.material3.IconButton(
+                        onClick = { TrafficTotalsStore.reset() },
+                    ) {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            contentDescription =
+                                "Reset traffic totals",
+                            tint = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }
