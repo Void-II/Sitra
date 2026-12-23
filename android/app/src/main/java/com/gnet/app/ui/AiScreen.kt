@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Stop
@@ -33,7 +34,9 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -42,6 +45,7 @@ import androidx.core.content.FileProvider
 import com.gnet.app.core.AiCatalog
 import com.gnet.app.core.AiHttp
 import com.gnet.app.core.CfAi
+import com.gnet.app.core.CfModelInfo
 import com.gnet.app.core.GroqAi
 import com.gnet.app.data.AiStore
 import com.gnet.app.data.LogStore
@@ -53,7 +57,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
 import java.time.LocalDate
+import java.util.Date
+import java.util.Locale
 
 private data class Attachment(val name: String, val mime: String, val bytes: ByteArray)
 
@@ -86,6 +93,30 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
     var imageModel by remember {
         mutableStateOf(AiStore.pref(context, "imageModel", "klein")) }
     var groqModels by remember { mutableStateOf(AiStore.groqModels(context).first) }
+    // Fetched Cloudflare catalog (cache; refreshed only on demand).
+    var cfModels by remember { mutableStateOf(AiStore.cfModels(context).first) }
+    var cfModelsAt by remember {
+        mutableLongStateOf(AiStore.cfModels(context).second) }
+    var cfModelsError by remember { mutableStateOf<String?>(null) }
+    var fetchingModels by remember { mutableStateOf(false) }
+    // AI settings (Settings tab; persisted via AiStore prefs).
+    var systemPrompt by remember { mutableStateOf(
+        AiStore.pref(context, "systemPrompt", AiCatalog.SYSTEM)) }
+    var temperature by remember { mutableFloatStateOf(
+        AiStore.pref(context, "temperature", "0.7").toFloatOrNull()
+            ?.coerceIn(0f, 2f) ?: 0.7f) }
+    var maxTokensText by remember {
+        mutableStateOf(AiStore.pref(context, "maxTokens", "0")) }
+    var historyLengthText by remember {
+        mutableStateOf(AiStore.pref(context, "historyLength", "24")) }
+    var ttsModel by remember {
+        mutableStateOf(AiStore.pref(context, "ttsModel", "")) }
+    var translateModel by remember {
+        mutableStateOf(AiStore.pref(context, "translateModel", "")) }
+    var agreedModels by remember { mutableStateOf(
+        AiStore.pref(context, "agreedModels", "")
+            .split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            .toSet()) }
     var busy by remember { mutableStateOf(false) }
     var busyLabel by remember { mutableStateOf("Generating…") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -119,7 +150,60 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
     fun http() = AiHttp(settings, settings.useGnetFor("ai"))
     fun cf(): CfAi {
         val a = account ?: error("No Cloudflare account.")
-        return CfAi(http(), a.token, a.accountId)
+        return CfAi(http(), a.token, a.accountId, agreedModels) { id ->
+            if (id !in agreedModels) {
+                agreedModels = agreedModels + id
+                AiStore.setPref(context, "agreedModels",
+                    agreedModels.joinToString(","))
+            }
+        }
+    }
+
+    // modelSel: legacy "cf:<key>", fetched "cfid:<full id>", "groq:<id>".
+    fun chatModelId(): String = when {
+        modelSel.startsWith("cfid:") -> modelSel.removePrefix("cfid:")
+        modelSel.startsWith("cf:") -> AiCatalog.chat
+            .firstOrNull { it.key == modelSel.removePrefix("cf:") }?.id
+            ?: AiCatalog.chat[0].id
+        modelSel.startsWith("groq:") -> modelSel.removePrefix("groq:")
+        else -> AiCatalog.chat[0].id
+    }
+    fun chatModelLabel(): String = when {
+        modelSel.startsWith("groq:") ->
+            shortModelName(modelSel.removePrefix("groq:"))
+        modelSel.startsWith("cf:") -> AiCatalog.chat
+            .firstOrNull { it.key == modelSel.removePrefix("cf:") }?.label
+            ?: AiCatalog.chat[0].label
+        else -> cfModels.firstOrNull { it.id == chatModelId() }?.name
+            ?.takeIf { it.isNotBlank() } ?: shortModelName(chatModelId())
+    }
+    // vision / imageModel / stt prefs: legacy key or full model id.
+    fun visionModelId(): String = AiCatalog.vision
+        .firstOrNull { it.key == vision }?.id
+        ?: vision.removePrefix("cfid:").removePrefix("cf:")
+    fun imageModelId(): String = AiCatalog.image
+        .firstOrNull { it.key == imageModel }?.id
+        ?: imageModel.removePrefix("cfid:").removePrefix("cf:")
+    fun sttModelId(): String = when (stt) {
+        "nova" -> AiCatalog.NOVA
+        "whisper" -> AiCatalog.WHISPER
+        else -> stt.removePrefix("cfid:").removePrefix("cf:")
+    }
+    fun fetchedByTask(vararg keywords: String): List<CfModelInfo> =
+        cfModels.filter { m ->
+            keywords.any { k -> m.task.contains(k, ignoreCase = true) }
+        }.sortedBy { it.name.lowercase() }
+    fun labelForId(id: String): String =
+        cfModels.firstOrNull { it.id == id }?.let { cfModelLabel(it) }
+            ?: shortModelName(id)
+    fun visionLabel(): String = AiCatalog.vision
+        .firstOrNull { it.key == vision }?.label ?: labelForId(visionModelId())
+    fun imageLabel(): String = AiCatalog.image
+        .firstOrNull { it.key == imageModel }?.label
+        ?: labelForId(imageModelId())
+    fun sttLabel(): String = when (stt) {
+        "whisper" -> "Whisper"; "nova" -> "Nova-3"
+        else -> labelForId(sttModelId())
     }
     fun warnCheck(crossed: List<Int>) {
         crossed.maxOrNull()?.let {
@@ -133,6 +217,33 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
         runCatching { player?.stop() }; playing = false
     }
     LaunchedEffect(stopToken) { if (stopToken > 0) stopAll() }
+    // First AI open with an empty cache: fetch the CF catalog once.
+    // Afterwards only the Settings "Refresh models" button refetches.
+    LaunchedEffect(Unit) {
+        if (cfModels.isEmpty() && usable) {
+            fetchingModels = true
+            try {
+                val models = cf().models()
+                if (models.isNotEmpty()) {
+                    cfModels = models
+                    cfModelsAt = System.currentTimeMillis()
+                    AiStore.saveCfModels(context, models)
+                    cfModelsError = null
+                } else {
+                    cfModelsError = "Cloudflare returned no models; " +
+                        "using the built-in catalog."
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                LogStore.log("ai", "CF model fetch failed: ${e.message}")
+                cfModelsError = "Could not fetch Cloudflare models " +
+                    "(${e.message}); using the built-in catalog."
+            } finally {
+                fetchingModels = false
+            }
+        }
+    }
     LaunchedEffect(messages.size, busy) {
         val n = messages.size + if (busy) 1 else 0
         if (n > 0 && tab == "Chat") listState.animateScrollToItem(n - 1)
@@ -182,22 +293,26 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
     }
 
     suspend fun chatReply(history: List<AiStore.Msg>): String {
-        val msgs = listOf("system" to AiCatalog.SYSTEM) +
-            history.takeLast(24).map { it.role to it.content }
+        val historyLength = historyLengthText.toIntOrNull()
+            ?.coerceIn(1, 200) ?: 24
+        val maxTokens = maxTokensText.toIntOrNull()?.takeIf { it > 0 }
+        val msgs = listOf("system" to
+            systemPrompt.ifBlank { AiCatalog.SYSTEM }) +
+            history.takeLast(historyLength).map { it.role to it.content }
         return if (modelSel.startsWith("groq:")) {
             val id = modelSel.removePrefix("groq:")
             val out = GroqAi(http(), accounts.groqKeys, accounts.groqPinned,
-                AiStore.nextRr(context)).chat(id, msgs)
+                AiStore.nextRr(context))
+                .chat(id, msgs, temperature.toDouble(), maxTokens)
             AiStore.recordGroq(context, out.keyIndex,
                 out.usage?.optLong("prompt_tokens") ?: 0,
                 out.usage?.optLong("completion_tokens") ?: 0, false, out.rate)
             out.text
         } else {
-            val key = modelSel.removePrefix("cf:")
-            val model = AiCatalog.chat.firstOrNull { it.key == key }
-                ?: AiCatalog.chat[0]
-            val (text, neurons) = cf().chat(model.id, msgs)
-            warnCheck(AiStore.recordCf(context, model.id, neurons))
+            val modelId = chatModelId()
+            val (text, neurons) = cf().chat(modelId, msgs,
+                temperature.toDouble(), maxTokens)
+            warnCheck(AiStore.recordCf(context, modelId, neurons))
             text
         }
     }
@@ -220,9 +335,11 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                 att != null && att.mime.startsWith("image/") -> {
                     if (!usable) error("Vision needs a Cloudflare account.")
                     val q = text.ifBlank { "What's in this image?" }
-                    val modelId = AiCatalog.vision
-                        .firstOrNull { it.key == vision }?.id ?: AiCatalog.vision[0].id
-                    val (ans, neurons) = cf().vision(vision, att.bytes, att.mime, q)
+                    val modelId = visionModelId()
+                    // Full id or legacy key; moondream falls back to
+                    // the llama vision model inside CfAi.
+                    val (ans, neurons) = cf().vision(
+                        vision.removePrefix("cfid:"), att.bytes, att.mime, q)
                     warnCheck(AiStore.recordCf(context, modelId, neurons))
                     ans
                 }
@@ -280,8 +397,9 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
         if (!usable) { error = "Voice needs a Cloudflare account."; return }
         run("Transcribing…") {
             val bytes = withContext(Dispatchers.IO) { file.readBytes() }
-            val model = if (stt == "nova") AiCatalog.NOVA else AiCatalog.WHISPER
-            val (transcript, neurons) = cf().transcribe(stt, bytes, "audio/mp4")
+            val model = sttModelId()
+            val (transcript, neurons) = cf().transcribe(
+                stt.removePrefix("cfid:"), bytes, "audio/mp4")
             warnCheck(AiStore.recordCf(context, model, neurons))
             val reply = chatReply(messages + AiStore.Msg("user", transcript))
             appendHistory(transcript, reply)
@@ -378,7 +496,8 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
 
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("Chat", "Image", "Voice", "Translate", "Usage", "Keys")
+            listOf("Chat", "Image", "Voice", "Translate", "Usage", "Keys",
+                    "Settings")
                 .forEach { t ->
                     FilterChip(selected = tab == t, onClick = { tab = t },
                         label = { Text(t) }, shape = PillShape)
@@ -419,45 +538,39 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
 
         when (tab) {
             "Chat" -> {
-                // Model picker: CF models + Groq models tagged.
-                Row(Modifier.fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    AiCatalog.chat.forEach { m ->
-                        FilterChip(selected = modelSel == "cf:${m.key}",
-                            onClick = {
-                                modelSel = "cf:${m.key}"
-                                AiStore.setPref(context, "model", modelSel)
-                            },
-                            label = { Text(m.label + " [CF]", maxLines = 1) },
-                            shape = PillShape)
-                    }
-                    groqModels.forEach { (id, _) ->
-                        FilterChip(selected = modelSel == "groq:$id",
-                            onClick = {
-                                modelSel = "groq:$id"
-                                AiStore.setPref(context, "model", modelSel)
-                            },
-                            label = { Text("$id [Groq]", maxLines = 1) },
-                            shape = PillShape)
-                    }
-                    InfoButton("Model",
-                        "Cloudflare models share 10,000 free Neurons/day. " +
-                            "Groq models use your keys (Keys tab).")
-                }
-                Row(Modifier.fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Text("Vision:", style = MaterialTheme.typography.labelLarge)
-                    AiCatalog.vision.forEach { m ->
-                        FilterChip(selected = vision == m.key,
-                            onClick = {
-                                vision = m.key
-                                AiStore.setPref(context, "vision", vision)
-                            },
-                            label = { Text(m.label) }, shape = PillShape)
+                // Short model tag only; model selection lives in
+                // the Settings tab. Tap opens it.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(shape = PillShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp,
+                            MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.clickable { tab = "Settings" }) {
+                        Row(Modifier.padding(horizontal = 10.dp,
+                                vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement =
+                                Arrangement.spacedBy(7.dp)) {
+                            Icon(Icons.Outlined.Settings,
+                                "AI settings", Modifier.size(15.dp),
+                                tint = MaterialTheme.colorScheme
+                                    .onSurfaceVariant)
+                            Text(shortModelName(chatModelId()),
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.widthIn(max = 220.dp))
+                            Surface(shape = PillShape,
+                                color = MaterialTheme.colorScheme.onSurface) {
+                                Text(if (modelSel.startsWith("groq:"))
+                                        "Groq" else "CF",
+                                    style = MaterialTheme.typography
+                                        .labelSmall,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    modifier = Modifier.padding(
+                                        horizontal = 6.dp, vertical = 2.dp))
+                            }
+                        }
                     }
                 }
                 LazyColumn(state = listState,
@@ -519,9 +632,12 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                                                 } else run("Speaking…") {
                                                     val (bytes, neurons) = cf()
                                                         .tts(message.content
-                                                            .take(1500), "en")
+                                                            .take(1500), "en",
+                                                            ttsModel.ifBlank { null })
                                                     warnCheck(AiStore.recordCf(
-                                                        context, AiCatalog.TTS_EN,
+                                                        context,
+                                                        ttsModel.ifBlank {
+                                                            AiCatalog.TTS_EN },
                                                         neurons))
                                                     playFile(AiStore.cacheFile(
                                                         context, "ai-tts.mp3",
@@ -594,17 +710,7 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
             "Image" -> {
                 Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        AiCatalog.image.forEach { m ->
-                            FilterChip(selected = imageModel == m.key,
-                                onClick = {
-                                    imageModel = m.key
-                                    AiStore.setPref(context, "imageModel", m.key)
-                                },
-                                label = { Text(m.label) }, shape = PillShape)
-                        }
-                    }
+                    ModelTag(imageLabel()) { tab = "Settings" }
                     Text("Style", style = MaterialTheme.typography.labelLarge)
                     Row(Modifier.horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -624,15 +730,14 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                         modifier = Modifier.fillMaxWidth())
                     Button(enabled = !busy && imagePrompt.isNotBlank() && usable,
                         shape = PillShape, onClick = {
-                            val m = AiCatalog.image
-                                .firstOrNull { it.key == imageModel }
-                                ?: AiCatalog.image[0]
+                            val modelId = imageModelId()
                             val suffix = AiCatalog.styles
                                 .firstOrNull { it.first == style }?.second ?: ""
                             run("Drawing…") {
-                                val (bytes, neurons) = cf().image(m.id,
+                                val (bytes, neurons) = cf().image(modelId,
                                     (imagePrompt.trim() + suffix).take(2000))
-                                warnCheck(AiStore.recordCf(context, m.id, neurons))
+                                warnCheck(AiStore.recordCf(
+                                    context, modelId, neurons))
                                 imageBytes = bytes
                             }
                         }) { Text("Generate") }
@@ -688,17 +793,7 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                     verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("Transcription engine",
                         style = MaterialTheme.typography.labelLarge)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("whisper" to "Whisper", "nova" to "Nova-3")
-                            .forEach { (key, label) ->
-                                FilterChip(selected = stt == key,
-                                    onClick = {
-                                        stt = key
-                                        AiStore.setPref(context, "stt", key)
-                                    },
-                                    label = { Text(label) }, shape = PillShape)
-                            }
-                    }
+                    ModelTag(sttLabel()) { tab = "Settings" }
                     Text("Record in the Chat tab with the mic button; the " +
                         "transcript is answered there.",
                         style = MaterialTheme.typography.bodyMedium,
@@ -723,11 +818,15 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                         Button(enabled = !busy && sayText.isNotBlank() && usable,
                             shape = PillShape, onClick = {
                                 run("Speaking…") {
-                                    val (bytes, neurons) = cf()
-                                        .tts(sayText.trim(), sayLang)
+                                    val (bytes, neurons) = cf().tts(
+                                        sayText.trim(), sayLang,
+                                        ttsModel.ifBlank { null })
                                     warnCheck(AiStore.recordCf(context,
-                                        if (sayLang == "es") AiCatalog.TTS_ES
-                                        else AiCatalog.TTS_EN, neurons))
+                                        ttsModel.ifBlank {
+                                            if (sayLang == "es")
+                                                AiCatalog.TTS_ES
+                                            else AiCatalog.TTS_EN
+                                        }, neurons))
                                     playFile(AiStore.cacheFile(context,
                                         "ai-tts.mp3", bytes))
                                 }
@@ -790,10 +889,12 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                                 val source = if (isFa) "fa" else "en"
                                 val target = if (trTarget == "auto")
                                     if (isFa) "en" else "fa" else trTarget
-                                val (out, neurons) = cf()
-                                    .translate(trText.trim(), source, target)
+                                val (out, neurons) = cf().translate(
+                                    trText.trim(), source, target,
+                                    translateModel.ifBlank { null })
                                 warnCheck(AiStore.recordCf(context,
-                                    AiCatalog.TRANSLATE, neurons))
+                                    translateModel.ifBlank {
+                                        AiCatalog.TRANSLATE }, neurons))
                                 trResult = out
                             }
                         }) { Text("Translate") }
@@ -915,7 +1016,7 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                     Text("Groq API keys (encrypted on device, shown masked)",
                         style = MaterialTheme.typography.labelLarge)
                     if (accounts.groqKeys.isEmpty()) {
-                        Text("No keys yet. Add one to use Groq models in Chat.",
+                        Text("No keys yet. Add one to use Groq models (Settings tab).",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -976,7 +1077,7 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                                     AiStore.saveGroqModels(context, models)
                                     groqModels = models
                                     notice = "${models.size} Groq chat models " +
-                                        "now in the Chat picker."
+                                        "now in the Settings picker."
                                 }
                             }) {
                             Icon(Icons.Outlined.Refresh, null,
@@ -995,7 +1096,461 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                     }
                 }
             }
+
+            "Settings" -> {
+                val fetchedChat = fetchedByTask("Text Generation")
+                val fetchedVision = fetchedByTask("Image-to-Text")
+                val fetchedImage = fetchedByTask("Text-to-Image")
+                val fetchedStt = fetchedByTask(
+                    "Automatic Speech Recognition", "Speech Recognition")
+                val fetchedTts = fetchedByTask("Text-to-Speech")
+                val fetchedTranslate = fetchedByTask("Translation")
+                // Legacy selections map onto their fetched equivalent
+                // so the picker shows the check mark on the same model.
+                val chatSelValue = if (modelSel.startsWith("cf:") &&
+                    fetchedChat.any { it.id == chatModelId() })
+                    "cfid:${chatModelId()}" else modelSel
+                val visionSelValue = if (fetchedVision.any {
+                        it.id == visionModelId() }) visionModelId()
+                    else vision.removePrefix("cfid:")
+                val imageSelValue = if (fetchedImage.any {
+                        it.id == imageModelId() }) imageModelId()
+                    else imageModel.removePrefix("cfid:")
+                val sttSelValue = if (fetchedStt.any {
+                        it.id == sttModelId() }) sttModelId()
+                    else stt.removePrefix("cfid:")
+
+                Column(Modifier.weight(1f)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    SettingsCard("Models") {
+                        Row(verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement =
+                                Arrangement.spacedBy(10.dp)) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    if (cfModels.isNotEmpty())
+                                        "${cfModels.size} Cloudflare models" +
+                                            if (cfModelsAt > 0) " · fetched " +
+                                                SimpleDateFormat(
+                                                    "yyyy-MM-dd HH:mm",
+                                                    Locale.US)
+                                                    .format(Date(cfModelsAt))
+                                            else ""
+                                    else "Built-in catalog",
+                                    style = MaterialTheme.typography
+                                        .bodyMedium)
+                                if (agreedModels.isNotEmpty()) {
+                                    Text("License agreed for " +
+                                        "${agreedModels.size} model(s)",
+                                        style = MaterialTheme.typography
+                                            .bodySmall,
+                                        color = MaterialTheme.colorScheme
+                                            .onSurfaceVariant)
+                                }
+                            }
+                            if (fetchingModels) {
+                                CircularProgressIndicator(
+                                    Modifier.size(16.dp), strokeWidth = 2.dp)
+                            }
+                            OutlinedButton(
+                                enabled = !busy && !fetchingModels && usable,
+                                shape = PillShape,
+                                onClick = {
+                                    run("Refreshing models…") {
+                                        fetchingModels = true
+                                        try {
+                                            val models = cf().models()
+                                            if (models.isEmpty()) {
+                                                error("Cloudflare returned " +
+                                                    "no models.")
+                                            }
+                                            cfModels = models
+                                            cfModelsAt =
+                                                System.currentTimeMillis()
+                                            AiStore.saveCfModels(
+                                                context, models)
+                                            cfModelsError = null
+                                            notice = "${models.size} " +
+                                                "Cloudflare models loaded."
+                                        } catch (e: CancellationException) {
+                                            throw e
+                                        } catch (e: Exception) {
+                                            cfModelsError =
+                                                "Could not fetch " +
+                                                    "Cloudflare models " +
+                                                    "(${e.message}); using " +
+                                                    if (cfModels.isNotEmpty())
+                                                        "the cached list."
+                                                    else "the built-in catalog."
+                                            throw e
+                                        } finally {
+                                            fetchingModels = false
+                                        }
+                                    }
+                                }) {
+                                Icon(Icons.Outlined.Refresh, null,
+                                    Modifier.size(16.dp))
+                                Text(" Refresh models")
+                            }
+                        }
+                        if (!usable) {
+                            Text("Add a Cloudflare account to fetch the " +
+                                "live model catalog.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant)
+                        }
+                        cfModelsError?.let { msg ->
+                            Text(msg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error)
+                        }
+
+                        ModelPicker(
+                            icon = Icons.Outlined.SmartToy,
+                            label = "Chat model",
+                            selectedValue = chatSelValue,
+                            selectedLabel = chatModelLabel() +
+                                if (modelSel.startsWith("groq:"))
+                                    " [Groq]" else " [CF]",
+                            options = buildList {
+                                if (fetchedChat.isNotEmpty()) {
+                                    fetchedChat.forEach { m ->
+                                        add(Triple("cfid:${m.id}",
+                                            cfModelLabel(m) + " [CF]",
+                                            m.description))
+                                    }
+                                } else {
+                                    AiCatalog.chat.forEach { m ->
+                                        add(Triple("cf:${m.key}",
+                                            m.label + " [CF]", m.detail))
+                                    }
+                                }
+                                groqModels.forEach { (id, ctx) ->
+                                    add(Triple("groq:$id", "$id [Groq]",
+                                        if (ctx > 0)
+                                            "${ctx / 1024}k context"
+                                        else ""))
+                                }
+                            },
+                        ) { value ->
+                            modelSel = value
+                            AiStore.setPref(context, "model", value)
+                        }
+                        if (groqModels.isEmpty()) {
+                            Text("Groq models appear here after adding " +
+                                "keys and refreshing them (Keys tab).",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant)
+                        }
+
+                        ModelPicker(
+                            icon = Icons.Outlined.Visibility,
+                            label = "Vision model",
+                            selectedValue = visionSelValue,
+                            selectedLabel = visionLabel(),
+                            options = if (fetchedVision.isNotEmpty())
+                                fetchedVision.map { m ->
+                                    Triple(m.id, cfModelLabel(m),
+                                        m.description)
+                                }
+                            else AiCatalog.vision.map { m ->
+                                Triple(m.key, m.label, m.detail)
+                            },
+                        ) { value ->
+                            vision = value
+                            AiStore.setPref(context, "vision", value)
+                        }
+
+                        ModelPicker(
+                            icon = Icons.Outlined.Photo,
+                            label = "Image model",
+                            selectedValue = imageSelValue,
+                            selectedLabel = imageLabel(),
+                            options = if (fetchedImage.isNotEmpty())
+                                fetchedImage.map { m ->
+                                    Triple(m.id, cfModelLabel(m),
+                                        m.description)
+                                }
+                            else AiCatalog.image.map { m ->
+                                Triple(m.key, m.label, m.detail)
+                            },
+                        ) { value ->
+                            imageModel = value
+                            AiStore.setPref(context, "imageModel", value)
+                        }
+                        Text("Image style (default)",
+                            style = MaterialTheme.typography.labelLarge)
+                        Row(Modifier.horizontalScroll(
+                                rememberScrollState()),
+                            horizontalArrangement =
+                                Arrangement.spacedBy(8.dp)) {
+                            AiCatalog.styles.forEach { (key, _) ->
+                                FilterChip(selected = style == key,
+                                    onClick = {
+                                        style = key
+                                        AiStore.setPref(
+                                            context, "style", key)
+                                    },
+                                    label = { Text(key.replaceFirstChar {
+                                        it.uppercase() }) },
+                                    shape = PillShape)
+                            }
+                        }
+
+                        ModelPicker(
+                            icon = Icons.Outlined.Mic,
+                            label = "Speech to text",
+                            selectedValue = sttSelValue,
+                            selectedLabel = sttLabel(),
+                            options = if (fetchedStt.isNotEmpty())
+                                fetchedStt.map { m ->
+                                    Triple(m.id, cfModelLabel(m),
+                                        m.description)
+                                }
+                            else listOf(
+                                Triple("whisper", "Whisper", ""),
+                                Triple("nova", "Nova-3", "")),
+                        ) { value ->
+                            stt = value
+                            AiStore.setPref(context, "stt", value)
+                        }
+
+                        ModelPicker(
+                            icon = Icons.Outlined.VolumeUp,
+                            label = "Text to speech",
+                            selectedValue = ttsModel,
+                            selectedLabel = if (ttsModel.isBlank())
+                                "Auto (by language)"
+                            else labelForId(ttsModel),
+                            options = buildList {
+                                add(Triple("", "Auto (by language)",
+                                    "Aura-2 English / Spanish"))
+                                if (fetchedTts.isNotEmpty()) {
+                                    fetchedTts.forEach { m ->
+                                        add(Triple(m.id, cfModelLabel(m),
+                                            m.description))
+                                    }
+                                } else {
+                                    add(Triple(AiCatalog.TTS_EN,
+                                        "Aura-2 English", ""))
+                                    add(Triple(AiCatalog.TTS_ES,
+                                        "Aura-2 Spanish", ""))
+                                }
+                            },
+                        ) { value ->
+                            ttsModel = value
+                            AiStore.setPref(context, "ttsModel", value)
+                        }
+
+                        ModelPicker(
+                            icon = Icons.Outlined.Language,
+                            label = "Translation model",
+                            selectedValue = translateModel,
+                            selectedLabel = if (translateModel.isBlank())
+                                "Auto (m2m100)"
+                            else labelForId(translateModel),
+                            options = buildList {
+                                add(Triple("", "Auto (m2m100)", ""))
+                                if (fetchedTranslate.isNotEmpty()) {
+                                    fetchedTranslate.forEach { m ->
+                                        add(Triple(m.id, cfModelLabel(m),
+                                            m.description))
+                                    }
+                                } else {
+                                    add(Triple(AiCatalog.TRANSLATE,
+                                        "m2m100 1.2B", ""))
+                                }
+                            },
+                        ) { value ->
+                            translateModel = value
+                            AiStore.setPref(
+                                context, "translateModel", value)
+                        }
+                    }
+
+                    SettingsCard("Chat generation") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("System prompt",
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.weight(1f))
+                            TextButton(onClick = {
+                                systemPrompt = AiCatalog.SYSTEM
+                                AiStore.setPref(context, "systemPrompt",
+                                    AiCatalog.SYSTEM)
+                            }) { Text("Reset") }
+                        }
+                        OutlinedTextField(value = systemPrompt,
+                            onValueChange = {
+                                systemPrompt = it
+                                AiStore.setPref(
+                                    context, "systemPrompt", it)
+                            },
+                            minLines = 3, maxLines = 8,
+                            modifier = Modifier.fillMaxWidth())
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Temperature",
+                                style = MaterialTheme.typography.labelLarge,
+                                modifier = Modifier.weight(1f))
+                            Text(String.format(Locale.US, "%.1f",
+                                    temperature),
+                                style = MaterialTheme.typography.bodyMedium)
+                        }
+                        Slider(value = temperature,
+                            onValueChange = {
+                                temperature = it
+                                AiStore.setPref(context, "temperature",
+                                    String.format(Locale.US, "%.1f", it))
+                            },
+                            valueRange = 0f..2f, steps = 19)
+                        Row(horizontalArrangement =
+                                Arrangement.spacedBy(10.dp)) {
+                            OutlinedTextField(value = maxTokensText,
+                                onValueChange = { v ->
+                                    maxTokensText =
+                                        v.filter { it.isDigit() }
+                                            .take(7)
+                                    AiStore.setPref(context, "maxTokens",
+                                        maxTokensText)
+                                },
+                                label = { Text("Max tokens") },
+                                supportingText = { Text("0 = auto") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f))
+                            OutlinedTextField(value = historyLengthText,
+                                onValueChange = { v ->
+                                    historyLengthText =
+                                        v.filter { it.isDigit() }
+                                            .take(3)
+                                    AiStore.setPref(context,
+                                        "historyLength", historyLengthText)
+                                },
+                                label = { Text("History length") },
+                                supportingText = {
+                                    Text("Messages sent, default 24") },
+                                singleLine = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Number),
+                                modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
         }
         Spacer(Modifier.height(4.dp))
+    }
+}
+
+
+/** Short display name for a model id: last path segment with common
+ *  suffixes trimmed ("@cf/meta/llama-3.3-70b-instruct-fp8-fast"
+ *  becomes "llama-3.3-70b"). */
+private fun shortModelName(id: String): String {
+    var name = id.removePrefix("@cf/").substringAfterLast('/')
+    val suffixes = listOf("-instruct-fp8-fast", "-instruct-fast",
+        "-instruct", "-fp8-fast", "-chat", "-it", "-fast", "-turbo")
+    var changed = true
+    while (changed) {
+        changed = false
+        for (suffix in suffixes) {
+            if (name.endsWith(suffix) && name.length > suffix.length) {
+                name = name.dropLast(suffix.length); changed = true
+            }
+        }
+    }
+    return name.ifBlank { id }
+}
+
+private fun cfModelLabel(model: CfModelInfo): String =
+    model.name.takeIf { it.isNotBlank() && it != model.id }
+        ?: shortModelName(model.id)
+
+/** Short model tag (tap opens AI Settings). */
+@Composable
+private fun ModelTag(label: String, onClick: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Surface(shape = PillShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp,
+                MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.clickable { onClick() }) {
+            Row(Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                Icon(Icons.Outlined.Settings, "AI settings",
+                    Modifier.size(15.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(label,
+                    style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 260.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(title: String,
+                         content: @Composable ColumnScope.() -> Unit) {
+    RelayCard {
+        Column(Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Medium)
+            content()
+        }
+    }
+}
+
+/** Model selector: SelectorField + dropdown of (value, label,
+ *  description) options, check mark on the current selection. */
+@Composable
+private fun ModelPicker(
+    icon: ImageVector,
+    label: String,
+    selectedValue: String,
+    selectedLabel: String,
+    options: List<Triple<String, String, String>>,
+    onSelect: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    Box(Modifier.fillMaxWidth()) {
+        SelectorField(icon, label, selectedLabel, { expanded = true })
+        DropdownMenu(expanded = expanded,
+            onDismissRequest = { expanded = false },
+            modifier = Modifier.heightIn(max = 380.dp)
+                .widthIn(min = 300.dp, max = 440.dp)) {
+            options.forEach { (value, optionLabel, description) ->
+                DropdownMenuItem(
+                    text = {
+                        Column {
+                            Text(optionLabel, maxLines = 1,
+                                overflow = TextOverflow.Ellipsis)
+                            if (description.isNotBlank()) {
+                                Text(description, maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    style = MaterialTheme.typography
+                                        .bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant)
+                            }
+                        }
+                    },
+                    leadingIcon = {
+                        if (value == selectedValue) {
+                            Icon(Icons.Outlined.Check, "Selected",
+                                Modifier.size(18.dp))
+                        } else {
+                            Spacer(Modifier.size(18.dp))
+                        }
+                    },
+                    onClick = { expanded = false; onSelect(value) },
+                )
+            }
+        }
     }
 }

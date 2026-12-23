@@ -5,6 +5,7 @@ import android.content.Context
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.gnet.app.core.CfModelInfo
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -57,6 +58,29 @@ object AiStore {
             m.optString("id") to m.optInt("ctx")
         } to o.optLong("at")
     }.getOrDefault(emptyList<Pair<String, Int>>() to 0L)
+
+    // Cloudflare model catalog cache: [{id,name,task,description}]
+    // + fetchedAt epoch ms (0 if never fetched).
+    fun cfModels(c: Context): Pair<List<CfModelInfo>, Long> = runCatching {
+        val o = JSONObject(prefs(c).getString("cfModels", "{}"))
+        val arr = o.optJSONArray("models") ?: JSONArray()
+        List(arr.length()) { i ->
+            val m = arr.getJSONObject(i)
+            CfModelInfo(m.optString("id"), m.optString("name"),
+                m.optString("task"), m.optString("description"))
+        }.filter { it.id.isNotBlank() } to o.optLong("at")
+    }.getOrDefault(emptyList<CfModelInfo>() to 0L)
+
+    fun saveCfModels(c: Context, models: List<CfModelInfo>) {
+        val arr = JSONArray()
+        models.forEach { m ->
+            arr.put(JSONObject().put("id", m.id).put("name", m.name)
+                .put("task", m.task).put("description", m.description))
+        }
+        prefs(c).edit().putString("cfModels",
+            JSONObject().put("at", System.currentTimeMillis())
+                .put("models", arr).toString()).apply()
+    }
 
     fun saveGroqModels(c: Context, models: List<Pair<String, Int>>) {
         val arr = JSONArray()
