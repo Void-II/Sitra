@@ -54,6 +54,7 @@ import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material.icons.outlined.Gif
 import androidx.compose.material.icons.outlined.Group
@@ -162,6 +163,7 @@ fun TelegramScreen(vm: GNetViewModel) {
     val profileOpen by TelegramManager.profileOpen.collectAsState()
     val notice by TelegramManager.notice.collectAsState()
     val ghostMode by TelegramManager.ghostMode.collectAsState()
+    val loadingChats by TelegramManager.loadingChats.collectAsState()
     val viewer by TelegramManager.viewer.collectAsState()
     val openUrl by TelegramManager.openUrl.collectAsState()
     LaunchedEffect(notice) {
@@ -345,8 +347,19 @@ fun TelegramScreen(vm: GNetViewModel) {
                 LastFetchTag()
                 IconButton(
                     onClick = { TelegramManager.loadChats() },
+                    enabled = !loadingChats,
                 ) {
-                    Icon(Icons.Outlined.Refresh, "Refresh chats")
+                    if (loadingChats) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    } else {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            "Refresh chats",
+                        )
+                    }
                 }
             }
         }
@@ -357,6 +370,8 @@ fun TelegramScreen(vm: GNetViewModel) {
         }
         var accountMenu by remember { mutableStateOf(false) }
         var showAddAccount by remember { mutableStateOf(false) }
+        var editMenu by remember { mutableStateOf(false) }
+        var showRename by remember { mutableStateOf(false) }
         RelayCard {
           Column(
             Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
@@ -429,44 +444,121 @@ fun TelegramScreen(vm: GNetViewModel) {
                     }) { Text("Remove") }
                 }
             }
-            // Export session + Log out live in the account box,
-            // next to Add account, not down by the chat list.
-            if (auth == TgAuth.READY || hasSession) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+            // Edit menu: rename / export session / log out.
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.weight(1f)) {
                     OutlinedButton(
-                        onClick = { confirmExport = true },
+                        onClick = { editMenu = true },
                         shape = PillShape,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            "Export session", maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
+                        Icon(
+                            Icons.Outlined.Edit, null,
+                            modifier = Modifier.size(18.dp),
                         )
+                        Spacer(Modifier.size(8.dp))
+                        Text("Edit", maxLines = 1)
                     }
-                    InfoButton(
-                        "Export session",
-                        "Exports the current Telethon session " +
-                            "string so you can log in elsewhere " +
-                            "without a code. It gives full access " +
-                            "to your Telegram account: treat it " +
-                            "like a password and never share it.",
-                    )
-                    if (auth == TgAuth.READY) {
-                        OutlinedButton(
-                            onClick = { TelegramManager.logOut() },
-                            shape = PillShape,
-                            modifier = Modifier.weight(1f),
-                        ) {
-                            Text(
-                                "Log out", maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
+                    DropdownMenu(
+                        expanded = editMenu,
+                        onDismissRequest = { editMenu = false },
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text("Rename account") },
+                            onClick = {
+                                editMenu = false
+                                showRename = true
+                            },
+                        )
+                        if (auth == TgAuth.READY || hasSession) {
+                            DropdownMenuItem(
+                                text = { Text("Export session") },
+                                onClick = {
+                                    editMenu = false
+                                    confirmExport = true
+                                },
+                            )
+                        }
+                        if (auth == TgAuth.READY || hasSession) {
+                            DropdownMenuItem(
+                                text = { Text("Log out") },
+                                onClick = {
+                                    editMenu = false
+                                    TelegramManager.logOut()
+                                },
                             )
                         }
                     }
                 }
+                InfoButton(
+                    "Export session",
+                    "Exports the current Telethon session " +
+                        "string so you can log in elsewhere " +
+                        "without a code. It gives full access " +
+                        "to your Telegram account: treat it " +
+                        "like a password and never share it. " +
+                        "Log out also deletes this account's " +
+                        "cached chats and media on this phone.",
+                )
+            }
+            if (showRename) {
+                var newName by remember {
+                    mutableStateOf(
+                        tgAccounts.activeTg?.name ?: "",
+                    )
+                }
+                AlertDialog(
+                    onDismissRequest = { showRename = false },
+                    title = { Text("Rename account") },
+                    text = {
+                        OutlinedTextField(
+                            newName, { newName = it },
+                            label = { Text("Name") },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                val activeId =
+                                    tgAccounts.activeTg?.id
+                                if (activeId != null) {
+                                    tgAccounts =
+                                        UtilityAccounts.update(
+                                            context,
+                                        ) { state ->
+                                            state.copy(
+                                                tgAccounts = state
+                                                    .tgAccounts.map {
+                                                        if (it.id ==
+                                                            activeId
+                                                        ) {
+                                                            it.copy(
+                                                                name =
+                                                                    newName
+                                                                        .trim(),
+                                                            )
+                                                        } else it
+                                                    },
+                                            )
+                                        }
+                                }
+                                showRename = false
+                            },
+                            enabled = newName.isNotBlank(),
+                            shape = PillShape,
+                        ) { Text("Save") }
+                    },
+                    dismissButton = {
+                        TextButton(
+                            onClick = { showRename = false },
+                        ) { Text("Cancel") }
+                    },
+                )
             }
             Row(
                 verticalAlignment = Alignment.CenterVertically,

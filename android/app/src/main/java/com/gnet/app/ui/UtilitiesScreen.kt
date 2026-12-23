@@ -47,10 +47,11 @@ import com.gnet.app.download.DownloadManager
 import com.gnet.app.telegram.TelegramManager
 import kotlinx.coroutines.launch
 
-/** Utilities sub-pages. Browser/GitHub/Email are inactive
+/** Utilities sub-pages. GitHub/Email are inactive
  *  placeholders for now (listed, not openable). */
 enum class UtilityPage(val label: String) {
     LIST("Utilities"),
+    BROWSER("Browser"),
     DOWNLOADER("Downloader"),
     TELEGRAM("Telegram"),
     CLOUDFLARE("Cloudflare"),
@@ -67,8 +68,10 @@ private data class UtilityEntry(
 
 private val UTILITIES = listOf(
     UtilityEntry(
-        "browser", "Browser", Icons.Outlined.Language, null,
-        "Coming soon. A built-in browser over the relay.",
+        "browser", "Browser", Icons.Outlined.Language,
+        UtilityPage.BROWSER,
+        "Simple built-in browser. Use G-net on routes it " +
+            "through the local proxy and relay; off is direct.",
     ),
     UtilityEntry(
         "downloader", "Downloader", Icons.Outlined.Download,
@@ -151,6 +154,7 @@ fun UtilitiesScreen(
                 "Cloudflare: in-flight requests finish on " +
                     "their own."
             }
+            "browser" -> "Browser: close the page to stop it."
             "ai" -> {
                 aiStopToken++
                 "AI generation stop requested."
@@ -286,6 +290,7 @@ fun UtilitiesScreen(
         // No wrapper header/back button here: each utility page
         // renders one Cloudflare-style header itself, and system
         // back steps one level up via App.kt's stack handler.
+        UtilityPage.BROWSER -> BrowserScreen(vm)
         UtilityPage.DOWNLOADER -> DownloaderScreen(settings)
         UtilityPage.TELEGRAM -> TelegramScreen(vm)
         UtilityPage.CLOUDFLARE -> CloudflareScreen(vm) {

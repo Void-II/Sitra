@@ -13,8 +13,8 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 43
-        versionName = "0.13.3"
+        versionCode = 44
+        versionName = "0.13.4"
         // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -76,6 +76,8 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.datastore:datastore-preferences:1.1.1")
+    // WebView proxy override for the Browser utility (Use G-net).
+    implementation("androidx.webkit:webkit:1.11.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
     // BouncyCastle: per-user CA + on-the-fly leaf certificate generation.
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")

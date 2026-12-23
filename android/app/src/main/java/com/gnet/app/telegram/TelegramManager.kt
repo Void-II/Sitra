@@ -1239,6 +1239,14 @@ object TelegramManager {
 
     fun removeAccount(context: Context, accountId: String) {
         scope.launch {
+            runCatching {
+                File(
+                    File(context.filesDir, "telegram_cache"),
+                    accountId.replace(
+                        Regex("[^A-Za-z0-9._-]"), "_",
+                    ),
+                ).deleteRecursively()
+            }
             runCatching { module?.callAttr("stop") }
             sentPolling = null
             UtilityAccounts.update(context) { state ->
@@ -1542,7 +1550,56 @@ object TelegramManager {
     fun registerUser(firstName: String, lastName: String, code: String) =
         call("sign_up", code.trim(), firstName.trim(), lastName.trim())
 
-    fun logOut() = call("log_out")
+    /**
+     * Log out the active account: server log-out best-effort,
+     * then local cleanup ALWAYS runs - cached chats/messages/
+     * media/meta for this account are deleted, state cleared,
+     * session cleared, and auth goes to WAIT_PHONE so the
+     * screen shows the login page (chats empty = login form).
+     * The account slot (name/api pair) is kept for re-login.
+     */
+    fun logOut() {
+        val context = appContext ?: return
+        runCatching { onStopPlayback?.invoke() }
+        scope.launch {
+            runCatching {
+                module?.let {
+                    val result = JSONObject(
+                        it.callAttr("log_out").toString(),
+                    )
+                    resultError(result)?.let { err ->
+                        LogStore.log(
+                            "telegram", "log_out: $err",
+                        )
+                    }
+                }
+            }.onFailure {
+                LogStore.log(
+                    "telegram", "log_out failed: ${it.message}",
+                )
+            }
+            // Wipe this account's cache dir (dialogs, messages,
+            // media, meta) before clearing the session, while
+            // cacheDir still resolves to this account.
+            runCatching { cacheDir(context).deleteRecursively() }
+                .onFailure {
+                    LogStore.log(
+                        "telegram",
+                        "cache wipe: ${it.message}",
+                    )
+                }
+            TelegramCredentials.clearSession(context)
+            clearChatState()
+            _viewer.value = null
+            _lastFetchAt.value = 0L
+            _me.value = null
+            _loadingChats.value = false
+            _error.value = null
+            _auth.value = TgAuth.WAIT_PHONE
+            _status.value = "Waiting for phone number"
+            LogStore.log("telegram", "logged out, cache cleared")
+        }
+    }
 
     fun resetSession() {
         val context = appContext

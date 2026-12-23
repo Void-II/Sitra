@@ -21,6 +21,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.ContentCopy
 import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -89,6 +90,7 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var notice by remember { mutableStateOf<String?>(null) }
     var showAddAccount by remember { mutableStateOf(false) }
+    var showRename by remember { mutableStateOf(false) }
 
     val account = accounts.activeCf
     val api = remember(account?.id, account?.token, settings) {
@@ -235,6 +237,16 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
                         Icon(Icons.Outlined.Add, "Add account")
                     }
                     if (account != null) {
+                        IconButton(
+                            onClick = { showRename = true },
+                        ) {
+                            Icon(
+                                Icons.Outlined.Edit,
+                                "Rename account",
+                            )
+                        }
+                    }
+                    if (account != null) {
                         IconButton(onClick = {
                             accounts = UtilityAccounts.update(context) {
                                 val rest = it.cfAccounts
@@ -369,6 +381,48 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
         Spacer(Modifier.height(16.dp))
     }
 
+    if (showRename && account != null) {
+        var newName by remember(account.id) {
+            mutableStateOf(account.name)
+        }
+        AlertDialog(
+            onDismissRequest = { showRename = false },
+            title = { Text("Rename account") },
+            text = {
+                OutlinedTextField(
+                    newName, { newName = it },
+                    label = { Text("Name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        accounts = UtilityAccounts.update(context) {
+                            it.copy(
+                                cfAccounts = it.cfAccounts.map { a ->
+                                    if (a.id == account.id) {
+                                        a.copy(
+                                            name = newName.trim(),
+                                        )
+                                    } else a
+                                },
+                            )
+                        }
+                        showRename = false
+                    },
+                    enabled = newName.isNotBlank(),
+                    shape = PillShape,
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRename = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
     if (showAddAccount) {
         var name by remember { mutableStateOf("") }
         var token by remember { mutableStateOf("") }
