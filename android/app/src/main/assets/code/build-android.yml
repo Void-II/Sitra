@@ -61,8 +61,22 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
+      # tee to build.log: run #43 (v0.15.1) failed with only an
+      # 'exit code 1' annotation visible (job logs need admin),
+      # so upload the log as an artifact on failure below.
       - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug --stacktrace 2>&1 | tee build.log
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: android/build.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Locate APK
         id: apk
