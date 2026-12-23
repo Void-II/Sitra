@@ -70,8 +70,10 @@ private val UTILITIES = listOf(
     UtilityEntry(
         "browser", "Browser", Icons.Outlined.Language,
         UtilityPage.BROWSER,
-        "Simple built-in browser. Use G-net on routes it " +
-            "through the local proxy and relay; off is direct.",
+        "Complete simple browser: tabs, homepage search, " +
+            "request builder and API tools. Use G-net on routes " +
+            "it through the local proxy and relay (no CA needed); " +
+            "off is direct.",
     ),
     UtilityEntry(
         "downloader", "Downloader", Icons.Outlined.Download,
@@ -154,7 +156,7 @@ fun UtilitiesScreen(
                 "Cloudflare: in-flight requests finish on " +
                     "their own."
             }
-            "browser" -> "Browser: close the page to stop it."
+            "browser" -> { BrowserControl.stop?.invoke(); "Browser loading stopped." }
             "ai" -> {
                 aiStopToken++
                 "AI generation stop requested."
