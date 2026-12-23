@@ -36,6 +36,17 @@ data class TgAccount(
     val phone: String = "",
 )
 
+/** One Email account (Utilities -> Email): a Gmail account reached
+ *  through its own Apps Script deployment (GmailApp bridge in
+ *  Code.gs). [scriptUrl] is the Web App /exec URL (or bare deployment
+ *  id); [authKey] is that script's AUTH_KEY. */
+data class MailAccount(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "",
+    val scriptUrl: String = "",
+    val authKey: String = "",
+)
+
 /**
  * Multi-account store for Utilities (Cloudflare tokens, Telegram
  * sessions). The whole JSON document is AES-GCM encrypted with an
@@ -56,6 +67,8 @@ object UtilityAccounts {
         val groqKeys: List<String> = emptyList(),
         /** Pinned Groq key index, -1 = auto rotate/failover. */
         val groqPinned: Int = -1,
+        val mailAccounts: List<MailAccount> = emptyList(),
+        val activeMailId: String = "",
     ) {
         val activeCf: CfAccount?
             get() = cfAccounts.firstOrNull { it.id == activeCfId }
@@ -63,6 +76,9 @@ object UtilityAccounts {
         val activeTg: TgAccount?
             get() = tgAccounts.firstOrNull { it.id == activeTgId }
                 ?: tgAccounts.firstOrNull()
+        val activeMail: MailAccount?
+            get() = mailAccounts.firstOrNull { it.id == activeMailId }
+                ?: mailAccounts.firstOrNull()
     }
 
     fun load(context: Context): State {
@@ -104,6 +120,19 @@ object UtilityAccounts {
                         .filter { it.isNotBlank() }
                 } ?: emptyList(),
                 groqPinned = o.optInt("groqPinned", -1),
+                mailAccounts = o.optJSONArray("mail")?.let { arr ->
+                    List(arr.length()) { i ->
+                        val a = arr.getJSONObject(i)
+                        MailAccount(
+                            id = a.optString("id")
+                                .ifBlank { UUID.randomUUID().toString() },
+                            name = a.optString("name"),
+                            scriptUrl = a.optString("scriptUrl"),
+                            authKey = a.optString("authKey"),
+                        )
+                    }
+                } ?: emptyList(),
+                activeMailId = o.optString("activeMail"),
             )
         }.getOrDefault(State())
     }
@@ -111,6 +140,7 @@ object UtilityAccounts {
     fun save(context: Context, state: State) {
         val o = JSONObject().apply {
             put("activeCf", state.activeCfId)
+            put("activeMail", state.activeMailId)
             put("activeTg", state.activeTgId)
             put("groqPinned", state.groqPinned)
             put("groq", JSONArray(state.groqKeys))
@@ -120,6 +150,15 @@ object UtilityAccounts {
                         put("id", a.id); put("name", a.name)
                         put("token", a.token)
                         put("accountId", a.accountId)
+                    })
+                }
+            })
+            put("mail", JSONArray().apply {
+                state.mailAccounts.forEach { a ->
+                    put(JSONObject().apply {
+                        put("id", a.id); put("name", a.name)
+                        put("scriptUrl", a.scriptUrl)
+                        put("authKey", a.authKey)
                     })
                 }
             })

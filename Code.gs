@@ -87,6 +87,25 @@
  *   transit Google. Prefer the direct Worker API (x-admin-key header)
  *   when reachable, and set a separate ADMIN_KEY on the Worker that is
  *   distinct from AUTH_KEY.
+ *
+ * MAIL (Gmail, v0.16.0 — Utilities -> Email):
+ *   { k, mail: "<op>", ...params }  ->  { ok:true, result } | { e }
+ *   Ops: labels | list | thread | send | reply | forward |
+ *        markRead | markUnread | archive | trash | star | unstar |
+ *        attachment | drafts | draftCreate | draftSend | draftDelete
+ *   This script runs as YOU ("Execute as: Me"), so GmailApp reads and
+ *   sends mail for the Google account that deployed it — one script
+ *   deployment per Gmail account. Anyone holding AUTH_KEY + the
+ *   deployment URL has full read/send access to that mailbox: keep
+ *   AUTH_KEY long and private, exactly like the relay key.
+ *   SETUP for mail: paste this Code.gs, deploy a NEW VERSION of the
+ *   Web App (Execute as "Me", access "Anyone"), and approve the
+ *   Gmail authorization prompt when Google asks (first mail call /
+ *   first run). Without that approval mail ops return an error.
+ *   Caps: list max 50 threads, message bodies truncated (plain
+ *   100k / HTML 200k chars), attachment download 15 MB, send
+ *   attachments 7 MB total decoded. GmailApp/MailApp daily quotas
+ *   apply (consumer send quota ~100/day via Apps Script).
  */
 
 // ── Configuration ────────────────────────────────────────────────────────────
@@ -128,6 +147,9 @@ function doPost(e) {
     if (!req || typeof req !== 'object') return decoy_();
     if (!keyMatches_(req.k)) return decoy_();
 
+    if (typeof req.mail === 'string' && req.mail) {
+      return jsonOut_(handleMail_(req));
+    }
     if (typeof req.op === 'string' && req.op) {
       return jsonOut_(handleOp_(req));
     }
@@ -410,6 +432,420 @@ function hasHeader_(headers, lowerName) {
     if (name.toLowerCase() === lowerName) return true;
   }
   return false;
+}
+
+// ── Mail (GmailApp bridge, v0.16.0) ──────────────────────────────────────────
+// Reached only AFTER auth in doPost, so bad-key traffic still gets the
+// decoy and learns nothing. Every op returns {ok:true,result} or {e}.
+
+var MAIL_MAX_LIST = 50;
+var MAIL_PLAIN_CAP = 100000;      // chars of plain body per message
+var MAIL_HTML_CAP = 200000;       // chars of HTML body per message
+var MAIL_SEND_BODY_CAP = 200000;  // chars accepted on send/reply/forward
+var MAIL_ATTACH_DOWN_CAP = 15 * 1024 * 1024;  // decoded bytes
+var MAIL_ATTACH_SEND_CAP = 7 * 1024 * 1024;   // decoded total (envelope cap)
+var MAIL_MAX_ATTACHMENTS = 10;
+var MAIL_SYSTEM_LABELS = {
+  'Inbox': 'in:inbox', 'Starred': 'is:starred', 'Important': 'is:important',
+  'Sent': 'in:sent', 'Drafts': 'in:drafts', 'Spam': 'in:spam',
+  'Trash': 'in:trash', 'All Mail': 'in:anywhere'
+};
+
+function handleMail_(req) {
+  try {
+    var op = req.mail;
+    var result;
+    switch (op) {
+      case 'labels': result = mailLabels_(); break;
+      case 'list': result = mailList_(req); break;
+      case 'thread': result = mailThread_(req); break;
+      case 'send': result = mailSend_(req); break;
+      case 'reply': result = mailReply_(req); break;
+      case 'forward': result = mailForward_(req); break;
+      case 'markRead': result = mailThreadAction_(req, 'read'); break;
+      case 'markUnread': result = mailThreadAction_(req, 'unread'); break;
+      case 'archive': result = mailThreadAction_(req, 'archive'); break;
+      case 'trash': result = mailThreadAction_(req, 'trash'); break;
+      case 'star': result = mailThreadAction_(req, 'star'); break;
+      case 'unstar': result = mailThreadAction_(req, 'unstar'); break;
+      case 'attachment': result = mailAttachment_(req); break;
+      case 'drafts': result = mailDrafts_(req); break;
+      case 'draftCreate': result = mailDraftCreate_(req); break;
+      case 'draftSend': result = mailDraftSend_(req); break;
+      case 'draftDelete': result = mailDraftDelete_(req); break;
+      default: return { e: 'unknown mail op: ' + String(op).slice(0, 40) };
+    }
+    return { ok: true, result: result };
+  } catch (err) {
+    return { e: 'mail ' + String(req.mail).slice(0, 40) + ' failed: ' +
+      (err && err.message ? err.message : err) };
+  }
+}
+
+function mailStr_(v, cap) {
+  return typeof v === 'string' ? v.slice(0, cap || 10000) : '';
+}
+
+function mailLabels_() {
+  var labels = [];
+  Object.keys(MAIL_SYSTEM_LABELS).forEach(function (name) {
+    labels.push({ name: name, system: true, unread: -1 });
+  });
+  // Inbox unread count is cheap; per-label unread for every user label
+  // is one Gmail call each — cap the label list to bound execution time.
+  try { labels[0].unread = GmailApp.getInboxUnreadCount(); } catch (e) {}
+  var user = GmailApp.getUserLabels().slice(0, 100);
+  user.forEach(function (label) {
+    var unread = -1;
+    try { unread = label.getUnreadCount(); } catch (e) {}
+    labels.push({ name: label.getName(), system: false, unread: unread });
+  });
+  var me = '';
+  try { me = Session.getEffectiveUser().getEmail() || ''; } catch (e) {}
+  var quota = -1;
+  try { quota = MailApp.getRemainingDailyQuota(); } catch (e) {}
+  return { labels: labels, me: me, sendQuotaRemaining: quota };
+}
+
+function mailList_(req) {
+  var start = Math.max(0, Math.min(10000, parseInt(req.start, 10) || 0));
+  var max = Math.max(1, Math.min(MAIL_MAX_LIST,
+    parseInt(req.max, 10) || 25));
+  var query = mailStr_(req.query, 500).trim();
+  var label = mailStr_(req.label, 200).trim();
+  var threads;
+  if (query) {
+    var q = query;
+    if (label && MAIL_SYSTEM_LABELS[label]) q += ' ' + MAIL_SYSTEM_LABELS[label];
+    threads = GmailApp.search(q, start, max);
+  } else if (label && MAIL_SYSTEM_LABELS[label]) {
+    threads = GmailApp.search(MAIL_SYSTEM_LABELS[label], start, max);
+  } else if (label) {
+    var userLabel = GmailApp.getUserLabelByName(label);
+    if (!userLabel) throw new Error('label not found: ' + label);
+    threads = userLabel.getThreads(start, max);
+  } else {
+    threads = GmailApp.getInboxThreads(start, max);
+  }
+  return {
+    start: start,
+    threads: threads.map(mailThreadSummary_),
+  };
+}
+
+/** Thread row for the list. GmailThread has no snippet/from API, so
+ *  the last message supplies both (one extra load per thread). */
+function mailThreadSummary_(thread) {
+  var messages = thread.getMessages();
+  var last = messages[messages.length - 1];
+  var snippet = '';
+  try {
+    snippet = String(last.getPlainBody() || '')
+      .replace(/\s+/g, ' ').trim().slice(0, 200);
+  } catch (e) {}
+  return {
+    id: thread.getId(),
+    subject: thread.getFirstMessageSubject() || '(no subject)',
+    from: last ? last.getFrom() : '',
+    date: thread.getLastMessageDate().getTime(),
+    snippet: snippet,
+    unread: thread.isUnread(),
+    messageCount: thread.getMessageCount(),
+    starred: thread.hasStarredMessages(),
+    important: thread.isImportant(),
+    labels: thread.getLabels().map(function (l) { return l.getName(); }),
+  };
+}
+
+function mailThread_(req) {
+  var id = mailStr_(req.id, 200);
+  if (!id) throw new Error('thread id required');
+  var thread = GmailApp.getThreadById(id);
+  if (!thread) throw new Error('thread not found');
+  return {
+    id: thread.getId(),
+    subject: thread.getFirstMessageSubject() || '(no subject)',
+    unread: thread.isUnread(),
+    starred: thread.hasStarredMessages(),
+    labels: thread.getLabels().map(function (l) { return l.getName(); }),
+    messages: thread.getMessages().slice(-50).map(mailMessage_),
+  };
+}
+
+function mailMessage_(msg) {
+  var plain = '', html = '';
+  try { plain = String(msg.getPlainBody() || ''); } catch (e) {}
+  try { html = String(msg.getBody() || ''); } catch (e) {}
+  var attachments = [];
+  try {
+    attachments = msg.getAttachments({
+      includeInlineImages: false, includeAttachments: true,
+    }).slice(0, 50).map(function (blob, i) {
+      return {
+        index: i,
+        name: blob.getName() || ('attachment-' + i),
+        mime: blob.getContentType() || 'application/octet-stream',
+        size: blob.getBytes().length,
+      };
+    });
+  } catch (e) {}
+  return {
+    id: msg.getId(),
+    from: msg.getFrom(),
+    to: msg.getTo(),
+    cc: msg.getCc() || '',
+    date: msg.getDate().getTime(),
+    subject: msg.getSubject() || '',
+    plain: plain.slice(0, MAIL_PLAIN_CAP),
+    plainTruncated: plain.length > MAIL_PLAIN_CAP,
+    html: html.slice(0, MAIL_HTML_CAP),
+    htmlTruncated: html.length > MAIL_HTML_CAP,
+    unread: msg.isUnread(),
+    starred: msg.isStarred(),
+    attachments: attachments,
+  };
+}
+
+/** Decode + cap client attachments [{name,mime,b64}] into Blobs. */
+function mailBlobs_(list) {
+  if (!Array.isArray(list) || !list.length) return [];
+  if (list.length > MAIL_MAX_ATTACHMENTS) {
+    throw new Error('too many attachments (max ' + MAIL_MAX_ATTACHMENTS + ')');
+  }
+  var total = 0;
+  return list.map(function (a) {
+    if (!a || typeof a.b64 !== 'string') {
+      throw new Error('attachment missing base64 data');
+    }
+    var bytes = Utilities.base64Decode(a.b64);
+    total += bytes.length;
+    if (total > MAIL_ATTACH_SEND_CAP) {
+      throw new Error('attachments too large (max ' +
+        Math.round(MAIL_ATTACH_SEND_CAP / 1048576) + ' MB total)');
+    }
+    return Utilities.newBlob(
+      bytes,
+      mailStr_(a.mime, 200) || 'application/octet-stream',
+      mailStr_(a.name, 200) || 'attachment');
+  });
+}
+
+function mailRecipients_(v, field) {
+  var s = mailStr_(v, 2000).trim();
+  if (s && s.indexOf('@') === -1) {
+    throw new Error(field + ' must contain an email address');
+  }
+  return s;
+}
+
+function mailSendOptions_(req) {
+  var options = {};
+  var cc = mailRecipients_(req.cc, 'cc');
+  var bcc = mailRecipients_(req.bcc, 'bcc');
+  if (cc) options.cc = cc;
+  if (bcc) options.bcc = bcc;
+  var html = mailStr_(req.html, MAIL_SEND_BODY_CAP);
+  if (html) options.htmlBody = html;
+  var blobs = mailBlobs_(req.attachments);
+  if (blobs.length) options.attachments = blobs;
+  return options;
+}
+
+function mailSend_(req) {
+  var to = mailRecipients_(req.to, 'to');
+  if (!to) throw new Error('recipient (to) required');
+  GmailApp.sendEmail(
+    to,
+    mailStr_(req.subject, 500) || '(no subject)',
+    mailStr_(req.text, MAIL_SEND_BODY_CAP),
+    mailSendOptions_(req));
+  return { sent: true, sendQuotaRemaining: mailQuota_() };
+}
+
+function mailQuota_() {
+  try { return MailApp.getRemainingDailyQuota(); } catch (e) { return -1; }
+}
+
+/** Message for reply/forward: explicit messageId, else thread's last. */
+function mailTargetMessage_(req) {
+  var messageId = mailStr_(req.messageId, 200);
+  if (messageId) {
+    var msg = GmailApp.getMessageById(messageId);
+    if (!msg) throw new Error('message not found');
+    return msg;
+  }
+  var threadId = mailStr_(req.threadId, 200);
+  if (!threadId) throw new Error('messageId or threadId required');
+  var thread = GmailApp.getThreadById(threadId);
+  if (!thread) throw new Error('thread not found');
+  var messages = thread.getMessages();
+  return messages[messages.length - 1];
+}
+
+function mailReply_(req) {
+  var msg = mailTargetMessage_(req);
+  var options = mailSendOptions_(req);
+  // reply() keeps Gmail threading + Re: subject; cc/bcc/htmlBody/
+  // attachments ride in options. replyAll widens the recipient set.
+  if (req.replyAll) {
+    msg.replyAll(mailStr_(req.text, MAIL_SEND_BODY_CAP), options);
+  } else {
+    msg.reply(mailStr_(req.text, MAIL_SEND_BODY_CAP), options);
+  }
+  return { sent: true, sendQuotaRemaining: mailQuota_() };
+}
+
+function mailForward_(req) {
+  var msg = mailTargetMessage_(req);
+  var to = mailRecipients_(req.to, 'to');
+  if (!to) throw new Error('recipient (to) required');
+  var options = mailSendOptions_(req);
+  if (req.includeAttachments && !options.attachments) {
+    var blobs = [];
+    var total = 0;
+    msg.getAttachments({
+      includeInlineImages: false, includeAttachments: true,
+    }).forEach(function (blob) {
+      total += blob.getBytes().length;
+      if (total <= MAIL_ATTACH_SEND_CAP &&
+          blobs.length < MAIL_MAX_ATTACHMENTS) blobs.push(blob);
+    });
+    if (blobs.length) options.attachments = blobs;
+  }
+  var subject = mailStr_(req.subject, 500) ||
+    ('Fwd: ' + (msg.getSubject() || '(no subject)'));
+  var note = mailStr_(req.text, MAIL_SEND_BODY_CAP);
+  var quoted = '';
+  try { quoted = String(msg.getPlainBody() || ''); } catch (e) {}
+  var body = (note ? note + '\n\n' : '') +
+    '---------- Forwarded message ----------\n' +
+    'From: ' + msg.getFrom() + '\n' +
+    'Date: ' + msg.getDate().toISOString() + '\n' +
+    'Subject: ' + (msg.getSubject() || '') + '\n' +
+    'To: ' + msg.getTo() + '\n\n' +
+    quoted.slice(0, MAIL_PLAIN_CAP);
+  if (!options.htmlBody) {
+    var html = '';
+    try { html = String(msg.getBody() || ''); } catch (e) {}
+    if (html) {
+      options.htmlBody = (note
+        ? '<div>' + note.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/\n/g, '<br>') + '</div><br>'
+        : '') + html.slice(0, MAIL_HTML_CAP);
+    }
+  }
+  GmailApp.sendEmail(to, subject, body, options);
+  return { sent: true, sendQuotaRemaining: mailQuota_() };
+}
+
+function mailThreadAction_(req, action) {
+  var threadId = mailStr_(req.threadId || req.id, 200);
+  if (!threadId) throw new Error('threadId required');
+  var thread = GmailApp.getThreadById(threadId);
+  if (!thread) throw new Error('thread not found');
+  switch (action) {
+    case 'read': GmailApp.markThreadRead(thread); break;
+    case 'unread': GmailApp.markThreadUnread(thread); break;
+    case 'archive': thread.moveToArchive(); break;
+    case 'trash': thread.moveToTrash(); break;
+    case 'star': case 'unstar': {
+      var messages = thread.getMessages();
+      var last = messages[messages.length - 1];
+      if (action === 'star') GmailApp.starMessage(last);
+      else GmailApp.unstarMessage(last);
+      break;
+    }
+  }
+  return { done: true, action: action, threadId: threadId };
+}
+
+function mailAttachment_(req) {
+  var messageId = mailStr_(req.messageId, 200);
+  if (!messageId) throw new Error('messageId required');
+  var msg = GmailApp.getMessageById(messageId);
+  if (!msg) throw new Error('message not found');
+  var attachments = msg.getAttachments({
+    includeInlineImages: false, includeAttachments: true,
+  });
+  var blob = null;
+  var name = mailStr_(req.name, 200);
+  if (name) {
+    for (var i = 0; i < attachments.length; i++) {
+      if (attachments[i].getName() === name) { blob = attachments[i]; break; }
+    }
+  }
+  if (!blob) {
+    var index = parseInt(req.index, 10);
+    if (isNaN(index) || index < 0 || index >= attachments.length) {
+      throw new Error('attachment not found');
+    }
+    blob = attachments[index];
+  }
+  var bytes = blob.getBytes();
+  if (bytes.length > MAIL_ATTACH_DOWN_CAP) {
+    throw new Error('attachment is ' +
+      (bytes.length / 1048576).toFixed(1) + ' MB, over the ' +
+      Math.round(MAIL_ATTACH_DOWN_CAP / 1048576) +
+      ' MB download cap — open Gmail on the web for this file');
+  }
+  return {
+    name: blob.getName() || 'attachment',
+    mime: blob.getContentType() || 'application/octet-stream',
+    size: bytes.length,
+    b64: Utilities.base64Encode(bytes),
+  };
+}
+
+function mailDrafts_(req) {
+  var max = Math.max(1, Math.min(MAIL_MAX_LIST,
+    parseInt(req.max, 10) || 25));
+  var drafts = GmailApp.getDrafts().slice(0, max);
+  return {
+    drafts: drafts.map(function (draft) {
+      var msg = draft.getMessage();
+      var snippet = '';
+      try {
+        snippet = String(msg.getPlainBody() || '')
+          .replace(/\s+/g, ' ').trim().slice(0, 200);
+      } catch (e) {}
+      return {
+        id: draft.getId(),
+        messageId: msg.getId(),
+        to: msg.getTo(),
+        subject: msg.getSubject() || '(no subject)',
+        date: msg.getDate().getTime(),
+        snippet: snippet,
+      };
+    }),
+  };
+}
+
+function mailDraftCreate_(req) {
+  var to = mailRecipients_(req.to, 'to');
+  var draft = GmailApp.createDraft(
+    to,
+    mailStr_(req.subject, 500) || '(no subject)',
+    mailStr_(req.text, MAIL_SEND_BODY_CAP),
+    mailSendOptions_(req));
+  return { id: draft.getId() };
+}
+
+function mailDraftSend_(req) {
+  var id = mailStr_(req.id, 200);
+  if (!id) throw new Error('draft id required');
+  var draft = GmailApp.getDraft(id);
+  if (!draft) throw new Error('draft not found');
+  draft.send();
+  return { sent: true, sendQuotaRemaining: mailQuota_() };
+}
+
+function mailDraftDelete_(req) {
+  var id = mailStr_(req.id, 200);
+  if (!id) throw new Error('draft id required');
+  var draft = GmailApp.getDraft(id);
+  if (!draft) throw new Error('draft not found');
+  draft.deleteDraft();
+  return { done: true };
 }
 
 // ── Auth / decoy / output ────────────────────────────────────────────────────

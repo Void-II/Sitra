@@ -41,14 +41,15 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gnet.app.core.EmailControl
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.SettingsStore
 import com.gnet.app.download.DownloadManager
 import com.gnet.app.telegram.TelegramManager
 import kotlinx.coroutines.launch
 
-/** Utilities sub-pages. GitHub/Email are inactive
- *  placeholders for now (listed, not openable). */
+/** Utilities sub-pages. GitHub is an inactive placeholder
+ *  for now (listed, not openable). */
 enum class UtilityPage(val label: String) {
     LIST("Utilities"),
     BROWSER("Browser"),
@@ -56,6 +57,7 @@ enum class UtilityPage(val label: String) {
     TELEGRAM("Telegram"),
     CLOUDFLARE("Cloudflare"),
     AI("AI"),
+    EMAIL("Email"),
 }
 
 private data class UtilityEntry(
@@ -104,8 +106,12 @@ private val UTILITIES = listOf(
         "Coming soon. Repository and Actions management.",
     ),
     UtilityEntry(
-        "email", "Email", Icons.Outlined.Email, null,
-        "Coming soon. Mail over the relay.",
+        "email", "Email", Icons.Outlined.Email,
+        UtilityPage.EMAIL,
+        "Gmail through your own Apps Script (GmailApp bridge in " +
+            "Code.gs), one deployment per account. Use G-net on " +
+            "routes it through the relay and selected outbound; " +
+            "off is direct HTTPS.",
     ),
 )
 
@@ -160,6 +166,10 @@ fun UtilitiesScreen(
             "ai" -> {
                 aiStopToken++
                 "AI generation stop requested."
+            }
+            "email" -> {
+                EmailControl.stop()
+                "Email sync stopped."
             }
             else -> null
         }
@@ -303,5 +313,6 @@ fun UtilitiesScreen(
             stopToken = aiStopToken,
             onOpenCloudflare = { onPage(UtilityPage.CLOUDFLARE) },
         )
+        UtilityPage.EMAIL -> EmailScreen(vm)
     }
 }
