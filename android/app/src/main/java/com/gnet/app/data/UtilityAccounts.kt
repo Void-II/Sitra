@@ -47,6 +47,17 @@ data class MailAccount(
     val authKey: String = "",
 )
 
+/** One GitHub account (Utilities -> GitHub): a personal access
+ *  token (fine-grained or classic). [username]/[avatarUrl] are
+ *  filled from GET /user when the token is verified. */
+data class GhAccount(
+    val id: String = UUID.randomUUID().toString(),
+    val name: String = "",
+    val token: String = "",
+    val username: String = "",
+    val avatarUrl: String = "",
+)
+
 /**
  * Multi-account store for Utilities (Cloudflare tokens, Telegram
  * sessions). The whole JSON document is AES-GCM encrypted with an
@@ -69,6 +80,8 @@ object UtilityAccounts {
         val groqPinned: Int = -1,
         val mailAccounts: List<MailAccount> = emptyList(),
         val activeMailId: String = "",
+        val ghAccounts: List<GhAccount> = emptyList(),
+        val activeGhId: String = "",
     ) {
         val activeCf: CfAccount?
             get() = cfAccounts.firstOrNull { it.id == activeCfId }
@@ -79,6 +92,9 @@ object UtilityAccounts {
         val activeMail: MailAccount?
             get() = mailAccounts.firstOrNull { it.id == activeMailId }
                 ?: mailAccounts.firstOrNull()
+        val activeGh: GhAccount?
+            get() = ghAccounts.firstOrNull { it.id == activeGhId }
+                ?: ghAccounts.firstOrNull()
     }
 
     fun load(context: Context): State {
@@ -133,6 +149,20 @@ object UtilityAccounts {
                     }
                 } ?: emptyList(),
                 activeMailId = o.optString("activeMail"),
+                ghAccounts = o.optJSONArray("gh")?.let { arr ->
+                    List(arr.length()) { i ->
+                        val a = arr.getJSONObject(i)
+                        GhAccount(
+                            id = a.optString("id")
+                                .ifBlank { UUID.randomUUID().toString() },
+                            name = a.optString("name"),
+                            token = a.optString("token"),
+                            username = a.optString("username"),
+                            avatarUrl = a.optString("avatarUrl"),
+                        )
+                    }
+                } ?: emptyList(),
+                activeGhId = o.optString("activeGh"),
             )
         }.getOrDefault(State())
     }
@@ -141,6 +171,7 @@ object UtilityAccounts {
         val o = JSONObject().apply {
             put("activeCf", state.activeCfId)
             put("activeMail", state.activeMailId)
+            put("activeGh", state.activeGhId)
             put("activeTg", state.activeTgId)
             put("groqPinned", state.groqPinned)
             put("groq", JSONArray(state.groqKeys))
@@ -159,6 +190,16 @@ object UtilityAccounts {
                         put("id", a.id); put("name", a.name)
                         put("scriptUrl", a.scriptUrl)
                         put("authKey", a.authKey)
+                    })
+                }
+            })
+            put("gh", JSONArray().apply {
+                state.ghAccounts.forEach { a ->
+                    put(JSONObject().apply {
+                        put("id", a.id); put("name", a.name)
+                        put("token", a.token)
+                        put("username", a.username)
+                        put("avatarUrl", a.avatarUrl)
                     })
                 }
             })

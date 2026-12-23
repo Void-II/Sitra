@@ -42,14 +42,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gnet.app.core.EmailControl
+import com.gnet.app.core.GitHubControl
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.SettingsStore
 import com.gnet.app.download.DownloadManager
 import com.gnet.app.telegram.TelegramManager
 import kotlinx.coroutines.launch
 
-/** Utilities sub-pages. GitHub is an inactive placeholder
- *  for now (listed, not openable). */
+/** Utilities sub-pages. */
 enum class UtilityPage(val label: String) {
     LIST("Utilities"),
     BROWSER("Browser"),
@@ -58,6 +58,7 @@ enum class UtilityPage(val label: String) {
     CLOUDFLARE("Cloudflare"),
     AI("AI"),
     EMAIL("Email"),
+    GITHUB("GitHub"),
 }
 
 private data class UtilityEntry(
@@ -102,8 +103,12 @@ private val UTILITIES = listOf(
             "Cloudflare account. Follows its own Use Sitra switch.",
     ),
     UtilityEntry(
-        "github", "GitHub", Icons.Outlined.Code, null,
-        "Coming soon. Repository and Actions management.",
+        "github", "GitHub", Icons.Outlined.Code,
+        UtilityPage.GITHUB,
+        "Full GitHub control: repos, files, issues, pull " +
+            "requests, Actions, variables, secrets, explorer, " +
+            "gists and notifications with a personal access " +
+            "token. Multiple accounts supported.",
     ),
     UtilityEntry(
         "email", "Email", Icons.Outlined.Email,
@@ -170,6 +175,10 @@ fun UtilitiesScreen(
             "email" -> {
                 EmailControl.stop()
                 "Email sync stopped."
+            }
+            "github" -> {
+                GitHubControl.stop()
+                "GitHub activity stopped."
             }
             else -> null
         }
@@ -314,5 +323,6 @@ fun UtilitiesScreen(
             onOpenCloudflare = { onPage(UtilityPage.CLOUDFLARE) },
         )
         UtilityPage.EMAIL -> EmailScreen(vm)
+        UtilityPage.GITHUB -> GitHubScreen(vm)
     }
 }
