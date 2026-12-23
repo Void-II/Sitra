@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -46,6 +47,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Article
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.Send
@@ -66,6 +68,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -82,6 +85,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -113,6 +117,7 @@ import kotlinx.coroutines.delay
 
 enum class Tab(val label: String, val icon: ImageVector) {
     VPN("VPN", Icons.Outlined.Shield),
+    SCRIPT("Script", Icons.Outlined.Code),
     UTILITIES("Utilities", Icons.Outlined.Apps),
     SETTINGS("Settings", Icons.Outlined.Settings),
     ABOUT("About", Icons.Outlined.Info),
@@ -125,7 +130,7 @@ fun GNetRoot(vm: GNetViewModel) {
     val stats by StatsStore.stats.collectAsState()
     val context = LocalContext.current
 
-    val autoVpnPermission = rememberLauncherForActivityResult(
+    val vpnPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
@@ -140,7 +145,7 @@ fun GNetRoot(vm: GNetViewModel) {
             autoConnectTried = true
             if (settings.vpnMode) {
                 val intent = VpnService.prepare(context)
-                if (intent != null) autoVpnPermission.launch(intent)
+                if (intent != null) vpnPermission.launch(intent)
                 else ProxyService.start(context)
             } else {
                 ProxyService.start(context)
@@ -151,6 +156,23 @@ fun GNetRoot(vm: GNetViewModel) {
     // Persistent lifetime traffic totals (hero card); init is
     // idempotent and merges any pre-init in-process deltas.
     LaunchedEffect(Unit) { TrafficTotalsStore.init(context) }
+
+    // Incremented by the VPN tab's CA warning button: switches to
+    // the Script tab with Setup -> CA Certificate expanded.
+    var scriptCaSignal by remember { mutableIntStateOf(0) }
+    val haptics = LocalHapticFeedback.current
+    fun toggleConnection() {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        if (stats.running) {
+            ProxyService.stop(context)
+        } else if (settings.vpnMode) {
+            val intent = VpnService.prepare(context)
+            if (intent != null) vpnPermission.launch(intent)
+            else ProxyService.start(context)
+        } else {
+            ProxyService.start(context)
+        }
+    }
 
     var showLogs by remember { mutableStateOf(false) }
     var utilityPage by remember {
@@ -163,22 +185,28 @@ fun GNetRoot(vm: GNetViewModel) {
     // and would wrongly win over the logs overlay.)
     val tgAuth by TelegramManager.auth.collectAsState()
     val tgOpenChatId by TelegramManager.openChatId.collectAsState()
+    val tgProfileOpen by TelegramManager.profileOpen.collectAsState()
     val chatOpen = tab == Tab.UTILITIES &&
         utilityPage == UtilityPage.TELEGRAM &&
         tgAuth == TgAuth.READY && tgOpenChatId != null
+    val profileOpen = tab == Tab.UTILITIES &&
+        utilityPage == UtilityPage.TELEGRAM && tgProfileOpen
     // System back steps exactly one level up, never skips and
     // never exits from a sub-page:
-    // logs overlay -> close; Telegram chat -> dialogs; utility
+    // logs overlay -> close; Telegram profile -> chat/dialogs;
+    // Telegram chat -> dialogs; utility
     // sub-page -> utilities list; any other tab -> VPN home;
     // VPN home -> handler disabled, system exits.
     // (Cloudflare's internal pages sit between its home and the
     // utilities list; its own BackHandler, composed inside this
     // one, takes precedence while such a page is open.)
     BackHandler(
-        enabled = showLogs || chatOpen || tab != Tab.VPN,
+        enabled = showLogs || profileOpen || chatOpen ||
+            tab != Tab.VPN,
     ) {
         when {
             showLogs -> showLogs = false
+            profileOpen -> TelegramManager.closeProfile()
             chatOpen -> TelegramManager.closeChat()
             tab == Tab.UTILITIES &&
                 utilityPage != UtilityPage.LIST ->
@@ -188,6 +216,29 @@ fun GNetRoot(vm: GNetViewModel) {
     }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        floatingActionButton = {
+            if (tab == Tab.VPN) {
+                ExtendedFloatingActionButton(
+                    onClick = { toggleConnection() },
+                    shape = PillShape,
+                    containerColor =
+                        MaterialTheme.colorScheme.onSurface,
+                    contentColor =
+                        MaterialTheme.colorScheme.surface,
+                ) {
+                    Icon(
+                        Icons.Outlined.PowerSettingsNew, null,
+                        Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    Text(
+                        if (stats.running) "Disconnect"
+                        else "Connect",
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        },
         topBar = {
             GNetTopBar(
                 tab = tab,
@@ -242,8 +293,12 @@ fun GNetRoot(vm: GNetViewModel) {
             ) { current ->
                 when (current) {
                     Tab.VPN -> VpnScreen(vm, settings, stats) {
-                        tab = Tab.SETTINGS
+                        scriptCaSignal++
+                        tab = Tab.SCRIPT
                     }
+                    Tab.SCRIPT -> ScriptScreen(
+                        vm, settings, stats, scriptCaSignal,
+                    )
                     Tab.UTILITIES -> UtilitiesScreen(
                         vm, utilityPage,
                     ) { utilityPage = it }
@@ -298,7 +353,7 @@ private fun GNetTopBar(
         ) {
             Text(
                 "G-net \u25CF ${tab.label}",
-                style = MaterialTheme.typography.titleMedium,
+                style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -346,21 +401,12 @@ private fun VpnScreen(
     vm: GNetViewModel,
     settings: GNetSettings,
     stats: Stats,
-    onOpenSettings: () -> Unit,
+    onOpenCaSettings: () -> Unit,
 ) {
-    val context = LocalContext.current
-    val haptics = LocalHapticFeedback.current
     val busy by vm.busy.collectAsState()
     val probeResults by vm.probeResults.collectAsState()
-    val sniResults by vm.sniResults.collectAsState()
     val caInstalled by vm.caInstalled.collectAsState()
     val lifetime by TrafficTotalsStore.totals.collectAsState()
-    // Accordion state (in-session).
-    var routingExpanded by remember { mutableStateOf(false) }
-    var setupExpanded by remember { mutableStateOf(false) }
-    var caExpanded by remember { mutableStateOf(false) }
-    var deploymentsExpanded by remember { mutableStateOf(false) }
-    var outboundsExpanded by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { vm.refreshCaInstalled() }
     // Probe details (HTTP status, byte counts, failure reason) go to
     // Logs; the hero only shows a status dot/check/cross + ms chip.
@@ -412,21 +458,15 @@ private fun VpnScreen(
         null
     }
 
-    val vpnPermission = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult(),
-    ) { result ->
-        if (result.resultCode == Activity.RESULT_OK) {
-            ProxyService.start(context)
-        }
-    }
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        // Connection card: status + Connect are the focal point;
-        // via line, session/speeds, relay ping and lifetime totals
-        // stay quiet around them inside one bordered card.
+        // Connection card: shield + status are the focal point;
+        // via line, summary chips, session/speeds, relay ping and
+        // lifetime totals stay quiet around them. Connect itself
+        // is the Scaffold FAB (see GNetRoot).
         val dotColor by animateColorAsState(
             targetValue = if (stats.running) SuccessGreen
             else MaterialTheme.colorScheme.outline,
@@ -443,86 +483,110 @@ private fun VpnScreen(
         ) {
             Column(Modifier.padding(20.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.size(10.dp).clip(CircleShape)
-                            .background(dotColor),
-                    )
-                    Spacer(Modifier.size(10.dp))
-                    Text(
-                        if (stats.running) "Connected"
-                        else "Not connected",
-                        style = MaterialTheme.typography.headlineMedium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                // Indented to sit under the headline, past the dot.
-                Text(
-                    when {
-                        stats.running -> "via " +
-                            settings.outboundLabel(
-                                settings.selectedOutboundId,
-                            ) + if (stats.vpnActive) ", VPN active" else ""
-                        settings.vpnMode -> "Tap to start the VPN"
-                        else -> "Tap to start the local proxy"
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(start = 20.dp, top = 4.dp),
-                )
-                if (sessionText != null) {
-                    Text(
-                        "$sessionText  ·  ↓ ${formatBytes(downRate)}/s" +
-                            "  ·  ↑ ${formatBytes(upRate)}/s",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontFamily = GeistMono,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(
-                            start = 20.dp, top = 6.dp,
-                        ),
-                    )
-                }
-                Spacer(Modifier.height(20.dp))
-                val (source, press) = rememberPressScale()
-                Button(
-                    interactionSource = source,
-                    onClick = {
-                        haptics.performHapticFeedback(
-                            HapticFeedbackType.LongPress,
-                        )
-                        if (stats.running) {
-                            ProxyService.stop(context)
-                        } else if (settings.vpnMode) {
-                            val intent = VpnService.prepare(context)
-                            if (intent != null) {
-                                vpnPermission.launch(intent)
-                            } else {
-                                ProxyService.start(context)
-                            }
-                        } else {
-                            ProxyService.start(context)
+                    HeroShield(stats.running)
+                    Spacer(Modifier.size(16.dp))
+                    Column(Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                Modifier.size(10.dp)
+                                    .clip(CircleShape)
+                                    .background(dotColor),
+                            )
+                            Spacer(Modifier.size(8.dp))
+                            Text(
+                                if (stats.running) "Connected"
+                                else "Not connected",
+                                style = MaterialTheme.typography
+                                    .headlineMedium,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
-                    },
-                    shape = PillShape,
-                    modifier = Modifier.fillMaxWidth().height(52.dp)
-                        .then(press),
+                        Text(
+                            when {
+                                stats.running -> "via " +
+                                    settings.outboundLabel(
+                                        settings.selectedOutboundId,
+                                    ) + if (stats.vpnActive) {
+                                        ", VPN active"
+                                    } else {
+                                        ""
+                                    }
+                                settings.mode == Mode.DIRECT ->
+                                    "Direct fronting · via " +
+                                        settings.outboundLabel(
+                                            settings
+                                                .selectedOutboundId,
+                                        )
+                                settings.scriptIds.isNotEmpty() ->
+                                    settings.scriptLabel(
+                                        settings.scriptIds.first(), 0,
+                                    ) + " · via " +
+                                        settings.outboundLabel(
+                                            settings
+                                                .selectedOutboundId,
+                                        )
+                                else -> "No deployment yet · via " +
+                                    settings.outboundLabel(
+                                        settings.selectedOutboundId,
+                                    )
+                            },
+                            style = MaterialTheme.typography
+                                .bodyMedium,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(top = 4.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                Row(
+                    Modifier.fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Icon(
-                        Icons.Outlined.PowerSettingsNew, null,
-                        Modifier.size(18.dp),
+                    SmallChip(
+                        if (settings.vpnMode) "VPN mode"
+                        else "Proxy mode",
                     )
-                    Spacer(Modifier.size(8.dp))
-                    Text(
-                        if (stats.running) "Disconnect" else "Connect",
-                        fontWeight = FontWeight.SemiBold,
+                    SmallChip(
+                        if (settings.scriptIds.isEmpty()) {
+                            "No deployment"
+                        } else {
+                            settings.scriptLabel(
+                                settings.scriptIds.first(), 0,
+                            )
+                        },
+                    )
+                    SmallChip(
+                        settings.selectedSni.ifBlank { "SNI rotate" },
                     )
                 }
-                // Relay ping: quiet label/value row under Connect,
+                Text(
+                    "${sessionText ?: "00:00"}  ·  " +
+                        "↓ ${formatBytes(downRate)}/s  ·  " +
+                        "↑ ${formatBytes(upRate)}/s" +
+                        if (stats.running) {
+                            "  ·  ${stats.requests} req"
+                        } else {
+                            ""
+                        },
+                    style = MaterialTheme.typography.labelLarge,
+                    fontFamily = GeistMono,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 14.dp),
+                )
+                Spacer(Modifier.height(8.dp))
+                // Relay ping: quiet label/value row,
                 // action on the right. Detail goes to Logs.
                 val relay = probeResults.firstOrNull {
                     it.target == "relay" || it.target == "error"
@@ -642,8 +706,8 @@ private fun VpnScreen(
                     InfoButton(
                         "Deployment required",
                         "Add your Apps Script deployment ID and auth " +
-                            "key under Setup, then Deployments, before " +
-                            "connecting.",
+                            "key on the Script tab, under Setup, then " +
+                            "Deployments, before connecting.",
                     )
                 }
             }
@@ -686,10 +750,7 @@ private fun VpnScreen(
                         )
                     }
                     Button(
-                        onClick = {
-                            setupExpanded = true
-                            caExpanded = true
-                        },
+                        onClick = onOpenCaSettings,
                         shape = PillShape,
                     ) { Text("Open CA settings") }
                 }
@@ -699,6 +760,44 @@ private fun VpnScreen(
         // Dual quota (Google + Cloudflare).
         DualQuotaCard(settings)
 
+        Spacer(Modifier.height(88.dp))
+    }
+}
+
+// ── Script tab ───────────────────────────────────────────────────────────
+
+/**
+ * Apps Script relay setup: Routing, Google IP scan, and the Setup
+ * accordion (CA / Deployments / Outbounds), moved off the VPN tab.
+ * [expandCaSignal] increments when the VPN tab's CA warning button
+ * sends the user here; Setup -> CA Certificate opens expanded.
+ */
+@Composable
+private fun ScriptScreen(
+    vm: GNetViewModel,
+    settings: GNetSettings,
+    stats: Stats,
+    expandCaSignal: Int,
+) {
+    val sniResults by vm.sniResults.collectAsState()
+    // Accordion state (in-session).
+    var routingExpanded by remember { mutableStateOf(false) }
+    var setupExpanded by remember { mutableStateOf(false) }
+    var caExpanded by remember { mutableStateOf(false) }
+    var deploymentsExpanded by remember { mutableStateOf(false) }
+    var outboundsExpanded by remember { mutableStateOf(false) }
+    LaunchedEffect(expandCaSignal) {
+        if (expandCaSignal > 0) {
+            setupExpanded = true
+            caExpanded = true
+        }
+    }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Spacer(Modifier.height(4.dp))
         // Routing accordion. Explanations live behind InfoButton
         // on the right side of the control they describe; menus show
         // a SelectedMark check instead of any "Selected" text.
@@ -925,7 +1024,7 @@ private fun VpnScreen(
 
         }
 
-        // Google IP scan, visible on the VPN tab under Routing.
+        // Google IP scan, under Routing.
         GoogleIpScanCard(vm)
 
         // Setup accordion: CA / Deployments / Outbounds.
@@ -963,7 +1062,7 @@ private fun VpnScreen(
     }
 }
 
-/** Shield badge on the navy hero. Springs larger on connect; while
+/** Shield badge on the connection card. Springs larger on connect; while
  *  connected, two rings expand and fade out from it. The infinite
  *  transition only exists while running, so idle/disconnected costs
  *  no animation frames. */
@@ -995,9 +1094,10 @@ private fun HeroShield(running: Boolean) {
                         .scale(1f + phase * 0.42f)
                         .border(
                             width = 1.dp,
-                            color = Color.White.copy(
-                                alpha = (1f - phase) * 0.35f,
-                            ),
+                            color = MaterialTheme.colorScheme
+                                .onSurface.copy(
+                                    alpha = (1f - phase) * 0.35f,
+                                ),
                             shape = CircleShape,
                         ),
                 )
@@ -1007,7 +1107,11 @@ private fun HeroShield(running: Boolean) {
             Modifier.size(52.dp)
                 .scale(badgeScale)
                 .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.14f)),
+                .background(
+                    MaterialTheme.colorScheme.onSurface.copy(
+                        alpha = if (running) 0.10f else 0.06f,
+                    ),
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -1018,7 +1122,8 @@ private fun HeroShield(running: Boolean) {
                     "Not connected"
                 },
                 modifier = Modifier.size(28.dp),
-                tint = HeroButtonContainer,
+                tint = if (running) SuccessGreen
+                else MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

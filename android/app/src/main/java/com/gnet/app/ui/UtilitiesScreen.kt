@@ -9,9 +9,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Cloud
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Download
@@ -19,14 +22,18 @@ import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -34,7 +41,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.gnet.app.data.LogStore
 import com.gnet.app.data.SettingsStore
+import com.gnet.app.download.DownloadManager
+import com.gnet.app.telegram.TelegramManager
 import kotlinx.coroutines.launch
 
 /** Utilities sub-pages. Browser/GitHub/Email are inactive
@@ -44,6 +54,7 @@ enum class UtilityPage(val label: String) {
     DOWNLOADER("Downloader"),
     TELEGRAM("Telegram"),
     CLOUDFLARE("Cloudflare"),
+    AI("AI"),
 }
 
 private data class UtilityEntry(
@@ -78,6 +89,12 @@ private val UTILITIES = listOf(
             "with saved API tokens. Multiple accounts supported.",
     ),
     UtilityEntry(
+        "ai", "AI", Icons.Outlined.AutoAwesome,
+        UtilityPage.AI,
+        "Chat with Cloudflare Workers AI models using the active " +
+            "Cloudflare account. Follows its own Use G-net switch.",
+    ),
+    UtilityEntry(
         "github", "GitHub", Icons.Outlined.Code, null,
         "Coming soon. Repository and Actions management.",
     ),
@@ -103,6 +120,44 @@ fun UtilitiesScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val store = remember(context) { SettingsStore(context) }
+    // Stop signals: AI generation is cancelled through this token
+    // (AiScreen observes it); the other utilities stop directly.
+    var aiStopToken by remember { mutableIntStateOf(0) }
+    var stopNotice by remember { mutableStateOf<String?>(null) }
+    fun stopUtility(entry: UtilityEntry) {
+        stopNotice = when (entry.id) {
+            "telegram" -> {
+                TelegramManager.stopClient()
+                "Telegram stop requested."
+            }
+            "downloader" -> {
+                val active = DownloadManager.jobs.value
+                    .filter { it.isActive }
+                active.forEach { DownloadManager.pause(it.id) }
+                if (active.isEmpty()) {
+                    "Downloader: no active jobs."
+                } else {
+                    "Downloader: paused ${active.size} job(s)."
+                }
+            }
+            "cloudflare" -> {
+                // No cancellable job handle: in-flight API calls
+                // finish on their own; nothing new is started.
+                LogStore.log(
+                    "cloudflare",
+                    "Stop requested from Utilities; in-flight " +
+                        "requests are not cancelled.",
+                )
+                "Cloudflare: in-flight requests finish on " +
+                    "their own."
+            }
+            "ai" -> {
+                aiStopToken++
+                "AI generation stop requested."
+            }
+            else -> null
+        }
+    }
     when (page) {
         UtilityPage.LIST -> Column(
             Modifier.fillMaxSize()
@@ -113,6 +168,19 @@ fun UtilitiesScreen(
             // No in-page header: the top bar already shows
             // "G-net \u25CF Utilities".
             Spacer(Modifier.height(4.dp))
+            stopNotice?.let { notice ->
+                RelayCard {
+                    Text(
+                        notice,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(
+                            horizontal = 18.dp, vertical = 12.dp,
+                        ),
+                    )
+                }
+            }
             UTILITIES.forEach { entry ->
                 RelayCard {
                     Row(
@@ -150,6 +218,25 @@ fun UtilitiesScreen(
                                         .onSurfaceVariant,
                                 )
                             }
+                        }
+                        IconButton(
+                            onClick = { stopUtility(entry) },
+                            enabled = entry.page != null,
+                            modifier = Modifier.size(36.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Stop,
+                                contentDescription =
+                                    "Stop ${entry.label}",
+                                modifier = Modifier.size(18.dp),
+                                tint = if (entry.page != null) {
+                                    MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .outlineVariant
+                                },
+                            )
                         }
                         InfoButton(entry.label, entry.info)
                         Column(
@@ -204,5 +291,10 @@ fun UtilitiesScreen(
         UtilityPage.CLOUDFLARE -> CloudflareScreen(vm) {
             onPage(UtilityPage.LIST)
         }
+        UtilityPage.AI -> AiScreen(
+            vm = vm,
+            stopToken = aiStopToken,
+            onOpenCloudflare = { onPage(UtilityPage.CLOUDFLARE) },
+        )
     }
 }

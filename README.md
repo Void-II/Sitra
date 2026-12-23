@@ -1012,3 +1012,31 @@ Honest caveats:
 - Top bar shows bold "G-net ● <Tab>"; in-page About/Settings/
   Utilities headers removed.
 - No backend redeploy needed.
+
+## v0.13.0
+
+- Telegram background requests cut: 20s adaptive poll (60s backoff
+  on errors), skipped while any RPC/relay post is in flight, single
+  poll task, no dialog refetch per incoming message. Utilities list
+  gains a Stop button per item (Telegram client, downloader jobs,
+  AI generation; Cloudflare requests finish on their own).
+- AI utility: Workers AI chat with the active Cloudflare account
+  token, model picker, Use G-net switch respected.
+- Bigger bold "G-net ● Tab" top bar. New Script tab next to VPN
+  holds Routing, Setup and Google IP scan; VPN tab gets a
+  redesigned connection card and a Connect/Disconnect FAB.
+- Local proxy HTTP/SOCKS5 ports + Save now share one row.
+- Telegram complete: media shown as file details only (type, size,
+  duration, dimensions) with download-on-tap, then view/open;
+  stickers, video stickers and video messages follow the same
+  policy. Dialogs/messages/downloaded files cached locally and
+  shown instantly. History loads 20 at a time, older on scroll.
+  Full profiles (bio, username, phone, birthday, members, bot
+  commands, avatar on demand), bot inline/reply buttons and
+  commands, join by link/id, start bot by id, reactions, forward,
+  copy, reply, quote-reply, delete for me/everyone, formatted text
+  rendering + markdown-ish composing (**bold** __italic__ `mono`
+  ||spoiler|| ~~strike~~ > quote, links), simple file upload.
+  Best-effort limits: profile music/videos depend on Telethon TL
+  layer (empty on 1.36), custom-emoji reactions skipped.
+- No backend redeploy needed.

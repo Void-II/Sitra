@@ -856,10 +856,14 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 var socksPort by remember(settings.socksPort) {
                     mutableStateOf(settings.socksPort.toString())
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     OutlinedTextField(
                         httpPort, { httpPort = it.filter(Char::isDigit) },
-                        label = { Text("HTTP port") }, singleLine = true,
+                        label = { Text("HTTP") }, singleLine = true,
                         shape = FieldShape,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Number,
@@ -868,22 +872,17 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     )
                     OutlinedTextField(
                         socksPort, { socksPort = it.filter(Char::isDigit) },
-                        label = { Text("SOCKS5 port") }, singleLine = true,
+                        label = { Text("SOCKS5") }, singleLine = true,
                         shape = FieldShape,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Number,
                         ),
                         modifier = Modifier.weight(1f),
                     )
-                }
-                Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Spacer(Modifier.weight(1f))
                     InfoButton(
                         "Local proxy ports",
-                        "Port changes apply on next connect.",
+                        "HTTP and SOCKS5 local proxy ports. Changes " +
+                            "apply on next connect.",
                     )
                     Button(
                         shape = PillShape,

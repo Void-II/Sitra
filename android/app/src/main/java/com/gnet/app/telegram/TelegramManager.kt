@@ -1,6 +1,8 @@
 package com.gnet.app.telegram
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -20,7 +22,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.KeyStore
@@ -39,6 +43,49 @@ data class TgChat(
     val title: String,
     val lastMessage: String,
     val unread: Int,
+    /** user | bot | channel | group ("" from older cache). */
+    val kind: String = "",
+    val username: String = "",
+)
+
+data class TgMedia(
+    /** photo|video|file|voice|audio|sticker|video_sticker|
+     *  video_message|gif */
+    val kind: String,
+    val name: String = "",
+    val mime: String = "",
+    val size: Long = 0,
+    val duration: Int = 0,
+    val width: Int = 0,
+    val height: Int = 0,
+    val emoji: String = "",
+)
+
+data class TgEntity(
+    val type: String,
+    val offset: Int,
+    val length: Int,
+    val url: String = "",
+    val userId: Long = 0,
+)
+
+data class TgButton(
+    val text: String,
+    /** url | callback | text | switch */
+    val type: String,
+    val url: String = "",
+    val dataB64: String = "",
+)
+
+data class TgReaction(
+    val emoji: String,
+    val count: Int,
+    val chosen: Boolean,
+)
+
+data class TgBotCommand(
+    val command: String,
+    val description: String,
 )
 
 data class TgMessage(
@@ -46,6 +93,261 @@ data class TgMessage(
     val text: String,
     val outgoing: Boolean,
     val date: Int,
+    val senderId: Long = 0,
+    val senderName: String = "",
+    val replyToId: Long = 0,
+    val forwardFrom: String = "",
+    val views: Int = 0,
+    val entities: List<TgEntity> = emptyList(),
+    val media: TgMedia? = null,
+    val reactions: List<TgReaction> = emptyList(),
+    val buttons: List<List<TgButton>> = emptyList(),
+    val replyKeyboard: List<List<String>> = emptyList(),
+    /** Downloaded media file in the local cache, if any. */
+    val localPath: String? = null,
+)
+
+data class TgProfile(
+    val id: Long,
+    val title: String,
+    val kind: String = "",
+    val username: String = "",
+    val bio: String = "",
+    val phone: String = "",
+    val birthday: String = "",
+    val members: Long = 0,
+    val online: String = "",
+    val verified: Boolean = false,
+    val botCommands: List<TgBotCommand> = emptyList(),
+    val commonChats: Int = 0,
+    val hasAvatar: Boolean = false,
+    val music: String = "",
+    val profileVideos: Int = 0,
+    /** Downloaded avatar file in the local cache, if any. */
+    val avatarPath: String? = null,
+)
+
+// ── JSON (Python contract shape; also the on-disk cache shape,
+//    plus local_path) ─────────────────────────────────────────────
+
+private fun JSONObject.flexString(key: String): String {
+    if (!has(key) || isNull(key)) return ""
+    return when (val v = opt(key)) {
+        is String -> v
+        is Boolean -> if (v) "yes" else ""
+        is Number -> v.toString()
+        is JSONObject -> {
+            // e.g. music {title, performer}, birthday {day, month,
+            // year}: join the human parts that are present.
+            val parts = listOf(
+                "title", "performer", "name", "artist",
+            ).map { v.optString(it) }.filter { it.isNotBlank() }
+            if (parts.isNotEmpty()) parts.joinToString(" - ")
+            else {
+                val d = v.optInt("day")
+                val m = v.optInt("month")
+                val y = v.optInt("year")
+                listOf(d, m, y).filter { it > 0 }
+                    .joinToString(".") { it.toString() }
+            }
+        }
+        else -> ""
+    }
+}
+
+private fun JSONObject.flexInt(key: String): Int {
+    if (!has(key) || isNull(key)) return 0
+    return when (val v = opt(key)) {
+        is Number -> v.toInt()
+        is Boolean -> if (v) 1 else 0
+        is JSONArray -> v.length()
+        is String -> v.toIntOrNull() ?: 0
+        else -> 0
+    }
+}
+
+private fun JSONObject.toChat(): TgChat = TgChat(
+    id = optLong("id"),
+    title = optString("title", "Chat"),
+    lastMessage = optString("last"),
+    unread = optInt("unread"),
+    kind = optString("kind"),
+    username = optString("username"),
+)
+
+private fun TgChat.toJson(): JSONObject = JSONObject().apply {
+    put("id", id)
+    put("title", title)
+    put("last", lastMessage)
+    put("unread", unread)
+    put("kind", kind)
+    put("username", username)
+}
+
+private fun JSONObject.toMessage(): TgMessage {
+    val mediaObj = optJSONObject("media")
+    return TgMessage(
+        id = optLong("id"),
+        text = optString("text"),
+        outgoing = optBoolean("outgoing"),
+        date = optInt("date"),
+        senderId = optLong("sender_id"),
+        senderName = optString("sender_name"),
+        replyToId = optLong("reply_to_id"),
+        forwardFrom = optString("forward_from"),
+        views = optInt("views"),
+        entities = optJSONArray("entities")?.let { arr ->
+            List(arr.length()) { i ->
+                val e = arr.getJSONObject(i)
+                TgEntity(
+                    type = e.optString("type"),
+                    offset = e.optInt("offset"),
+                    length = e.optInt("length"),
+                    url = e.optString("url"),
+                    userId = e.optLong("user_id"),
+                )
+            }
+        } ?: emptyList(),
+        media = mediaObj?.let { m ->
+            TgMedia(
+                kind = m.optString("kind", "file"),
+                name = m.optString("name"),
+                mime = m.optString("mime"),
+                size = m.optLong("size"),
+                duration = m.optInt("duration"),
+                width = m.optInt("width"),
+                height = m.optInt("height"),
+                emoji = m.optString("emoji"),
+            )
+        },
+        reactions = optJSONArray("reactions")?.let { arr ->
+            List(arr.length()) { i ->
+                val r = arr.getJSONObject(i)
+                TgReaction(
+                    emoji = r.optString("emoji"),
+                    count = r.optInt("count"),
+                    chosen = r.optBoolean("chosen"),
+                )
+            }
+        } ?: emptyList(),
+        buttons = optJSONArray("buttons")?.let { rows ->
+            List(rows.length()) { i ->
+                val row = rows.optJSONArray(i)
+                if (row == null) emptyList() else List(row.length()) { j ->
+                    val b = row.getJSONObject(j)
+                    TgButton(
+                        text = b.optString("text"),
+                        type = b.optString("type", "text"),
+                        url = b.optString("url"),
+                        dataB64 = b.optString("data_b64"),
+                    )
+                }
+            }
+        } ?: emptyList(),
+        replyKeyboard = optJSONArray("reply_keyboard")?.let { rows ->
+            List(rows.length()) { i ->
+                val row = rows.optJSONArray(i)
+                if (row == null) emptyList() else List(row.length()) { j ->
+                    row.optJSONObject(j)?.optString("text")
+                        ?: row.optString(j)
+                }
+            }
+        } ?: emptyList(),
+        localPath = optString("local_path")
+            .takeIf { it.isNotBlank() },
+    )
+}
+
+private fun TgMessage.toJson(): JSONObject = JSONObject().apply {
+    put("id", id)
+    put("text", text)
+    put("outgoing", outgoing)
+    put("date", date)
+    put("sender_id", senderId)
+    put("sender_name", senderName)
+    put("reply_to_id", replyToId)
+    put("forward_from", forwardFrom)
+    put("views", views)
+    put("entities", JSONArray().apply {
+        entities.forEach { e ->
+            put(JSONObject().apply {
+                put("type", e.type)
+                put("offset", e.offset)
+                put("length", e.length)
+                put("url", e.url)
+                put("user_id", e.userId)
+            })
+        }
+    })
+    media?.let { m ->
+        put("media", JSONObject().apply {
+            put("kind", m.kind)
+            put("name", m.name)
+            put("mime", m.mime)
+            put("size", m.size)
+            put("duration", m.duration)
+            put("width", m.width)
+            put("height", m.height)
+            put("emoji", m.emoji)
+        })
+    }
+    put("reactions", JSONArray().apply {
+        reactions.forEach { r ->
+            put(JSONObject().apply {
+                put("emoji", r.emoji)
+                put("count", r.count)
+                put("chosen", r.chosen)
+            })
+        }
+    })
+    put("buttons", JSONArray().apply {
+        buttons.forEach { row ->
+            put(JSONArray().apply {
+                row.forEach { b ->
+                    put(JSONObject().apply {
+                        put("text", b.text)
+                        put("type", b.type)
+                        put("url", b.url)
+                        put("data_b64", b.dataB64)
+                    })
+                }
+            })
+        }
+    })
+    put("reply_keyboard", JSONArray().apply {
+        replyKeyboard.forEach { row ->
+            put(JSONArray().apply {
+                row.forEach { put(JSONObject().put("text", it)) }
+            })
+        }
+    })
+    localPath?.let { put("local_path", it) }
+}
+
+private fun JSONObject.toProfile(): TgProfile = TgProfile(
+    id = optLong("id"),
+    title = optString("title", "Profile"),
+    kind = optString("kind"),
+    username = optString("username"),
+    bio = optString("bio"),
+    phone = optString("phone"),
+    birthday = flexString("birthday"),
+    members = optLong("members"),
+    online = flexString("online"),
+    verified = optBoolean("verified"),
+    botCommands = optJSONArray("bot_commands")?.let { arr ->
+        List(arr.length()) { i ->
+            val c = arr.getJSONObject(i)
+            TgBotCommand(
+                command = c.optString("command"),
+                description = c.optString("description"),
+            )
+        }
+    } ?: emptyList(),
+    commonChats = flexInt("common_chats"),
+    hasAvatar = optBoolean("has_avatar"),
+    music = flexString("music"),
+    profileVideos = flexInt("profile_videos"),
 )
 
 /**
@@ -295,6 +597,49 @@ object TelegramManager {
     private val _openChatId = MutableStateFlow<Long?>(null)
     val openChatId: StateFlow<Long?> = _openChatId
 
+    /** Profile page sits one level above chat/dialogs; App.kt's
+     *  back stack steps profile -> chat/dialogs via [closeProfile],
+     *  same contract as [openChatId]/[closeChat]. */
+    private val _profileOpen = MutableStateFlow(false)
+    val profileOpen: StateFlow<Boolean> = _profileOpen
+    private val _profile = MutableStateFlow<TgProfile?>(null)
+    val profile: StateFlow<TgProfile?> = _profile
+    private val _profileLoading = MutableStateFlow(false)
+    val profileLoading: StateFlow<Boolean> = _profileLoading
+    private var profileChatId: Long? = null
+
+    private val _loadingChats = MutableStateFlow(false)
+    val loadingChats: StateFlow<Boolean> = _loadingChats
+    private val _loadingHistory = MutableStateFlow(false)
+    val loadingHistory: StateFlow<Boolean> = _loadingHistory
+    private val _loadingOlder = MutableStateFlow(false)
+    val loadingOlder: StateFlow<Boolean> = _loadingOlder
+    private val _hasMore = MutableStateFlow(false)
+    val hasMore: StateFlow<Boolean> = _hasMore
+    /** Message ids with a media download in flight. */
+    private val _downloading = MutableStateFlow<Set<Long>>(emptySet())
+    val downloading: StateFlow<Set<Long>> = _downloading
+    private val _uploading = MutableStateFlow(false)
+    val uploading: StateFlow<Boolean> = _uploading
+    private val _botCommands =
+        MutableStateFlow<List<TgBotCommand>>(emptyList())
+    val botCommands: StateFlow<List<TgBotCommand>> = _botCommands
+    /** One-shot toast text (callback answers, action results). */
+    private val _notice = MutableStateFlow<String?>(null)
+    val notice: StateFlow<String?> = _notice
+    /** One-shot URL the screen should open (callback url). */
+    private val _openUrl = MutableStateFlow<String?>(null)
+    val openUrl: StateFlow<String?> = _openUrl
+
+    fun clearNotice() { _notice.value = null }
+    fun clearOpenUrl() { _openUrl.value = null }
+
+    // Polling desired state (screen visibility) vs last state sent
+    // to Python; duplicates are dropped, and the desired state is
+    // (re)applied once the client reaches READY.
+    private var desiredPolling = false
+    private var sentPolling: Boolean? = null
+
     private fun ensurePython(context: Context): PyObject {
         module?.let { return it }
         val startedNs = System.nanoTime()
@@ -306,6 +651,108 @@ object TelegramManager {
         val ms = (System.nanoTime() - startedNs) / 1_000_000
         LogStore.log("telegram", "Python+Telethon init ${ms}ms")
         return mod
+    }
+
+    // ── Local cache ──────────────────────────────────────────────
+    // filesDir/telegram_cache/<accountId>/dialogs.json,
+    // messages_<chatId>.json, media/ (downloads + avatars).
+    // Cache JSON uses the same shape as the Python contract (plus
+    // local_path), so one parser serves both.
+
+    private fun cacheDir(context: Context): File {
+        val accountId = TelegramCredentials.activeAccountId(context)
+            .ifBlank { "default" }
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return File(
+            File(context.filesDir, "telegram_cache"), accountId,
+        ).apply { mkdirs() }
+    }
+
+    private fun mediaDir(context: Context): File =
+        File(cacheDir(context), "media").apply { mkdirs() }
+
+    private fun loadCachedDialogs(context: Context) {
+        runCatching {
+            val file = File(cacheDir(context), "dialogs.json")
+            if (!file.isFile) return
+            val arr = JSONObject(file.readText())
+                .optJSONArray("dialogs") ?: return
+            _chats.value = List(arr.length()) {
+                arr.getJSONObject(it).toChat()
+            }
+        }.onFailure {
+            LogStore.log("telegram", "dialogs cache read: ${it.message}")
+        }
+    }
+
+    private fun saveDialogsCache() {
+        val context = appContext ?: return
+        runCatching {
+            val arr = JSONArray()
+            _chats.value.forEach { arr.put(it.toJson()) }
+            File(cacheDir(context), "dialogs.json").writeText(
+                JSONObject().put("dialogs", arr).toString(),
+            )
+        }.onFailure {
+            LogStore.log("telegram", "dialogs cache write: ${it.message}")
+        }
+    }
+
+    private fun loadCachedMessages(
+        context: Context,
+        chatId: Long,
+    ): List<TgMessage> = runCatching {
+        val file = File(cacheDir(context), "messages_$chatId.json")
+        if (!file.isFile) return emptyList()
+        val arr = JSONObject(file.readText())
+            .optJSONArray("messages") ?: return emptyList()
+        List(arr.length()) { arr.getJSONObject(it).toMessage() }
+            .sortedBy { it.id }
+    }.getOrElse {
+        LogStore.log("telegram", "messages cache read: ${it.message}")
+        emptyList()
+    }
+
+    private fun saveMessagesCache(chatId: Long) {
+        if (chatId != _openChatId.value) return
+        val context = appContext ?: return
+        runCatching {
+            val arr = JSONArray()
+            _messages.value.forEach { arr.put(it.toJson()) }
+            File(cacheDir(context), "messages_$chatId.json")
+                .writeText(
+                    JSONObject().put("messages", arr).toString(),
+                )
+        }.onFailure {
+            LogStore.log("telegram", "messages cache write: ${it.message}")
+        }
+    }
+
+    /** Merge [incoming] into the open chat by id (incoming wins,
+     *  but a known localPath survives a refresh that lacks it). */
+    private fun mergeMessages(incoming: List<TgMessage>) {
+        val byId = LinkedHashMap<Long, TgMessage>()
+        _messages.value.forEach { byId[it.id] = it }
+        incoming.forEach { msg ->
+            val old = byId[msg.id]
+            byId[msg.id] = if (msg.localPath == null &&
+                old?.localPath != null
+            ) {
+                msg.copy(localPath = old.localPath)
+            } else msg
+        }
+        _messages.value = byId.values.sortedBy { it.id }
+    }
+
+    private fun clearChatState() {
+        _chats.value = emptyList()
+        _messages.value = emptyList()
+        _openChatId.value = null
+        _profileOpen.value = false
+        _profile.value = null
+        profileChatId = null
+        _botCommands.value = emptyList()
+        _hasMore.value = false
     }
 
     fun start(
@@ -325,6 +772,9 @@ object TelegramManager {
             _auth.value != TgAuth.IDLE && _auth.value != TgAuth.ERROR
         ) return
         startedWith = fingerprint
+        // Instant dialogs from cache; refreshed in background once
+        // the client is READY.
+        if (_chats.value.isEmpty()) loadCachedDialogs(context)
         _auth.value = TgAuth.STARTING
         _status.value = if (settings.useGnetFor("telegram")) {
             "Starting Telegram over relay..."
@@ -349,7 +799,10 @@ object TelegramManager {
                     ).toString(),
                 )
                 applyResult(context, result)
-                if (_auth.value == TgAuth.READY) loadChats()
+                if (_auth.value == TgAuth.READY) {
+                    applyPolling()
+                    loadChats()
+                }
             }.onFailure { fail(it) }
         }
     }
@@ -408,10 +861,9 @@ object TelegramManager {
                         "len=${candidate.length}",
                 )
                 runCatching { mod.callAttr("stop") }
+                sentPolling = null
                 TelegramCredentials.saveSession(context, candidate)
-                _chats.value = emptyList()
-                _messages.value = emptyList()
-                _openChatId.value = null
+                clearChatState()
                 // Force start() past its already-running guard so
                 // the imported session is the one that connects.
                 startedWith = ""
@@ -454,14 +906,13 @@ object TelegramManager {
         appContext = context.applicationContext
         scope.launch {
             runCatching { module?.callAttr("stop") }
+            sentPolling = null
             val state = UtilityAccounts.update(context) {
                 it.copy(activeTgId = accountId)
             }
             val account = state.activeTg ?: return@launch
             startedWith = ""
-            _chats.value = emptyList()
-            _messages.value = emptyList()
-            _openChatId.value = null
+            clearChatState()
             _auth.value = TgAuth.IDLE
             val apiId = account.apiId.toIntOrNull()
                 ?: TelegramCredentials.load(context).apiId
@@ -501,6 +952,7 @@ object TelegramManager {
     fun removeAccount(context: Context, accountId: String) {
         scope.launch {
             runCatching { module?.callAttr("stop") }
+            sentPolling = null
             UtilityAccounts.update(context) { state ->
                 val rest = state.tgAccounts
                     .filterNot { it.id == accountId }
@@ -512,19 +964,52 @@ object TelegramManager {
                 )
             }
             startedWith = ""
-            _chats.value = emptyList()
-            _messages.value = emptyList()
-            _openChatId.value = null
+            clearChatState()
             _auth.value = TgAuth.IDLE
             _status.value = "Account removed"
         }
     }
 
-    /** Pause/resume update polling with tab visibility (quota). */
+    /** Pause/resume update polling with tab visibility (quota).
+     *  Duplicate calls are dropped; the desired state is applied
+     *  when the client next reaches READY. */
     fun setPolling(active: Boolean) {
+        desiredPolling = active
+        applyPolling()
+    }
+
+    private fun applyPolling() {
         val mod = module ?: return
+        if (sentPolling == desiredPolling) return
+        val target = desiredPolling
+        sentPolling = target
         scope.launch {
-            runCatching { mod.callAttr("set_polling", active) }
+            runCatching { mod.callAttr("set_polling", target) }
+                .onFailure {
+                    if (sentPolling == target) sentPolling = null
+                    LogStore.log(
+                        "telegram", "set_polling: ${it.message}",
+                    )
+                }
+        }
+    }
+
+    /** Utilities stop button: stop the Python client, polling
+     *  off, back to IDLE. Cached dialogs/messages stay on disk. */
+    fun stopClient() {
+        desiredPolling = false
+        scope.launch {
+            runCatching { module?.callAttr("stop") }
+            sentPolling = null
+            startedWith = ""
+            _openChatId.value = null
+            _profileOpen.value = false
+            _profile.value = null
+            profileChatId = null
+            _auth.value = TgAuth.IDLE
+            _status.value = "Stopped"
+            _error.value = null
+            LogStore.log("telegram", "client stopped")
         }
     }
 
@@ -559,11 +1044,10 @@ object TelegramManager {
         val context = appContext
         scope.launch {
             runCatching { module?.callAttr("stop") }
+            sentPolling = null
             context?.let { TelegramCredentials.clearSession(it) }
             startedWith = ""
-            _chats.value = emptyList()
-            _messages.value = emptyList()
-            _openChatId.value = null
+            clearChatState()
             _auth.value = TgAuth.IDLE
             _status.value = "Session reset"
             _error.value = null
@@ -573,6 +1057,8 @@ object TelegramManager {
     fun loadChats() {
         val mod = module ?: return
         val context = appContext ?: return
+        if (_loadingChats.value) return
+        _loadingChats.value = true
         scope.launch {
             runCatching {
                 val result = JSONObject(
@@ -583,49 +1069,95 @@ object TelegramManager {
                 val arr = result.optJSONArray("dialogs")
                 _chats.value = buildList {
                     if (arr != null) for (i in 0 until arr.length()) {
-                        val d = arr.getJSONObject(i)
-                        add(
-                            TgChat(
-                                id = d.optLong("id"),
-                                title = d.optString("title", "Chat"),
-                                lastMessage = d.optString("last"),
-                                unread = d.optInt("unread"),
-                            ),
-                        )
+                        add(arr.getJSONObject(i).toChat())
                     }
                 }
+                saveDialogsCache()
             }.onFailure { fail(it, keepAuth = true) }
+            _loadingChats.value = false
         }
     }
 
     fun openChat(chatId: Long) {
         _openChatId.value = chatId
-        _messages.value = emptyList()
-        val mod = module ?: return
-        val context = appContext ?: return
-        scope.launch {
-            runCatching {
-                val result = JSONObject(
-                    mod.callAttr("history", chatId, 50).toString(),
-                )
-                resultError(result)?.let { throw IllegalStateException(it) }
-                saveSession(context, result)
-                val arr = result.optJSONArray("messages")
-                _messages.value = buildList {
-                    if (arr != null) for (i in 0 until arr.length()) {
-                        add(arr.getJSONObject(i).toMessage())
-                    }
-                }
-            }.onFailure { fail(it, keepAuth = true) }
+        _profileOpen.value = false
+        _botCommands.value = emptyList()
+        val context = appContext
+        // Instant history from cache, refreshed in background.
+        _messages.value = if (context != null) {
+            loadCachedMessages(context, chatId)
+        } else emptyList()
+        _hasMore.value = true
+        // Opening a chat clears its unread badge locally.
+        if (_chats.value.any { it.id == chatId && it.unread > 0 }) {
+            _chats.value = _chats.value.map {
+                if (it.id == chatId) it.copy(unread = 0) else it
+            }
+            saveDialogsCache()
         }
+        fetchHistory(chatId, offsetId = 0L, older = false)
     }
 
     fun closeChat() {
         _openChatId.value = null
+        _profileOpen.value = false
+        _profile.value = null
+        profileChatId = null
         _messages.value = emptyList()
+        _hasMore.value = false
     }
 
-    fun sendText(text: String) {
+    /** Fetch the next 20 messages older than the oldest loaded. */
+    fun loadOlder() {
+        val chatId = _openChatId.value ?: return
+        if (!_hasMore.value || _loadingOlder.value ||
+            _loadingHistory.value
+        ) return
+        val oldest = _messages.value.minOfOrNull { it.id } ?: return
+        fetchHistory(chatId, offsetId = oldest, older = true)
+    }
+
+    private fun fetchHistory(
+        chatId: Long,
+        offsetId: Long,
+        older: Boolean,
+    ) {
+        val mod = module ?: return
+        val context = appContext ?: return
+        if (older) _loadingOlder.value = true
+        else _loadingHistory.value = true
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr(
+                        "history", chatId, 20, offsetId,
+                    ).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                if (chatId != _openChatId.value) return@runCatching
+                val arr = result.optJSONArray("messages")
+                val fetched = buildList {
+                    if (arr != null) for (i in 0 until arr.length()) {
+                        add(arr.getJSONObject(i).toMessage())
+                    }
+                }
+                mergeMessages(fetched)
+                _hasMore.value = if (result.has("has_more")) {
+                    result.optBoolean("has_more")
+                } else fetched.size >= 20
+                saveMessagesCache(chatId)
+            }.onFailure { fail(it, keepAuth = true) }
+            if (older) _loadingOlder.value = false
+            else _loadingHistory.value = false
+        }
+    }
+
+    fun sendText(
+        text: String,
+        replyToId: Long = 0L,
+        quoteText: String = "",
+    ) {
         val chatId = _openChatId.value ?: return
         if (text.isBlank()) return
         val mod = module ?: return
@@ -635,30 +1167,464 @@ object TelegramManager {
                 val result = JSONObject(
                     mod.callAttr(
                         "send_message", chatId, text.trim(),
+                        replyToId, quoteText,
                     ).toString(),
                 )
                 resultError(result)?.let { throw IllegalStateException(it) }
                 saveSession(context, result)
                 result.optJSONObject("message")?.let {
-                    _messages.value = _messages.value + it.toMessage()
+                    mergeMessages(listOf(it.toMessage()))
+                    saveMessagesCache(chatId)
                 }
             }.onFailure { fail(it, keepAuth = true) }
         }
     }
 
+    /** [emoji] blank removes my reaction. */
+    fun react(messageId: Long, emoji: String) {
+        val chatId = _openChatId.value ?: return
+        val mod = module ?: return
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr(
+                        "react", chatId, messageId, emoji,
+                    ).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                val updated = result.optJSONObject("message")
+                if (updated != null) {
+                    mergeMessages(listOf(updated.toMessage()))
+                } else {
+                    // Local toggle: drop my old choice, add new.
+                    _messages.value = _messages.value.map { msg ->
+                        if (msg.id != messageId) msg else {
+                            val kept = msg.reactions.mapNotNull { r ->
+                                when {
+                                    r.chosen && r.count <= 1 -> null
+                                    r.chosen -> r.copy(
+                                        count = r.count - 1,
+                                        chosen = false,
+                                    )
+                                    else -> r
+                                }
+                            }.toMutableList()
+                            if (emoji.isNotBlank()) {
+                                val i = kept.indexOfFirst {
+                                    it.emoji == emoji
+                                }
+                                if (i >= 0) {
+                                    kept[i] = kept[i].copy(
+                                        count = kept[i].count + 1,
+                                        chosen = true,
+                                    )
+                                } else {
+                                    kept.add(TgReaction(emoji, 1, true))
+                                }
+                            }
+                            msg.copy(reactions = kept)
+                        }
+                    }
+                }
+                saveMessagesCache(chatId)
+            }.onFailure { fail(it, keepAuth = true) }
+        }
+    }
+
+    fun deleteMessages(ids: List<Long>, revoke: Boolean) {
+        val chatId = _openChatId.value ?: return
+        if (ids.isEmpty()) return
+        val mod = module ?: return
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr(
+                        "delete_messages", chatId,
+                        ids.joinToString(","), revoke,
+                    ).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                _messages.value = _messages.value
+                    .filterNot { it.id in ids }
+                saveMessagesCache(chatId)
+            }.onFailure { fail(it, keepAuth = true) }
+        }
+    }
+
+    fun forwardMessages(
+        fromChatId: Long,
+        toChatId: Long,
+        ids: List<Long>,
+    ) {
+        if (ids.isEmpty()) return
+        val mod = module ?: return
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr(
+                        "forward_messages", fromChatId, toChatId,
+                        ids.joinToString(","),
+                    ).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                _notice.value = "Forwarded"
+            }.onFailure { fail(it, keepAuth = true) }
+        }
+    }
+
+    /** Download a message's media into the cache; marks
+     *  [TgMessage.localPath] and persists it. */
+    fun downloadMedia(message: TgMessage) {
+        val chatId = _openChatId.value ?: return
+        val mod = module ?: return
+        val context = appContext ?: return
+        if (message.id in _downloading.value) return
+        _downloading.value = _downloading.value + message.id
+        scope.launch {
+            runCatching {
+                val media = message.media
+                val rawName = media?.name.orEmpty()
+                    .substringAfterLast('/')
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val ext = when {
+                    rawName.contains('.') -> ""
+                    media?.kind == "photo" ||
+                        media?.kind == "sticker" -> ".jpg"
+                    media?.kind == "voice" -> ".ogg"
+                    media?.kind == "audio" -> ".mp3"
+                    media?.kind == "gif" ||
+                        media?.kind?.contains("video") == true ->
+                        ".mp4"
+                    else -> ".bin"
+                }
+                val fileName = "msg_${chatId}_${message.id}_" +
+                    rawName.ifBlank { media?.kind ?: "file" } + ext
+                val target = File(mediaDir(context), fileName)
+                val result = JSONObject(
+                    mod.callAttr(
+                        "download_media", chatId, message.id,
+                        target.absolutePath,
+                    ).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                val path = result.optString("path")
+                    .ifBlank { target.absolutePath }
+                _messages.value = _messages.value.map { msg ->
+                    if (msg.id != message.id) msg else msg.copy(
+                        localPath = path,
+                        media = msg.media?.copy(
+                            name = result.optString("name")
+                                .ifBlank { msg.media.name },
+                            mime = result.optString("mime")
+                                .ifBlank { msg.media.mime },
+                            size = result.optLong("size")
+                                .takeIf { it > 0 } ?: msg.media.size,
+                        ),
+                    )
+                }
+                saveMessagesCache(chatId)
+            }.onFailure { fail(it, keepAuth = true) }
+            _downloading.value = _downloading.value - message.id
+        }
+    }
+
+    /** Copy [uri] into the cache, then upload it to the open
+     *  chat with [caption] (the composer draft). */
+    fun uploadFile(uri: Uri, caption: String) {
+        val chatId = _openChatId.value ?: return
+        val mod = module ?: return
+        val context = appContext ?: return
+        if (_uploading.value) return
+        _uploading.value = true
+        scope.launch {
+            runCatching {
+                var name = "file"
+                context.contentResolver.query(
+                    uri, null, null, null, null,
+                )?.use { cursor ->
+                    val idx = cursor.getColumnIndex(
+                        OpenableColumns.DISPLAY_NAME,
+                    )
+                    if (idx >= 0 && cursor.moveToFirst()) {
+                        name = cursor.getString(idx)
+                            ?.substringAfterLast('/')
+                            ?.replace(
+                                Regex("[^A-Za-z0-9._-]"), "_",
+                            )?.ifBlank { "file" } ?: "file"
+                    }
+                }
+                val target = File(
+                    mediaDir(context),
+                    "up_${System.currentTimeMillis()}_$name",
+                )
+                val input = context.contentResolver
+                    .openInputStream(uri)
+                    ?: throw IllegalStateException(
+                        "Cannot read the picked file",
+                    )
+                input.use { stream ->
+                    target.outputStream().use { stream.copyTo(it) }
+                }
+                val result = JSONObject(
+                    mod.callAttr(
+                        "upload_file", chatId,
+                        target.absolutePath, caption.trim(),
+                    ).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                result.optJSONObject("message")?.let {
+                    mergeMessages(listOf(it.toMessage()))
+                    saveMessagesCache(chatId)
+                }
+            }.onFailure { fail(it, keepAuth = true) }
+            _uploading.value = false
+        }
+    }
+
+    // ── Profile ──────────────────────────────────────────────────
+
+    fun openProfile(chatId: Long) {
+        profileChatId = chatId
+        _profileOpen.value = true
+        _profile.value = null
+        val mod = module ?: return
+        val context = appContext ?: return
+        _profileLoading.value = true
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr("profile", chatId).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                if (profileChatId != chatId) return@runCatching
+                val avatar = avatarFile(context, chatId)
+                _profile.value = result.toProfile().copy(
+                    avatarPath = if (avatar.isFile) {
+                        avatar.absolutePath
+                    } else null,
+                )
+                if (_profile.value?.botCommands
+                        ?.isNotEmpty() == true
+                ) {
+                    _botCommands.value =
+                        _profile.value!!.botCommands
+                }
+            }.onFailure { fail(it, keepAuth = true) }
+            _profileLoading.value = false
+        }
+    }
+
+    fun closeProfile() {
+        _profileOpen.value = false
+        _profile.value = null
+        profileChatId = null
+    }
+
+    private fun avatarFile(context: Context, chatId: Long): File =
+        File(mediaDir(context), "avatar_$chatId.jpg")
+
+    fun downloadAvatar() {
+        val chatId = profileChatId ?: return
+        val mod = module ?: return
+        val context = appContext ?: return
+        _profileLoading.value = true
+        scope.launch {
+            runCatching {
+                val target = avatarFile(context, chatId)
+                val result = JSONObject(
+                    mod.callAttr(
+                        "download_avatar", chatId,
+                        target.absolutePath,
+                    ).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                val path = result.optString("path")
+                    .ifBlank { target.absolutePath }
+                _profile.value = _profile.value?.copy(
+                    avatarPath = path,
+                )
+            }.onFailure { fail(it, keepAuth = true) }
+            _profileLoading.value = false
+        }
+    }
+
+    /** Bot command list for the open chat (via profile, without
+     *  opening the profile page). */
+    fun loadBotCommands(chatId: Long) {
+        val mod = module ?: return
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr("profile", chatId).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                if (chatId == _openChatId.value) {
+                    _botCommands.value =
+                        result.toProfile().botCommands
+                }
+            }.onFailure {
+                LogStore.log(
+                    "telegram", "bot commands: ${it.message}",
+                )
+            }
+        }
+    }
+
+    // ── Join / start bot / callback ──────────────────────────────
+
+    fun join(target: String) = joinOrStart("join", target, "")
+
+    fun startBot(target: String, param: String) =
+        joinOrStart("start_bot", target, param)
+
+    private fun joinOrStart(
+        func: String,
+        target: String,
+        param: String,
+    ) {
+        if (target.isBlank()) return
+        val mod = module ?: return
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val result = if (func == "join") {
+                    JSONObject(
+                        mod.callAttr(func, target.trim()).toString(),
+                    )
+                } else {
+                    JSONObject(
+                        mod.callAttr(
+                            func, target.trim(), param.trim(),
+                        ).toString(),
+                    )
+                }
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                val chat = result.optJSONObject("chat")?.toChat()
+                if (chat != null) {
+                    _chats.value = listOf(chat) +
+                        _chats.value.filterNot { it.id == chat.id }
+                    saveDialogsCache()
+                    openChat(chat.id)
+                } else {
+                    loadChats()
+                }
+            }.onFailure { fail(it, keepAuth = true) }
+        }
+    }
+
+    fun callback(messageId: Long, dataB64: String) {
+        val chatId = _openChatId.value ?: return
+        val mod = module ?: return
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr(
+                        "callback", chatId, messageId, dataB64,
+                    ).toString(),
+                )
+                resultError(result)?.let { throw IllegalStateException(it) }
+                saveSession(context, result)
+                result.optString("answer").takeIf {
+                    it.isNotBlank()
+                }?.let { _notice.value = it }
+                result.optString("url").takeIf {
+                    it.isNotBlank()
+                }?.let { _openUrl.value = it }
+            }.onFailure { fail(it, keepAuth = true) }
+        }
+    }
+
+    // ── Python events ────────────────────────────────────────────
+    // {type:new|edit|delete, chat_id, message|ids}. Updates local
+    // state + cache only: no dialogs refetch per event (that was
+    // a relay request per incoming message).
+
     fun onPythonEvent(json: String) {
         runCatching {
             val obj = JSONObject(json)
             val chatId = obj.optLong("chat_id")
-            val message = obj.optJSONObject("message")?.toMessage()
-            if (message != null && chatId == _openChatId.value &&
-                _messages.value.none { it.id == message.id }
-            ) {
-                _messages.value = _messages.value + message
+            when (obj.optString("type")) {
+                "delete" -> {
+                    val ids = obj.optJSONArray("ids")?.let { arr ->
+                        List(arr.length()) { arr.optLong(it) }
+                    } ?: emptyList()
+                    if (chatId == _openChatId.value &&
+                        ids.isNotEmpty()
+                    ) {
+                        _messages.value = _messages.value
+                            .filterNot { it.id in ids }
+                        saveMessagesCache(chatId)
+                    }
+                }
+                "edit" -> {
+                    val message = obj.optJSONObject("message")
+                        ?.toMessage() ?: return
+                    if (chatId == _openChatId.value) {
+                        mergeMessages(listOf(message))
+                        saveMessagesCache(chatId)
+                    }
+                }
+                else -> { // "new" (and legacy untyped events)
+                    val message = obj.optJSONObject("message")
+                        ?.toMessage() ?: return
+                    val isOpen = chatId == _openChatId.value
+                    if (isOpen) {
+                        mergeMessages(listOf(message))
+                        saveMessagesCache(chatId)
+                    }
+                    // Update the dialog row locally: preview,
+                    // unread, move to top.
+                    val existing = _chats.value
+                        .firstOrNull { it.id == chatId }
+                    if (existing != null) {
+                        val updated = existing.copy(
+                            lastMessage = previewOf(message),
+                            unread = if (!isOpen &&
+                                !message.outgoing
+                            ) {
+                                existing.unread + 1
+                            } else existing.unread,
+                        )
+                        _chats.value = listOf(updated) +
+                            _chats.value.filterNot {
+                                it.id == chatId
+                            }
+                        saveDialogsCache()
+                    }
+                }
             }
-            loadChats()
+        }.onFailure {
+            LogStore.log("telegram", "event parse: ${it.message}")
         }
     }
+
+    private fun previewOf(message: TgMessage): String =
+        message.text.ifBlank {
+            when (message.media?.kind) {
+                "photo" -> "Photo"
+                "video", "video_message" -> "Video"
+                "voice" -> "Voice message"
+                "audio" -> "Audio"
+                "sticker", "video_sticker" -> "Sticker"
+                "gif" -> "GIF"
+                null -> ""
+                else -> "File"
+            }
+        }
 
     private fun call(name: String, vararg args: Any) {
         val mod = module ?: return
@@ -669,7 +1635,10 @@ object TelegramManager {
                     mod.callAttr(name, *args).toString(),
                 )
                 applyResult(context, result)
-                if (_auth.value == TgAuth.READY) loadChats()
+                if (_auth.value == TgAuth.READY) {
+                    applyPolling()
+                    loadChats()
+                }
             }.onFailure { fail(it) }
         }
     }
@@ -729,6 +1698,7 @@ object TelegramManager {
 
     private fun fail(e: Throwable, keepAuth: Boolean = false) {
         _error.value = e.message ?: "Telegram failed"
+        if (keepAuth) _notice.value = _error.value
         LogStore.log("telegram", "failed: ${e.message}")
         if (!keepAuth) {
             _auth.value = when (_auth.value) {
@@ -738,14 +1708,8 @@ object TelegramManager {
             _status.value = "Telegram error"
         }
     }
-
-    private fun JSONObject.toMessage(): TgMessage = TgMessage(
-        id = optLong("id"),
-        text = optString("text"),
-        outgoing = optBoolean("outgoing"),
-        date = optInt("date"),
-    )
 }
+
 
 /** api_id/api_hash + phone + Telethon session, AES-GCM/KeyStore. */
 object TelegramCredentials {

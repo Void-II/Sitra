@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- Downloaded Telegram media/avatar cache, opened via
+         ACTION_VIEW intents (FileProvider). -->
+    <files-path
+        name="telegram_cache"
+        path="telegram_cache/" />
+</paths>
