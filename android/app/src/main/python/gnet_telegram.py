@@ -49,10 +49,9 @@ image/gif) and "sticker_tgs" (application/x-tgsticker).
 v0.13.1 additions: mark_read / set_ghost_mode (ghost = never send
 read acknowledgements; history/dialogs/poll never ack either),
 forward_messages(hide_sender, no_caption), edit_message, profile
-"music_items" + download_music(ref, path). Note: Telethon 1.36's
-TL layer has no saved_music on UserFull and no GetSavedMusic
-request at all, so music_items is [] on this layer (extraction is
-wired and lights up if the bundled Telethon gains the fields).
+"music_items" + download_music(ref, path). Telethon 1.46 (TL layer
+233) provides users.GetSavedMusicRequest and UserFull.saved_music,
+so profile music is fetched for real (see _saved_music_items).
 Entity offsets/lengths are UTF-16 code units, which is what
 Telegram (and Telethon) use natively; they pass through unchanged
 and the markdown parser below computes offsets in UTF-16 units.
@@ -1077,7 +1076,7 @@ class _Client:
             timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.13.1",
+            app_version="0.13.2",
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)
@@ -1488,10 +1487,10 @@ class _Client:
         no_caption = bool(no_caption)
         if not ids:
             return {"messages": [], "session": self._session()}
-        # Telethon 1.36 forward_messages supports drop_author but
-        # NOT drop_media_captions (the TL ForwardMessagesRequest
-        # does). Inspect instead of assuming, so a newer Telethon
-        # takes the plain path automatically.
+        # Telethon 1.46 forward_messages supports both drop_author
+        # and drop_media_captions (1.36 lacked the latter, hence
+        # the raw-request fallback below). Inspect instead of
+        # assuming, so either version takes a correct path.
         try:
             params = inspect.signature(
                 self.client.forward_messages).parameters
@@ -1683,30 +1682,42 @@ class _Client:
         }
 
     async def _saved_music_items(self, entity):
-        """Best-effort saved-music fetch via TL requests that only
-        exist on newer layers than Telethon 1.36 (none of these
-        names exist in 1.36, so this returns [] there)."""
-        if _tl is None:
+        """Profile saved music via users.GetSavedMusicRequest
+        (Telethon 1.46 / TL layer 233; absent in 1.36, whose stub
+        here also called it with the wrong arity). Returns
+        users.SavedMusic(count, documents) — or
+        SavedMusicNotModified(count) when hash matches, which
+        hash=0 never does — parsed by _music_items via its
+        .documents. Best-effort: any failure (privacy, flood,
+        old layer) logs and returns []."""
+        if _tl is None or self.client is None:
             return []
-        functions = _tl["functions"]
-        for namespace in ("users", "account", "messages"):
-            module = getattr(functions, namespace, None)
-            for name in ("GetSavedMusicRequest",
-                         "GetMusicRequest",
-                         "GetSavedMusicListRequest"):
-                request_cls = getattr(module, name, None) \
-                    if module is not None else None
-                if request_cls is None:
-                    continue
-                for args in ((entity,), (entity, 0, 0), ()):
-                    try:
-                        result = await self.client(request_cls(*args))
-                    except Exception:
-                        continue
-                    items = _music_items(result)
-                    if items:
-                        return items
-        return []
+        request_cls = getattr(
+            _tl["functions"].users, "GetSavedMusicRequest", None)
+        if request_cls is None:
+            return []
+        try:
+            # Request wants an InputUser; get_input_entity gives an
+            # InputPeerUser, utils.get_input_user converts it (the
+            # request's resolve() would too, but be explicit).
+            # Fall back to the entity itself, which resolve()
+            # also accepts.
+            try:
+                input_user = _tl["utils"].get_input_user(
+                    await self.client.get_input_entity(entity))
+            except Exception:
+                input_user = entity
+            result = await self.client(request_cls(
+                id=input_user, offset=0, limit=100, hash=0))
+        except Exception as e:
+            if _bridge is not None:
+                try:
+                    _bridge.log("saved music fetch failed: {}: {}"
+                                .format(type(e).__name__, e))
+                except Exception:
+                    pass
+            return []
+        return _music_items(result)
 
     # -- profile -----------------------------------------------------------
     async def _profile(self, chat_id):
@@ -1765,19 +1776,18 @@ class _Client:
                     if getattr(birthday, "year", None):
                         result["birthday"] += ".{}".format(
                             int(birthday.year))
-                # saved_music exists only on newer TL layers than
-                # Telethon 1.36 (verified: UserFull has no such
-                # field and there is no GetSavedMusic request in
-                # 1.36 at all), so on this layer music_items stays
-                # [] and "music" stays "". Extraction below is
-                # wired so it lights up if Telethon gains the TL.
+                # UserFull.saved_music is a single Document (the
+                # headline track); GetSavedMusicRequest returns the
+                # full list. Fetch the list and merge the single
+                # item in (deduped by document id) so a failed /
+                # empty list fetch still shows the headline track.
                 music = getattr(fu, "saved_music", None)
+                single = []
                 if music is not None:
                     result["music"] = _music_title(music)
-                    result["music_items"] = _music_items(music)
-                if not result["music_items"]:
-                    result["music_items"] = \
-                        await self._saved_music_items(entity)
+                    single = _music_items(music)
+                result["music_items"] = _merge_music_items(
+                    await self._saved_music_items(entity), single)
                 if result["music_items"] and not result["music"]:
                     first = result["music_items"][0]
                     result["music"] = " - ".join(
@@ -2041,6 +2051,32 @@ def _music_items(value):
         if item:
             items.append(item)
     return items
+
+
+def _merge_music_items(primary, extra):
+    """primary items (GetSavedMusic list order) + any extra items
+    (UserFull.saved_music single) not already present, deduped by
+    document id decoded from the ref (file_reference can differ
+    between fetches of the same document, so refs may not match
+    even when the document does)."""
+    merged = list(primary or [])
+    seen = set()
+    for item in merged:
+        try:
+            seen.add(int(_decode_music_ref(item["ref"])["id"]))
+        except Exception:
+            pass
+    for item in extra or []:
+        try:
+            doc_id = int(_decode_music_ref(item["ref"])["id"])
+        except Exception:
+            doc_id = 0
+        if doc_id and doc_id in seen:
+            continue
+        if doc_id:
+            seen.add(doc_id)
+        merged.append(item)
+    return merged
 
 
 def _music_title(music):

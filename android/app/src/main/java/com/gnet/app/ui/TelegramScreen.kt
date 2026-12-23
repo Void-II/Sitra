@@ -4,8 +4,11 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.view.SurfaceHolder
+import android.view.SurfaceView
 import android.widget.ImageView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,6 +21,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -38,7 +42,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.text.ClickableText
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -81,6 +84,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -101,16 +105,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.airbnb.lottie.compose.LottieAnimation
@@ -631,11 +640,12 @@ fun TelegramScreen(vm: GNetViewModel) {
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        // Avatar + title open the profile; the
-                        // rest of the row opens the chat.
-                        ChatAvatar(chat.title, chat.kind) {
-                            TelegramManager.openProfile(chat.id)
-                        }
+                        // Whole row (avatar, title, preview,
+                        // tags) opens the chat. The profile is
+                        // reached from the chat header only;
+                        // no nested clickables here, they steal
+                        // the row tap.
+                        ChatAvatar(chat.title, chat.kind)
                         Column(Modifier.weight(1f)) {
                             Row(
                                 verticalAlignment =
@@ -648,12 +658,10 @@ fun TelegramScreen(vm: GNetViewModel) {
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .clickable {
-                                            TelegramManager
-                                                .openProfile(chat.id)
-                                        },
+                                    textAlign = startAlignFor(
+                                        chat.title,
+                                    ),
+                                    modifier = Modifier.weight(1f),
                                 )
                                 // Row order: name, tags on the
                                 // right, unread count last.
@@ -673,6 +681,11 @@ fun TelegramScreen(vm: GNetViewModel) {
                                         .onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
+                                    textAlign = startAlignFor(
+                                        chat.lastMessage,
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth(),
                                 )
                             }
                         }
@@ -1058,6 +1071,8 @@ private fun TelegramChatView(chat: TgChat) {
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
+                    textAlign = startAlignFor(chat.title),
+                    modifier = Modifier.fillMaxWidth(),
                 )
                 val sub = when {
                     chat.username.isNotBlank() ->
@@ -1639,7 +1654,11 @@ private fun MessageBubble(
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.clickable {
+                        textAlign = startAlignFor(
+                            message.senderName,
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                            .clickable {
                             if (message.senderId != 0L) {
                                 TelegramManager.openProfile(
                                     message.senderId,
@@ -1702,6 +1721,10 @@ private fun MessageBubble(
                                     .onSurfaceVariant,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
+                                textAlign = startAlignFor(
+                                    message.replyToText,
+                                ),
+                                modifier = Modifier.fillMaxWidth(),
                             )
                         }
                     }
@@ -1714,7 +1737,9 @@ private fun MessageBubble(
                     )
                 }
                 if (message.text.isNotBlank()) {
-                    FormattedText(message)
+                    FormattedText(message) {
+                        showActions = true
+                    }
                 }
                 if (message.reactions.isNotEmpty()) {
                     Row(
@@ -1862,9 +1887,21 @@ private fun MediaContent(
         localPath?.endsWith(".tgs", true) == true
     val isGifImage = media.mime == "image/gif" ||
         localPath?.endsWith(".gif", true) == true
+    // Telegram GIFs are MP4 documents (DocumentAttributeAnimated,
+    // mime video/mp4), not image/gif: kind "gif" with a video
+    // mime/path previews as a muted looping video. Video
+    // stickers (webm) get the same treatment. Still no preview
+    // before download: this only runs with a local file.
+    val isGifVideo = !isGifImage &&
+        (media.kind == "gif" ||
+            media.kind == "video_sticker") &&
+        (media.mime.startsWith("video/") ||
+            localPath?.endsWith(".mp4", true) == true ||
+            localPath?.endsWith(".webm", true) == true ||
+            localPath?.endsWith(".mov", true) == true)
     val isImage = media.kind == "photo" ||
         media.kind == "sticker" || isGifImage
-    val previewable = isImage || isTgs
+    val previewable = isImage || isTgs || isGifVideo
     val displayName = media.name.ifBlank {
         localPath?.substringAfterLast('/') ?: media.kind
     }
@@ -1891,6 +1928,33 @@ private fun MediaContent(
                 isTgs -> TgsAnimation(
                     localPath,
                     Modifier.size(180.dp),
+                )
+                isGifVideo -> LoopingVideo(
+                    path = localPath,
+                    modifier = if (
+                        media.kind == "video_sticker"
+                    ) {
+                        Modifier.size(180.dp)
+                    } else {
+                        Modifier.fillMaxWidth()
+                            .heightIn(max = 320.dp)
+                    },
+                    knownRatio = if (
+                        media.width > 0 && media.height > 0
+                    ) {
+                        media.width.toFloat() /
+                            media.height.toFloat()
+                    } else null,
+                    onClick = {
+                        TelegramManager.openViewer(
+                            TelegramManager.Viewer(
+                                path = localPath,
+                                kind = media.kind,
+                                mime = media.mime,
+                                name = displayName,
+                            ),
+                        )
+                    },
                 )
                 isGifImage -> AnimatedGif(
                     localPath,
@@ -2115,6 +2179,123 @@ private fun AnimatedGif(path: String, modifier: Modifier) {
     }
 }
 
+/** Muted looping video for GIF-as-MP4 and video stickers:
+ *  platform MediaPlayer on a SurfaceView, no new dependency.
+ *  The surface is sized to the video aspect inside the given
+ *  bounds (letterboxed, never stretched or cropped), the player
+ *  is released on dispose, and a decode error falls back to a
+ *  plain message instead of a black box. */
+@Composable
+private fun LoopingVideo(
+    path: String,
+    modifier: Modifier = Modifier,
+    knownRatio: Float? = null,
+    onClick: (() -> Unit)? = null,
+) {
+    var failed by remember(path) { mutableStateOf(false) }
+    var ratio by remember(path, knownRatio) {
+        mutableStateOf(knownRatio?.takeIf { it > 0f })
+    }
+    val player = remember(path) { MediaPlayer() }
+    DisposableEffect(path) {
+        onDispose {
+            runCatching { player.stop() }
+            runCatching { player.release() }
+        }
+    }
+    if (failed) {
+        Text(
+            "Preview unavailable",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = modifier.padding(16.dp),
+        )
+        return
+    }
+    BoxWithConstraints(
+        modifier.then(
+            if (onClick != null) {
+                Modifier.clickable { onClick() }
+            } else Modifier,
+        ),
+        contentAlignment = Alignment.Center,
+    ) {
+        val r = (ratio ?: 1f).coerceIn(0.25f, 4f)
+        val maxH = if (maxHeight == Dp.Infinity) {
+            maxWidth / r
+        } else maxHeight
+        val w = minOf(maxWidth, maxH * r)
+        val h = w / r
+        // key(path): a new file gets a fresh surface + callback
+        // bound to its own player, never the previous file's.
+        androidx.compose.runtime.key(path) {
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        // Taps belong to the parent (open viewer /
+                        // pinch zoom), not the surface.
+                        isClickable = false
+                        isFocusable = false
+                        holder.addCallback(
+                            object : SurfaceHolder.Callback {
+                                override fun surfaceCreated(
+                                    holder: SurfaceHolder,
+                                ) {
+                                    runCatching {
+                                        player.reset()
+                                        player.setDataSource(path)
+                                        player.setSurface(
+                                            holder.surface,
+                                        )
+                                        player.isLooping = true
+                                        player.setVolume(0f, 0f)
+                                        player
+                                            .setOnPreparedListener {
+                                                mp ->
+                                                if (mp.videoWidth > 0 &&
+                                                    mp.videoHeight > 0
+                                                ) {
+                                                    ratio =
+                                                        mp.videoWidth
+                                                            .toFloat() /
+                                                            mp.videoHeight
+                                                                .toFloat()
+                                                }
+                                                mp.start()
+                                            }
+                                        player
+                                            .setOnErrorListener {
+                                                _, _, _ ->
+                                                failed = true
+                                                true
+                                            }
+                                        player.prepareAsync()
+                                    }.onFailure { failed = true }
+                                }
+
+                                override fun surfaceChanged(
+                                    holder: SurfaceHolder,
+                                    format: Int,
+                                    width: Int,
+                                    height: Int,
+                                ) = Unit
+
+                                override fun surfaceDestroyed(
+                                    holder: SurfaceHolder,
+                                ) {
+                                    runCatching {
+                                        player.setSurface(null)
+                                    }
+                                }
+                            },
+                        )
+                    }
+                },
+                modifier = Modifier.size(w, h),
+            )
+        }
+    }
+}
+
 /** Animated .tgs sticker: gunzip to Lottie JSON and play it
  *  with lottie-compose (pinned in build.gradle.kts). */
 @Composable
@@ -2241,8 +2422,16 @@ private fun MediaViewer(viewer: TelegramManager.Viewer) {
                 viewer.path.endsWith(".tgs", true)
             val isGif = viewer.mime == "image/gif" ||
                 viewer.path.endsWith(".gif", true)
+            val isGifVideo = !isGif &&
+                (viewer.kind == "gif" ||
+                    viewer.kind == "video_sticker") &&
+                (viewer.mime.startsWith("video/") ||
+                    viewer.path.endsWith(".mp4", true) ||
+                    viewer.path.endsWith(".webm", true) ||
+                    viewer.path.endsWith(".mov", true))
             when {
                 isTgs -> TgsAnimation(viewer.path, zoomed)
+                isGifVideo -> LoopingVideo(viewer.path, zoomed)
                 isGif -> AnimatedGif(viewer.path, zoomed)
                 else -> {
                     val bitmap = remember(viewer.path) {
@@ -2275,17 +2464,40 @@ private fun MediaViewer(viewer: TelegramManager.Viewer) {
 /** Message text with Telegram entities rendered: bold, italic,
  *  underline, strike, mono, quote background, clickable links and
  *  mentions, tap-to-reveal spoilers. Entity offsets are UTF-16
- *  code units, matching Kotlin string indices. */
+ *  code units, matching Kotlin string indices.
+ *
+ *  Taps resolve by annotation at the tapped offset, in order:
+ *  spoiler (reveal) > link (menu: open / copy / open in
+ *  Telegram) > mention > mono/pre (copy the span). Paragraph
+ *  direction follows the first strong character, so an RTL
+ *  message stays RTL-aligned even with LTR words inside (and
+ *  vice versa); only this text flips, never the bubble row. */
 @Composable
-private fun FormattedText(message: TgMessage) {
+private fun FormattedText(
+    message: TgMessage,
+    onLongPress: () -> Unit,
+) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     var spoilerRevealed by remember(message.id) {
         mutableStateOf(false)
+    }
+    var linkMenu by remember(message.id) {
+        mutableStateOf<String?>(null)
     }
     val linkColor = MaterialTheme.colorScheme.primary
     val quoteBg = MaterialTheme.colorScheme.surfaceVariant
     val spoilerBg = MaterialTheme.colorScheme.onSurfaceVariant
-    val annotated = remember(
+    // No entities arrived (e.g. an echo of our own formatted
+    // send): render the composer markers ourselves instead of
+    // showing them raw. Its link/code spans carry the same
+    // annotations, so they get the same tap behaviour.
+    val parsed = if (message.entities.isEmpty()) {
+        remember(message.id, message.text, linkColor) {
+            parseMarkdownMarkers(message.text, linkColor)
+        }
+    } else null
+    val annotated = parsed ?: remember(
         message.id, message.text, message.entities,
         spoilerRevealed, linkColor, quoteBg, spoilerBg,
     ) {
@@ -2320,10 +2532,20 @@ private fun FormattedText(message: TgMessage) {
                         ),
                         start, end,
                     )
-                    "code", "pre" -> addStyle(
-                        SpanStyle(fontFamily = FontFamily.Monospace),
-                        start, end,
-                    )
+                    "code", "pre" -> {
+                        addStyle(
+                            SpanStyle(
+                                fontFamily = FontFamily.Monospace,
+                            ),
+                            start, end,
+                        )
+                        // Tap copies exactly this span.
+                        addStringAnnotation(
+                            "code",
+                            message.text.substring(start, end),
+                            start, end,
+                        )
+                    }
                     "blockquote", "quote" -> addStyle(
                         SpanStyle(background = quoteBg),
                         start, end,
@@ -2383,60 +2605,136 @@ private fun FormattedText(message: TgMessage) {
             }
         }
     }
-    if (message.entities.isEmpty()) {
-        // No entities arrived (e.g. an echo of our own formatted
-        // send): render the composer markers ourselves instead
-        // of showing them raw.
-        val parsed = remember(message.id, message.text) {
-            parseMarkdownMarkers(message.text)
-        }
-        if (parsed != null) {
-            Text(
-                parsed,
-                style = MaterialTheme.typography.bodyMedium,
-            )
+    val direction = remember(message.text) {
+        firstStrongDirection(message.text)
+    }
+    val style = MaterialTheme.typography.bodyMedium.copy(
+        color = MaterialTheme.colorScheme.onSurface,
+        textAlign = TextAlign.Start,
+    )
+    var layoutResult by remember(message.id) {
+        mutableStateOf<TextLayoutResult?>(null)
+    }
+    // Tap resolves annotations at the tapped offset (order in
+    // the doc comment); long-press opens the message actions,
+    // same as the rest of the bubble. One gesture detector for
+    // both, so neither steals the other.
+    fun handleTap(offset: Int) {
+        annotated.getStringAnnotations(
+            "spoiler", offset, offset,
+        ).firstOrNull()?.let {
+            spoilerRevealed = !spoilerRevealed
             return
         }
-    }
-    val clickable = message.entities.any {
-        it.type in setOf(
-            "text_url", "url", "email", "phone", "mention",
-            "mention_name", "text_mention", "spoiler",
-        )
-    }
-    if (clickable) {
-        @Suppress("DEPRECATION")
-        ClickableText(
-            text = annotated,
-            style = MaterialTheme.typography.bodyMedium.copy(
-                color = MaterialTheme.colorScheme.onSurface,
-            ),
-        ) { offset ->
-            annotated.getStringAnnotations("spoiler", offset, offset)
-                .firstOrNull()?.let {
-                    spoilerRevealed = !spoilerRevealed
-                    return@ClickableText
-                }
-            annotated.getStringAnnotations("url", offset, offset)
-                .firstOrNull()?.let {
-                    openExternalUrl(context, it.item)
-                    return@ClickableText
-                }
-            annotated.getStringAnnotations("mention", offset, offset)
-                .firstOrNull()?.let {
-                    val userId = it.item.toLongOrNull()
-                    if (userId != null && userId != 0L) {
-                        TelegramManager.openProfile(userId)
-                    } else {
-                        TelegramManager.join(it.item)
-                    }
-                }
+        annotated.getStringAnnotations(
+            "url", offset, offset,
+        ).firstOrNull()?.let {
+            linkMenu = it.item
+            return
         }
-    } else {
-        Text(
-            annotated,
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        annotated.getStringAnnotations(
+            "mention", offset, offset,
+        ).firstOrNull()?.let {
+            val userId = it.item.toLongOrNull()
+            if (userId != null && userId != 0L) {
+                TelegramManager.openProfile(userId)
+            } else {
+                // @username gets the link menu; "Open in
+                // Telegram" joins/opens it.
+                linkMenu = "https://t.me/" +
+                    it.item.trim().removePrefix("@")
+            }
+            return
+        }
+        annotated.getStringAnnotations(
+            "code", offset, offset,
+        ).firstOrNull()?.let {
+            clipboard.setText(AnnotatedString(it.item))
+            Toast.makeText(
+                context, "Copied", Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+    Box(Modifier.fillMaxWidth()) {
+        CompositionLocalProvider(
+            LocalLayoutDirection provides direction,
+        ) {
+            Text(
+                annotated,
+                style = style,
+                onTextLayout = { layoutResult = it },
+                modifier = Modifier.fillMaxWidth()
+                    .pointerInput(message.id, annotated) {
+                        detectTapGestures(
+                            onTap = { pos ->
+                                layoutResult
+                                    ?.getOffsetForPosition(pos)
+                                    ?.let { handleTap(it) }
+                            },
+                            onLongPress = { onLongPress() },
+                        )
+                    },
+            )
+        }
+        linkMenu?.let { target ->
+            DropdownMenu(
+                expanded = true,
+                onDismissRequest = { linkMenu = null },
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            target,
+                            style = MaterialTheme.typography
+                                .bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
+                    onClick = {},
+                    enabled = false,
+                )
+                DropdownMenuItem(
+                    text = { Text("Open link") },
+                    onClick = {
+                        linkMenu = null
+                        openExternalUrl(context, target)
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Copy link") },
+                    onClick = {
+                        linkMenu = null
+                        clipboard.setText(AnnotatedString(target))
+                        Toast.makeText(
+                            context, "Link copied",
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    },
+                )
+                // Only for links that resolve to a chat/bot/
+                // invite in-app; anything else (web, email,
+                // phone, t.me/c/... private links) hides it.
+                parseTelegramLink(target)?.let { tg ->
+                    DropdownMenuItem(
+                        text = { Text("Open in Telegram") },
+                        onClick = {
+                            linkMenu = null
+                            val param = tg.startParam
+                            if (param != null) {
+                                TelegramManager.startBot(
+                                    tg.target, param,
+                                )
+                            } else {
+                                TelegramManager.join(tg.target)
+                            }
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2448,7 +2746,10 @@ private fun FormattedText(message: TgMessage) {
  * Deliberately small: first closing marker wins, no nesting
  * beyond one level, unmatched markers stay literal.
  */
-private fun parseMarkdownMarkers(text: String): AnnotatedString? {
+private fun parseMarkdownMarkers(
+    text: String,
+    linkColor: Color,
+): AnnotatedString? {
     val markers = listOf(
         "**" to "bold", "__" to "underline", "~~" to "strike",
         "||" to "spoiler", "*" to "bold", "_" to "italic",
@@ -2471,14 +2772,19 @@ private fun parseMarkdownMarkers(text: String): AnnotatedString? {
                 } else -1
                 if (close > i && endParen > close) {
                     val label = text.substring(i + 1, close)
+                    val url = text.substring(close + 2, endParen)
                     val start = length
                     append(label)
                     addStyle(
                         SpanStyle(
+                            color = linkColor,
                             textDecoration =
                                 TextDecoration.Underline,
                         ),
                         start, length,
+                    )
+                    addStringAnnotation(
+                        "url", url, start, length,
                     )
                     found = true
                     i = endParen + 1
@@ -2526,6 +2832,11 @@ private fun parseMarkdownMarkers(text: String): AnnotatedString? {
                             )
                         }
                         addStyle(style, start, length)
+                        if (kind == "code") {
+                            addStringAnnotation(
+                                "code", inner, start, length,
+                            )
+                        }
                         found = true
                         i = close + token.length
                         continue
@@ -2728,7 +3039,11 @@ private fun TelegramProfileView() {
                 ProfileRow("ID", "${current.id}")
             }
         }
-        if (current.musicItems.isNotEmpty()) {
+        // Music is always shown for user profiles (empty state
+        // included), and whenever items exist for other kinds.
+        if (current.kind == "user" ||
+            current.musicItems.isNotEmpty()
+        ) {
             val musicDownloading by TelegramManager
                 .musicDownloading.collectAsState()
             SectionLabel("Music")
@@ -2738,6 +3053,17 @@ private fun TelegramProfileView() {
                         horizontal = 18.dp, vertical = 6.dp,
                     ),
                 ) {
+                    if (current.musicItems.isEmpty()) {
+                        Text(
+                            "No music",
+                            style = MaterialTheme.typography
+                                .bodyMedium,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier
+                                .padding(vertical = 10.dp),
+                        )
+                    }
                     current.musicItems.forEach { item ->
                         Row(
                             Modifier.fillMaxWidth()
@@ -2915,6 +3241,7 @@ private fun ProfileRow(label: String, value: String) {
         Text(
             value,
             style = MaterialTheme.typography.bodyMedium,
+            textAlign = startAlignFor(value),
             modifier = Modifier.weight(0.6f),
         )
     }
@@ -2922,13 +3249,156 @@ private fun ProfileRow(label: String, value: String) {
 
 // ── Small helpers ────────────────────────────────────────────────
 
+/** Paragraph direction from the first strong character
+ *  (Unicode bidi classes L vs R/AL). Digits, punctuation and
+ *  emoji are weak/neutral and skipped, so "123 سلام" is RTL
+ *  and "123 hello" is LTR; text with no strong character
+ *  defaults to LTR. */
+private fun firstStrongDirection(text: String): LayoutDirection {
+    var i = 0
+    while (i < text.length) {
+        val cp = Character.codePointAt(text, i)
+        when (Character.getDirectionality(cp)) {
+            Character.DIRECTIONALITY_LEFT_TO_RIGHT ->
+                return LayoutDirection.Ltr
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT,
+            Character.DIRECTIONALITY_RIGHT_TO_LEFT_ARABIC ->
+                return LayoutDirection.Rtl
+        }
+        i += Character.charCount(cp)
+    }
+    return LayoutDirection.Ltr
+}
+
+/** Start alignment matching [firstStrongDirection], for texts
+ *  that sit in a row whose order must not flip (dialog title /
+ *  preview, chat title): RTL text right-aligns in its slot,
+ *  LTR text left-aligns, tags/unread stay where they are. */
+private fun startAlignFor(text: String): TextAlign =
+    if (firstStrongDirection(text) == LayoutDirection.Rtl) {
+        TextAlign.Right
+    } else TextAlign.Left
+
+/** A Telegram link that can be opened in-app: [target] is a
+ *  canonical t.me link for TelegramManager.join (which parses
+ *  username / +invite / joinchat), [startParam] switches the
+ *  action to TelegramManager.startBot. */
+private data class TgLinkTarget(
+    val target: String,
+    val startParam: String? = null,
+)
+
+private val TgUsernameRegex =
+    Regex("[A-Za-z][A-Za-z0-9_]{2,31}")
+private val TgInviteRegex = Regex("[A-Za-z0-9_-]+")
+private val TgReservedPaths = setOf(
+    "c", "s", "share", "addstickers", "addemoji", "proxy",
+    "socks", "setlanguage", "iv", "bg", "login", "joinchat",
+    "a", "k", "z",
+)
+
+/** Parses t.me / telegram.me / telegram.dog links (username,
+ *  username/message-id, +invite, joinchat/invite, s/username,
+ *  ?start= bot parameter), tg://resolve?domain= and
+ *  tg://join?invite=, and bare @username. Returns null for
+ *  anything that does not resolve to a chat in-app (web links,
+ *  email/phone, private t.me/c/... links, sticker/proxy
+ *  links), so the caller can hide "Open in Telegram". A
+ *  message-id link opens the chat; there is no scroll-to-
+ *  message API in TelegramManager. */
+private fun parseTelegramLink(raw: String): TgLinkTarget? {
+    val trimmed = raw.trim()
+    if (trimmed.isBlank()) return null
+    if (trimmed.startsWith("@")) {
+        val name = trimmed.removePrefix("@")
+        return if (TgUsernameRegex.matches(name)) {
+            TgLinkTarget("https://t.me/$name")
+        } else null
+    }
+    val lower = trimmed.lowercase()
+    if (lower.startsWith("tg://")) {
+        val uri = runCatching { Uri.parse(trimmed) }
+            .getOrNull() ?: return null
+        return when (uri.host?.lowercase()) {
+            "resolve" -> {
+                val domain = uri.getQueryParameter("domain")
+                    ?.removePrefix("@") ?: return null
+                if (!TgUsernameRegex.matches(domain) ||
+                    domain.lowercase() in TgReservedPaths
+                ) {
+                    null
+                } else {
+                    TgLinkTarget(
+                        "https://t.me/$domain",
+                        uri.getQueryParameter("start")
+                            ?.takeIf { it.isNotBlank() },
+                    )
+                }
+            }
+            "join" -> {
+                val invite = uri.getQueryParameter("invite")
+                    ?: return null
+                if (TgInviteRegex.matches(invite)) {
+                    TgLinkTarget("https://t.me/+$invite")
+                } else null
+            }
+            else -> null
+        }
+    }
+    val withScheme = if (lower.contains("://")) {
+        trimmed
+    } else "https://$trimmed"
+    val uri = runCatching { Uri.parse(withScheme) }
+        .getOrNull() ?: return null
+    val host = uri.host?.lowercase()?.removePrefix("www.")
+        ?: return null
+    if (host != "t.me" && host != "telegram.me" &&
+        host != "telegram.dog"
+    ) {
+        return null
+    }
+    val segments = uri.pathSegments.filter { it.isNotBlank() }
+    if (segments.isEmpty()) return null
+    val first = segments[0]
+    val start = uri.getQueryParameter("start")
+        ?.takeIf { it.isNotBlank() }
+    return when {
+        first.startsWith("+") -> {
+            val invite = first.drop(1)
+            if (TgInviteRegex.matches(invite)) {
+                TgLinkTarget("https://t.me/+$invite")
+            } else null
+        }
+        first == "joinchat" && segments.size >= 2 ->
+            if (TgInviteRegex.matches(segments[1])) {
+                TgLinkTarget("https://t.me/+${segments[1]}")
+            } else null
+        first == "s" && segments.size >= 2 -> {
+            val name = segments[1]
+            if (TgUsernameRegex.matches(name) &&
+                name.lowercase() !in TgReservedPaths
+            ) {
+                TgLinkTarget("https://t.me/$name", start)
+            } else null
+        }
+        first.lowercase() in TgReservedPaths -> null
+        TgUsernameRegex.matches(first) ->
+            TgLinkTarget("https://t.me/$first", start)
+        else -> null
+    }
+}
+
 private fun openExternalUrl(
     context: android.content.Context,
     raw: String,
 ) {
+    val lower = raw.lowercase()
     val url = when {
-        raw.startsWith("http://") || raw.startsWith("https://") ->
-            raw
+        lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("tg://") ||
+            lower.startsWith("mailto:") ||
+            lower.startsWith("tel:") -> raw
         raw.contains("@") && !raw.contains("/") -> "mailto:$raw"
         raw.startsWith("+") -> "tel:$raw"
         else -> "https://$raw"
