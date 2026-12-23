@@ -1551,33 +1551,46 @@ object TelegramManager {
         call("sign_up", code.trim(), firstName.trim(), lastName.trim())
 
     /**
-     * Log out the active account: server log-out best-effort,
-     * then local cleanup ALWAYS runs - cached chats/messages/
-     * media/meta for this account are deleted, state cleared,
-     * session cleared, and auth goes to WAIT_PHONE so the
-     * screen shows the login page (chats empty = login form).
-     * The account slot (name/api pair) is kept for re-login.
+     * Log out the active account from G-net. By default this
+     * is LOCAL ONLY: the session stays valid server-side (it
+     * can be re-imported / used elsewhere); only the local
+     * copy + cached chats/messages/media/meta are removed.
+     * Server-side termination (auth.LogOut) happens only when
+     * [terminate] is true (the confirm dialog's checkbox).
+     * Either way the client is stopped first so it cannot
+     * re-save the session, state is cleared, and auth goes to
+     * WAIT_PHONE so the screen shows the login page. The
+     * account slot (name/api pair) is kept for re-login.
      */
-    fun logOut() {
+    fun logOut(terminate: Boolean = false) {
         val context = appContext ?: return
         runCatching { onStopPlayback?.invoke() }
         scope.launch {
-            runCatching {
-                module?.let {
-                    val result = JSONObject(
-                        it.callAttr("log_out").toString(),
-                    )
-                    resultError(result)?.let { err ->
-                        LogStore.log(
-                            "telegram", "log_out: $err",
+            if (terminate) {
+                runCatching {
+                    module?.let {
+                        val result = JSONObject(
+                            it.callAttr("log_out").toString(),
                         )
+                        resultError(result)?.let { err ->
+                            LogStore.log(
+                                "telegram", "log_out: $err",
+                            )
+                        }
                     }
+                }.onFailure {
+                    LogStore.log(
+                        "telegram",
+                        "log_out failed: ${it.message}",
+                    )
                 }
-            }.onFailure {
-                LogStore.log(
-                    "telegram", "log_out failed: ${it.message}",
-                )
             }
+            // Stop the client either way: after termination it
+            // is unauthorized, and for local-only removal it
+            // must not keep polling or re-save the session.
+            runCatching { module?.callAttr("stop") }
+            sentPolling = null
+            startedWith = ""
             // Wipe this account's cache dir (dialogs, messages,
             // media, meta) before clearing the session, while
             // cacheDir still resolves to this account.
@@ -1597,7 +1610,11 @@ object TelegramManager {
             _error.value = null
             _auth.value = TgAuth.WAIT_PHONE
             _status.value = "Waiting for phone number"
-            LogStore.log("telegram", "logged out, cache cleared")
+            LogStore.log(
+                "telegram",
+                "logged out (terminate=$terminate), " +
+                    "cache cleared",
+            )
         }
     }
 

@@ -188,6 +188,7 @@ fun TelegramScreen(vm: GNetViewModel) {
     var sessionImport by remember { mutableStateOf("") }
     var useSession by remember { mutableStateOf(false) }
     var confirmExport by remember { mutableStateOf(false) }
+    var confirmLogout by remember { mutableStateOf(false) }
     var exportedSession by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
     val hasSession = remember(auth) {
@@ -219,6 +220,63 @@ fun TelegramScreen(vm: GNetViewModel) {
                 TextButton(onClick = { confirmExport = false }) {
                     Text("Cancel")
                 }
+            },
+        )
+    }
+    if (confirmLogout) {
+        var terminate by remember { mutableStateOf(false) }
+        AlertDialog(
+            onDismissRequest = { confirmLogout = false },
+            title = { Text("Log out?") },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        "This removes the account from G-net: " +
+                            "the saved session and cached chats " +
+                            "and media on this phone are deleted. " +
+                            "The session itself stays valid, so " +
+                            "it keeps working wherever else it " +
+                            "is used.",
+                    )
+                    Row(
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = terminate,
+                            onCheckedChange = { terminate = it },
+                        )
+                        Text(
+                            "Terminate session",
+                            modifier = Modifier.weight(1f)
+                                .clickable {
+                                    terminate = !terminate
+                                },
+                        )
+                    }
+                    Text(
+                        "Also terminate the session on " +
+                            "Telegram's servers. It will stop " +
+                            "working everywhere and cannot be " +
+                            "reused.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmLogout = false
+                    TelegramManager.logOut(terminate)
+                }) { Text("Log out") }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmLogout = false },
+                ) { Text("Cancel") }
             },
         )
     }
@@ -487,7 +545,7 @@ fun TelegramScreen(vm: GNetViewModel) {
                                 text = { Text("Log out") },
                                 onClick = {
                                     editMenu = false
-                                    TelegramManager.logOut()
+                                    confirmLogout = true
                                 },
                             )
                         }
