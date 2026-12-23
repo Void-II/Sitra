@@ -68,7 +68,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -225,7 +225,9 @@ fun GNetRoot(vm: GNetViewModel) {
         containerColor = MaterialTheme.colorScheme.background,
         floatingActionButton = {
             if (tab == Tab.VPN) {
-                ExtendedFloatingActionButton(
+                // Icon-only connect/disconnect FAB; the action name
+                // lives in the icon's contentDescription.
+                FloatingActionButton(
                     onClick = { toggleConnection() },
                     shape = PillShape,
                     containerColor =
@@ -234,14 +236,11 @@ fun GNetRoot(vm: GNetViewModel) {
                         MaterialTheme.colorScheme.surface,
                 ) {
                     Icon(
-                        Icons.Outlined.PowerSettingsNew, null,
-                        Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.size(8.dp))
-                    Text(
-                        if (stats.running) "Disconnect"
-                        else "Connect",
-                        fontWeight = FontWeight.SemiBold,
+                        Icons.Outlined.PowerSettingsNew,
+                        contentDescription =
+                            if (stats.running) "Disconnect"
+                            else "Connect",
+                        modifier = Modifier.size(24.dp),
                     )
                 }
             }
@@ -412,6 +411,7 @@ private fun VpnScreen(
 ) {
     val busy by vm.busy.collectAsState()
     val probeResults by vm.probeResults.collectAsState()
+    val connectionPing by vm.connectionPing.collectAsState()
     val caInstalled by vm.caInstalled.collectAsState()
     val lifetime by TrafficTotalsStore.totals.collectAsState()
     LaunchedEffect(Unit) { vm.refreshCaInstalled() }
@@ -474,9 +474,16 @@ private fun VpnScreen(
         // via line, summary chips, session/speeds, relay ping and
         // lifetime totals stay quiet around them. Connect itself
         // is the Scaffold FAB (see GNetRoot).
+        // Dot follows the connection test, like the shield: green
+        // only once a ping has succeeded, red on failure, neutral
+        // while testing or disconnected.
         val dotColor by animateColorAsState(
-            targetValue = if (stats.running) SuccessGreen
-            else MaterialTheme.colorScheme.outline,
+            targetValue = when (connectionPing.health) {
+                ConnectionHealth.OK -> SuccessGreen
+                ConnectionHealth.FAILED ->
+                    MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.outline
+            },
             animationSpec = tween(durationMillis = 300),
             label = "statusDot",
         )
@@ -490,7 +497,7 @@ private fun VpnScreen(
         ) {
             Column(Modifier.padding(20.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    HeroShield(stats.running)
+                    HeroShield(stats.running, connectionPing.health)
                     Spacer(Modifier.size(16.dp))
                     Column(Modifier.weight(1f)) {
                         Row(
@@ -595,8 +602,37 @@ private fun VpnScreen(
                 Spacer(Modifier.height(8.dp))
                 // Relay ping: quiet label/value row,
                 // action on the right. Detail goes to Logs.
+                // While connected the value is the automatic
+                // connection test / 30s auto-ping; disconnected it
+                // falls back to the last manual Ping result.
                 val relay = probeResults.firstOrNull {
                     it.target == "relay" || it.target == "error"
+                }
+                val pingFailed = if (stats.running) {
+                    connectionPing.health == ConnectionHealth.FAILED
+                } else {
+                    relay != null && !relay.ok
+                }
+                val (pingLabel, pingColor) = when {
+                    stats.running -> when (connectionPing.health) {
+                        ConnectionHealth.OK ->
+                            "${connectionPing.latencyMs} ms" to
+                                MaterialTheme.colorScheme.onSurface
+                        ConnectionHealth.FAILED -> "Failed" to
+                            MaterialTheme.colorScheme.error
+                        ConnectionHealth.TESTING -> "Testing…" to
+                            MaterialTheme.colorScheme
+                                .onSurfaceVariant
+                        ConnectionHealth.IDLE -> "—" to
+                            MaterialTheme.colorScheme
+                                .onSurfaceVariant
+                    }
+                    relay == null -> "—" to
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    relay.ok -> "${relay.latencyMs} ms" to
+                        MaterialTheme.colorScheme.onSurface
+                    else -> "Failed" to
+                        MaterialTheme.colorScheme.error
                 }
                 Row(
                     Modifier.fillMaxWidth().padding(top = 8.dp),
@@ -618,38 +654,26 @@ private fun VpnScreen(
                         modifier = Modifier.weight(1f),
                     )
                     Text(
-                        when {
-                            relay == null -> "—"
-                            relay.ok -> "${relay.latencyMs} ms"
-                            else -> "Failed"
-                        },
+                        pingLabel,
                         style = MaterialTheme.typography.labelLarge,
                         fontFamily = GeistMono,
-                        color = when {
-                            relay == null -> MaterialTheme.colorScheme
-                                .onSurfaceVariant
-                            relay.ok -> MaterialTheme.colorScheme
-                                .onSurface
-                            else -> MaterialTheme.colorScheme.error
-                        },
+                        color = pingColor,
                         maxLines = 1,
                     )
                     Spacer(Modifier.size(4.dp))
                     TextButton(
                         onClick = { vm.testRelay() },
-                        enabled = busy == null,
+                        enabled = busy == null &&
+                            !connectionPing.pinging,
                     ) {
-                        if (busy != null) {
+                        if (busy != null || connectionPing.pinging) {
                             CircularProgressIndicator(
                                 Modifier.size(16.dp),
                                 strokeWidth = 2.dp,
                             )
                             Spacer(Modifier.size(6.dp))
                         }
-                        Text(
-                            if (relay != null && !relay.ok) "Retry"
-                            else "Ping",
-                        )
+                        Text(if (pingFailed) "Retry" else "Ping")
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1069,12 +1093,15 @@ private fun ScriptScreen(
     }
 }
 
-/** Shield badge on the connection card. Springs larger on connect; while
- *  connected, two rings expand and fade out from it. The infinite
- *  transition only exists while running, so idle/disconnected costs
- *  no animation frames. */
+/** Shield badge on the connection card. Color follows the
+ *  connection test: green once a ping succeeds, red on failure,
+ *  neutral (with a spinner ring) while the first test runs and
+ *  when disconnected. Springs larger on connect; while healthy,
+ *  two rings expand and fade out from it. The infinite transition
+ *  only exists while healthy, so idle/disconnected costs no
+ *  animation frames. */
 @Composable
-private fun HeroShield(running: Boolean) {
+private fun HeroShield(running: Boolean, health: ConnectionHealth) {
     val badgeScale by animateFloatAsState(
         targetValue = if (running) 1.08f else 1f,
         animationSpec = spring(
@@ -1083,8 +1110,17 @@ private fun HeroShield(running: Boolean) {
         ),
         label = "heroShieldScale",
     )
+    val shieldColor by animateColorAsState(
+        targetValue = when (health) {
+            ConnectionHealth.OK -> SuccessGreen
+            ConnectionHealth.FAILED -> MaterialTheme.colorScheme.error
+            else -> MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        animationSpec = tween(durationMillis = 300),
+        label = "heroShieldColor",
+    )
     Box(Modifier.size(64.dp), contentAlignment = Alignment.Center) {
-        if (running) {
+        if (health == ConnectionHealth.OK) {
             val rings = rememberInfiniteTransition(label = "heroRings")
             val progress by rings.animateFloat(
                 initialValue = 0f,
@@ -1101,36 +1137,47 @@ private fun HeroShield(running: Boolean) {
                         .scale(1f + phase * 0.42f)
                         .border(
                             width = 1.dp,
-                            color = MaterialTheme.colorScheme
-                                .onSurface.copy(
-                                    alpha = (1f - phase) * 0.35f,
-                                ),
+                            color = shieldColor.copy(
+                                alpha = (1f - phase) * 0.35f,
+                            ),
                             shape = CircleShape,
                         ),
                 )
             }
+        }
+        if (health == ConnectionHealth.TESTING) {
+            CircularProgressIndicator(
+                Modifier.size(58.dp),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                strokeWidth = 2.dp,
+            )
         }
         Box(
             Modifier.size(52.dp)
                 .scale(badgeScale)
                 .clip(CircleShape)
                 .background(
-                    MaterialTheme.colorScheme.onSurface.copy(
-                        alpha = if (running) 0.10f else 0.06f,
+                    shieldColor.copy(
+                        alpha = when (health) {
+                            ConnectionHealth.OK,
+                            ConnectionHealth.FAILED -> 0.10f
+                            else -> 0.06f
+                        },
                     ),
                 ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 Icons.Outlined.Shield,
-                contentDescription = if (running) {
-                    "Connected"
-                } else {
-                    "Not connected"
+                contentDescription = when (health) {
+                    ConnectionHealth.OK -> "Connected"
+                    ConnectionHealth.FAILED ->
+                        "Connection test failed"
+                    ConnectionHealth.TESTING -> "Testing connection"
+                    ConnectionHealth.IDLE -> "Not connected"
                 },
                 modifier = Modifier.size(28.dp),
-                tint = if (running) SuccessGreen
-                else MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = shieldColor,
             )
         }
     }

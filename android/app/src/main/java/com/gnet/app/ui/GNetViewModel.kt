@@ -17,6 +17,7 @@ import com.gnet.app.data.RemoteOutbound
 import com.gnet.app.data.SCRIPT_DIRECT_ID
 import com.gnet.app.data.SCRIPT_DIRECT_OUTBOUND
 import com.gnet.app.data.SettingsStore
+import com.gnet.app.data.StatsStore
 import org.json.JSONObject
 import com.gnet.app.service.ProxyService
 import kotlinx.coroutines.Dispatchers
@@ -31,6 +32,24 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Health of the relay path while connected, from the automatic
+ *  connection test / periodic ping. IDLE = disconnected (shield
+ *  neutral); TESTING = first test after connect still in flight
+ *  (shield neutral + spinner); OK = last ping succeeded (green);
+ *  FAILED = last ping failed (red). Periodic re-pings keep the
+ *  previous OK/FAILED color until their result lands. */
+enum class ConnectionHealth { IDLE, TESTING, OK, FAILED }
+
+data class ConnectionPingState(
+    val health: ConnectionHealth = ConnectionHealth.IDLE,
+    val latencyMs: Long? = null,
+    val pinging: Boolean = false,
+)
+
+/** Auto-ping cadence while connected: one lightweight relay request
+ *  per interval, counted from the previous ping completing. */
+private const val CONNECTION_PING_INTERVAL_MS = 30_000L
 
 class GNetViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -50,6 +69,18 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
     private val _probeResults = MutableStateFlow<List<ProbeResult>>(emptyList())
     val probeResults: StateFlow<List<ProbeResult>> = _probeResults
 
+    /** Automatic connection test + periodic ping while connected;
+     *  drives the VPN card shield color and relay-ping value. Kept
+     *  apart from [probeResults] so the 30s ping never clobbers
+     *  SNI/scan results the user is looking at on another tab. */
+    private val _connectionPing = MutableStateFlow(ConnectionPingState())
+    val connectionPing: StateFlow<ConnectionPingState> = _connectionPing
+    private var connectionPingJob: Job? = null
+    // Bumped on every connect/disconnect so a ping that was in
+    // flight across a disconnect (blocking IO ignores cancellation)
+    // cannot publish a stale result over the reset state.
+    private var connectionPingGeneration = 0
+
     private val _caFingerprint = MutableStateFlow<String?>(null)
     val caFingerprint: StateFlow<String?> = _caFingerprint
 
@@ -68,6 +99,77 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
                 .getOrElse { "MITM self-test FAILED: ${it.message}" }
             _caInstalled.value = runCatching { caManager.isCaInstalled() }
                 .getOrDefault(false)
+        }
+    }
+
+    // ── Connection test / auto-ping while connected ─────────────────────
+
+    private fun startConnectionPing() {
+        if (connectionPingJob?.isActive == true) return
+        val generation = ++connectionPingGeneration
+        _connectionPing.value =
+            ConnectionPingState(health = ConnectionHealth.TESTING)
+        connectionPingJob = viewModelScope.launch {
+            while (true) {
+                pingConnection(generation)
+                delay(CONNECTION_PING_INTERVAL_MS)
+            }
+        }
+    }
+
+    private fun stopConnectionPing() {
+        connectionPingGeneration++
+        connectionPingJob?.cancel()
+        connectionPingJob = null
+        // Shield/ping back to neutral on disconnect.
+        _connectionPing.value = ConnectionPingState()
+    }
+
+    /**
+     * One connection-test ping: the existing relay probe
+     * ([Probes.testRelay], single example.com fetch through the
+     * running core's relay path, cache bypassed). Skipped when a
+     * ping is already in flight, so the periodic loop and the
+     * manual Ping button can never stack requests.
+     */
+    private suspend fun pingConnection(generation: Int) {
+        if (_connectionPing.value.pinging) return
+        _connectionPing.value =
+            _connectionPing.value.copy(pinging = true)
+        val result = withContext(Dispatchers.IO) {
+            runCatching {
+                val relay = ProxyService.core?.relay
+                    ?: RelayClient(settings.value)
+                Probes.testRelay(settings.value, relay)
+            }.getOrElse {
+                ProbeResult("relay", false, 0, it.message ?: "failed")
+            }
+        }
+        if (generation != connectionPingGeneration ||
+            !StatsStore.stats.value.running
+        ) {
+            return
+        }
+        val previous = _connectionPing.value.health
+        val health = if (result.ok) ConnectionHealth.OK
+            else ConnectionHealth.FAILED
+        _connectionPing.value = ConnectionPingState(
+            health = health,
+            latencyMs = if (result.ok) result.latencyMs else null,
+            pinging = false,
+        )
+        // Log the first result and health changes only; a steady
+        // 30s OK would otherwise push real entries out of the
+        // 500-line log ring.
+        if (health != previous) {
+            LogStore.log(
+                "connection-test",
+                if (result.ok) {
+                    "OK ${result.latencyMs}ms (${result.detail})"
+                } else {
+                    "FAIL (${result.detail})"
+                },
+            )
         }
     }
 
@@ -96,6 +198,20 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
                 .getOrNull()
             _caInstalled.value = runCatching { caManager.isCaInstalled() }
                 .getOrDefault(false)
+        }
+        // Connection test on VPN/proxy start, then auto-ping every
+        // CONNECTION_PING_INTERVAL_MS until disconnect. Lives in the
+        // ViewModel (not the VPN tab) so tab switches don't stop it.
+        // The first emission also covers opening the UI while the
+        // service is already running.
+        viewModelScope.launch {
+            var wasRunning = false
+            StatsStore.stats.collect { stats ->
+                if (stats.running == wasRunning) return@collect
+                wasRunning = stats.running
+                if (stats.running) startConnectionPing()
+                else stopConnectionPing()
+            }
         }
     }
 
@@ -156,9 +272,20 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissRelaySelfTest() { _relaySelfTest.value = null }
 
-    fun testRelay() = runProbe("Testing relay…") {
-        val relay = ProxyService.core?.relay ?: RelayClient(settings.value)
-        listOf(Probes.testRelay(settings.value, relay))
+    fun testRelay() {
+        if (StatsStore.stats.value.running) {
+            // Connected: manual Ping is an immediate connection-test
+            // ping (updates shield + ms, skipped if one is in
+            // flight) instead of a separate probe.
+            val generation = connectionPingGeneration
+            viewModelScope.launch { pingConnection(generation) }
+        } else {
+            runProbe("Testing relay…") {
+                val relay = ProxyService.core?.relay
+                    ?: RelayClient(settings.value)
+                listOf(Probes.testRelay(settings.value, relay))
+            }
+        }
     }
 
     fun testSniPool() {

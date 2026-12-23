@@ -701,11 +701,28 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                    // One address/search box everywhere: here while
-                    // browsing, centered on the homepage (so the
-                    // homepage header row carries no second box).
+                    // One address/search box everywhere, always in
+                    // this header row beside the tab-count/menu
+                    // icons — on the homepage too (bound to the
+                    // homepage query), not centered on the page.
                     if (tab == null || tab.isHome) {
-                        Spacer(Modifier.weight(1f))
+                        AddressSearchBox(
+                            engine = engine,
+                            onEngine = {
+                                engine = it
+                                BrowserStore.setEngine(context, it)
+                            },
+                            value = homeQuery,
+                            onValueChange = { homeQuery = it },
+                            onSubmit = {
+                                if (homeQuery.isNotBlank()) load(homeQuery)
+                            },
+                            placeholder = "Search or address",
+                            height = 44.dp,
+                            imeAction = ImeAction.Search,
+                            keyboardType = KeyboardType.Text,
+                            modifier = Modifier.weight(1f),
+                        )
                     } else {
                         AddressSearchBox(
                             engine = engine,
@@ -803,9 +820,6 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
             if (tab == null || tab.isHome) {
                 BrowserHome(
                     engine = engine,
-                    onEngine = { engine = it; BrowserStore.setEngine(context, it) },
-                    query = homeQuery, onQuery = { homeQuery = it },
-                    onSearch = { if (homeQuery.isNotBlank()) load(homeQuery) },
                     shortcuts = shortcuts,
                     onShortcut = { load(it.url) },
                     onAddShortcut = { title, url ->
@@ -1012,8 +1026,7 @@ private fun PanelHeader(title: String, onClose: () -> Unit,
 
 @Composable
 private fun BrowserHome(
-    engine: String, onEngine: (String) -> Unit,
-    query: String, onQuery: (String) -> Unit, onSearch: () -> Unit,
+    engine: String,
     shortcuts: List<LinkItem>, onShortcut: (LinkItem) -> Unit,
     onAddShortcut: (String, String) -> Unit,
     onRemoveShortcut: (LinkItem) -> Unit,
@@ -1022,32 +1035,28 @@ private fun BrowserHome(
     var editing by remember { mutableStateOf(false) }
     var newTitle by remember { mutableStateOf("") }
     var newUrl by remember { mutableStateOf("") }
-    // Search box in the vertically centered area, shortcuts below
-    // it (scrolling on their own if there are many), and the
-    // Requests/API/History/Bookmarks rows fixed at the bottom.
+    // No search box here: it lives in the header row above.
+    // Shortcuts sit in the middle (scrolling on their own if
+    // there are many); the Requests/API/History/Bookmarks rows
+    // are a fixed bar at the very bottom, just above the app's
+    // bottom navigation.
     Column(
         Modifier.fillMaxSize()
             .padding(horizontal = 20.dp)
-            .padding(top = 8.dp, bottom = 16.dp),
+            .padding(top = 8.dp, bottom = 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Spacer(Modifier.weight(1f))
-        // The homepage box is the address/search box itself (same
-        // component as the browsing header), not a second box.
-        AddressSearchBox(
-            engine = engine, onEngine = onEngine,
-            value = query, onValueChange = onQuery,
-            onSubmit = onSearch,
-            placeholder = "Search or address",
-            height = 48.dp,
-            imeAction = ImeAction.Search,
-            keyboardType = KeyboardType.Text,
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Spacer(Modifier.height(18.dp))
+        // Weighted box takes all space above the bottom bar and
+        // centers the shortcuts in it (the inner column scrolls
+        // when they overflow, e.g. while editing). Weighted
+        // spacers around a fill=false column would leave the
+        // column's unused share as a gap below the bottom bar.
+        Box(Modifier.weight(1f).fillMaxWidth(),
+            contentAlignment = Alignment.Center) {
         Column(
-            Modifier.weight(1.4f, fill = false)
-                .verticalScroll(rememberScrollState()),
+            Modifier.fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
@@ -1119,7 +1128,9 @@ private fun BrowserHome(
                 ) { Text("Add shortcut") }
             }
         }
-        Spacer(Modifier.weight(0.7f))
+        }
+        // Fixed bottom bar: pinned to the very bottom of the
+        // homepage, just above the app's bottom navigation.
         HorizontalDivider()
         Spacer(Modifier.height(12.dp))
         Row(Modifier.fillMaxWidth(),
@@ -1155,8 +1166,8 @@ private fun BrowserHome(
 /**
  * The one address/search box: compact rectangular engine dropdown
  * on the left inside the box, square magnifier button on the
- * right inside it. Used in the browsing header and centered on
- * the homepage.
+ * right inside it. Used in the header row, browsing and on the
+ * homepage alike.
  */
 @Composable
 private fun AddressSearchBox(
@@ -1725,10 +1736,13 @@ private fun ApiToolsPanel(
                     "other apps use for every site, and a resolver " +
                     "pool may answer from a different address each run.")
         }
+        // One 16dp horizontal padding and one 8dp spacing (both
+        // directions) for the tool row, the DNS/URL input rows
+        // and the result cards, so every row lines up exactly.
         Column(
             Modifier.fillMaxSize().verticalScroll(rememberScrollState())
                 .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             // One row of rectangular tool buttons (scrolls sideways
             // if needed). DNS / URL check open their input below.
@@ -1907,21 +1921,29 @@ private fun ApiToolsPanel(
                 }
             }
             if (openTool == "dns") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                // Same full width and 8dp spacing as the tool
+                // buttons row above (both inside the column's
+                // 16dp horizontal padding).
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
-                    // Domain box and type selector share one width;
-                    // all three controls are 56dp on one baseline.
+                    // Domain box takes all the width; the record
+                    // type selector shrinks to its content (no
+                    // empty space beside "A"); Resolve is content
+                    // width too. All three are 56dp on one
+                    // baseline.
                     OutlinedTextField(dnsName, { dnsName = it },
                         label = { Text("Domain") }, singleLine = true,
                         shape = RectShape,
                         modifier = Modifier.weight(1f).height(56.dp))
-                    Box(Modifier.weight(1f)) {
+                    Box {
                         OutlinedButton(onClick = { dnsTypeMenu = true },
                             shape = RectShape,
-                            modifier = Modifier.fillMaxWidth().height(56.dp),
+                            modifier = Modifier.height(56.dp),
                             contentPadding = PaddingValues(
                                 horizontal = 12.dp, vertical = 0.dp)) {
-                            Text(dnsType)
+                            Text(dnsType, maxLines = 1)
+                            Spacer(Modifier.width(4.dp))
                             Icon(Icons.Outlined.KeyboardArrowDown,
                                 "Record type", Modifier.size(18.dp))
                         }
@@ -1957,7 +1979,11 @@ private fun ApiToolsPanel(
                 }
             }
             if (openTool == "url") {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                // Same alignment as the DNS row: URL box takes
+                // the width, Check is content width, both 56dp
+                // on one baseline, 8dp spacing, full width.
+                Row(Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically) {
                     OutlinedTextField(checkUrl, { checkUrl = it },
                         label = { Text("URL") }, singleLine = true,

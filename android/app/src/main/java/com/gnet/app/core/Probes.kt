@@ -238,7 +238,13 @@ object Probes {
         }
     }
 
-    /** End-to-end relay test through Apps Script -> Worker -> outbound. */
+    /**
+     * End-to-end relay test through Apps Script -> Worker -> outbound.
+     * One lightweight request; cache bypassed so the latency is a real
+     * round trip and a dead relay cannot hide behind a cached
+     * example.com response. Used for the manual Ping button and the
+     * automatic connection test / periodic ping while connected.
+     */
     suspend fun testRelay(settings: GNetSettings, relay: RelayClient): ProbeResult {
         val start = System.currentTimeMillis()
         return try {
@@ -253,6 +259,7 @@ object Probes {
                     outbound = outbound.inlineJson ?: outbound.id,
                     outboundIsInline = outbound.inlineJson != null,
                 ),
+                useCache = false,
             )
             val ms = System.currentTimeMillis() - start
             ProbeResult(
