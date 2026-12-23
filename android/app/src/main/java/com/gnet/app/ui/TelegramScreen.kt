@@ -2,7 +2,11 @@ package com.gnet.app.ui
 
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
 import android.net.Uri
+import android.os.Build
+import android.widget.ImageView
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,7 +21,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,13 +55,16 @@ import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Photo
+import androidx.compose.material.icons.outlined.SaveAlt
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material.icons.outlined.Videocam
 import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
@@ -65,6 +77,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -72,6 +85,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -79,7 +93,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
@@ -94,6 +112,12 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.airbnb.lottie.compose.LottieAnimation
+import com.airbnb.lottie.compose.LottieCompositionSpec
+import com.airbnb.lottie.compose.LottieConstants
+import com.airbnb.lottie.compose.animateLottieCompositionAsState
+import com.airbnb.lottie.compose.rememberLottieComposition
 import androidx.core.content.FileProvider
 import com.gnet.app.data.UtilityAccounts
 import com.gnet.app.telegram.TelegramCredentials
@@ -103,6 +127,7 @@ import com.gnet.app.telegram.TgChat
 import com.gnet.app.telegram.TgMedia
 import com.gnet.app.telegram.TgMessage
 import java.io.File
+import java.util.zip.GZIPInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -118,6 +143,8 @@ fun TelegramScreen(vm: GNetViewModel) {
     val openChatId by TelegramManager.openChatId.collectAsState()
     val profileOpen by TelegramManager.profileOpen.collectAsState()
     val notice by TelegramManager.notice.collectAsState()
+    val ghostMode by TelegramManager.ghostMode.collectAsState()
+    val viewer by TelegramManager.viewer.collectAsState()
     val openUrl by TelegramManager.openUrl.collectAsState()
     LaunchedEffect(notice) {
         notice?.let {
@@ -228,6 +255,32 @@ fun TelegramScreen(vm: GNetViewModel) {
     DisposableEffect(Unit) {
         TelegramManager.setPolling(true)
         onDispose { TelegramManager.setPolling(false) }
+    }
+    // Reopening the utility restarts a stopped client by itself
+    // (Stop keeps the account/session; it is not log-out). Runs
+    // once per entry into the page, only from IDLE with a stored
+    // session, so reset/log-out inside the page do not loop.
+    LaunchedEffect(Unit) {
+        TelegramManager.loadGhostMode(context)
+        if (TelegramManager.auth.value == TgAuth.IDLE &&
+            TelegramManager.hasStoredSession(context)
+        ) {
+            val account =
+                TelegramCredentials.accounts(context).activeTg
+            val apiId = account?.apiId?.toIntOrNull()
+                ?: creds.apiId.toIntOrNull() ?: 0
+            val apiHash = account?.apiHash?.ifBlank { null }
+                ?: creds.apiHash
+            if (apiId != 0 && apiHash.isNotBlank()) {
+                TelegramManager.start(
+                    context, apiId, apiHash, settings,
+                )
+            }
+        }
+    }
+    viewer?.let {
+        MediaViewer(it)
+        return
     }
 
     val openChat = chats.firstOrNull { it.id == openChatId }
@@ -379,6 +432,48 @@ fun TelegramScreen(vm: GNetViewModel) {
                     }
                 }
             }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.VisibilityOff, null,
+                    modifier = Modifier.size(20.dp),
+                    tint = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Ghost mode",
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        if (ghostMode) {
+                            "Chats are not marked read"
+                        } else {
+                            "Opening a chat marks it read"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                }
+                InfoButton(
+                    "Ghost mode",
+                    "While on, opening and reading chats sends " +
+                        "no read mark, and unread counts stay " +
+                        "exactly as Telegram reports them. " +
+                        "Turn it off and opening a chat marks " +
+                        "it read and clears its unread count.",
+                )
+                Switch(
+                    checked = ghostMode,
+                    onCheckedChange = {
+                        TelegramManager.setGhostMode(context, it)
+                    },
+                )
+            }
           }
         }
         if (showAddAccount) {
@@ -440,11 +535,12 @@ fun TelegramScreen(vm: GNetViewModel) {
                 },
             )
         }
-        SmallChip(status)
+        if (status.isNotBlank() && auth != TgAuth.READY) {
+            SmallChip(status)
+        }
         if (auth == TgAuth.READY) {
             // Refresh is the header icon; Export/Log out are in
             // the account box above.
-            SmallChip("Logged in")
             var showJoin by remember { mutableStateOf(false) }
             OutlinedButton(
                 onClick = { showJoin = true },
@@ -553,14 +649,19 @@ fun TelegramScreen(vm: GNetViewModel) {
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                     modifier = Modifier
-                                        .weight(1f, fill = false)
+                                        .weight(1f)
                                         .clickable {
                                             TelegramManager
                                                 .openProfile(chat.id)
                                         },
                                 )
+                                // Row order: name, tags on the
+                                // right, unread count last.
                                 if (chat.kind.isNotBlank()) {
                                     SmallChip(chat.kind)
+                                }
+                                if (chat.unread > 0) {
+                                    SmallChip("${chat.unread}")
                                 }
                             }
                             if (chat.lastMessage.isNotEmpty()) {
@@ -574,9 +675,6 @@ fun TelegramScreen(vm: GNetViewModel) {
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                        }
-                        if (chat.unread > 0) {
-                            SmallChip("${chat.unread}")
                         }
                     }
                 }
@@ -1148,6 +1246,16 @@ private fun TelegramChatView(chat: TgChat) {
             }
         }
 
+        Text(
+            "*bold*  _italic_  __underline__  ~strike~  " +
+                "`code`  ||spoiler||  [link](url)",
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 6.dp),
+        )
         Row(
             Modifier.padding(vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -1244,6 +1352,7 @@ private fun MessageBubble(
     var showActions by remember(message.id) { mutableStateOf(false) }
     var showQuote by remember(message.id) { mutableStateOf(false) }
     var showForward by remember(message.id) { mutableStateOf(false) }
+    var showEdit by remember(message.id) { mutableStateOf(false) }
 
     if (showActions) {
         AlertDialog(
@@ -1295,6 +1404,14 @@ private fun MessageBubble(
                             clipboard.setText(
                                 AnnotatedString(message.text),
                             )
+                        }
+                    }
+                    if (message.outgoing &&
+                        message.text.isNotBlank()
+                    ) {
+                        ActionRow("Edit") {
+                            showActions = false
+                            showEdit = true
                         }
                     }
                     ActionRow("Forward") {
@@ -1350,8 +1467,58 @@ private fun MessageBubble(
             },
         )
     }
+    if (showEdit) {
+        var editText by remember(message.id) {
+            mutableStateOf(message.text)
+        }
+        AlertDialog(
+            onDismissRequest = { showEdit = false },
+            title = { Text("Edit message") },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedTextField(
+                        editText, { editText = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 6,
+                    )
+                    Text(
+                        "Formatting markers work here too: " +
+                            "*bold* _italic_ `code`",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showEdit = false
+                        TelegramManager.editMessage(
+                            message.id, editText,
+                        )
+                    },
+                    enabled = editText.isNotBlank() &&
+                        editText.trim() != message.text,
+                ) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEdit = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
     if (showForward) {
         val fromChatId = TelegramManager.openChatId.value ?: 0L
+        var hideSender by remember(message.id) {
+            mutableStateOf(false)
+        }
+        var noCaption by remember(message.id) {
+            mutableStateOf(false)
+        }
         AlertDialog(
             onDismissRequest = { showForward = false },
             title = { Text("Forward to") },
@@ -1359,6 +1526,38 @@ private fun MessageBubble(
                 Column(
                     Modifier.verticalScroll(rememberScrollState()),
                 ) {
+                    Row(
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = hideSender,
+                            onCheckedChange = { hideSender = it },
+                        )
+                        Text(
+                            "Hide sender name",
+                            modifier = Modifier.weight(1f)
+                                .clickable {
+                                    hideSender = !hideSender
+                                },
+                        )
+                    }
+                    Row(
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                    ) {
+                        Checkbox(
+                            checked = noCaption,
+                            onCheckedChange = { noCaption = it },
+                        )
+                        Text(
+                            "Without caption",
+                            modifier = Modifier.weight(1f)
+                                .clickable {
+                                    noCaption = !noCaption
+                                },
+                        )
+                    }
                     if (chats.isEmpty()) {
                         Text(
                             "No chats loaded.",
@@ -1375,6 +1574,8 @@ private fun MessageBubble(
                                         .forwardMessages(
                                             fromChatId, target.id,
                                             listOf(message.id),
+                                            hideSender = hideSender,
+                                            noCaption = noCaption,
                                         )
                                 }
                                 .padding(vertical = 10.dp),
@@ -1458,12 +1659,52 @@ private fun MessageBubble(
                     )
                 }
                 if (message.replyToId != 0L) {
-                    Text(
-                        "Reply to message",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
-                    )
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clip(CardShape)
+                            .background(
+                                MaterialTheme.colorScheme
+                                    .surfaceVariant,
+                            )
+                            .padding(
+                                horizontal = 8.dp, vertical = 6.dp,
+                            ),
+                        horizontalArrangement =
+                            Arrangement.spacedBy(8.dp),
+                    ) {
+                        Box(
+                            Modifier.width(3.dp).height(34.dp)
+                                .clip(PillShape)
+                                .background(
+                                    MaterialTheme.colorScheme
+                                        .primary,
+                                ),
+                        )
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                message.replyToSender
+                                    .ifBlank { "Reply" },
+                                style = MaterialTheme.typography
+                                    .labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme
+                                    .primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                message.replyToText.ifBlank {
+                                    "Message"
+                                },
+                                style = MaterialTheme.typography
+                                    .bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
                 message.media?.let { media ->
                     MediaContent(
@@ -1617,26 +1858,122 @@ private fun MediaContent(
 ) {
     val context = LocalContext.current
     val localPath = message.localPath
-    val isImage = media.kind == "photo" || media.kind == "sticker"
-    if (localPath != null && isImage) {
-        val bitmap = remember(localPath) {
-            runCatching {
-                BitmapFactory.decodeFile(localPath)
-                    ?.asImageBitmap()
-            }.getOrNull()
-        }
-        if (bitmap != null) {
-            Image(
-                bitmap = bitmap,
-                contentDescription = media.kind,
-                modifier = Modifier.fillMaxWidth()
-                    .heightIn(max = 320.dp)
-                    .clip(CardShape),
-                contentScale = ContentScale.FillWidth,
-            )
-            return
-        }
+    val isTgs = media.kind == "sticker_tgs" ||
+        localPath?.endsWith(".tgs", true) == true
+    val isGifImage = media.mime == "image/gif" ||
+        localPath?.endsWith(".gif", true) == true
+    val isImage = media.kind == "photo" ||
+        media.kind == "sticker" || isGifImage
+    val previewable = isImage || isTgs
+    val displayName = media.name.ifBlank {
+        localPath?.substringAfterLast('/') ?: media.kind
     }
+
+    if (localPath != null && previewable) {
+        // Downloaded image / GIF / animated sticker: inline
+        // preview (aspect preserved, never cropped), tap opens
+        // the full-screen viewer.
+        Box(
+            Modifier.fillMaxWidth().clip(CardShape)
+                .clickable {
+                    TelegramManager.openViewer(
+                        TelegramManager.Viewer(
+                            path = localPath,
+                            kind = media.kind,
+                            mime = media.mime,
+                            name = displayName,
+                        ),
+                    )
+                },
+            contentAlignment = Alignment.Center,
+        ) {
+            when {
+                isTgs -> TgsAnimation(
+                    localPath,
+                    Modifier.size(180.dp),
+                )
+                isGifImage -> AnimatedGif(
+                    localPath,
+                    Modifier.fillMaxWidth()
+                        .heightIn(max = 320.dp),
+                )
+                else -> {
+                    val bitmap = remember(localPath) {
+                        runCatching {
+                            BitmapFactory.decodeFile(localPath)
+                                ?.asImageBitmap()
+                        }.getOrNull()
+                    }
+                    if (bitmap != null) {
+                        val ratio = if (bitmap.height > 0) {
+                            bitmap.width.toFloat() /
+                                bitmap.height.toFloat()
+                        } else 1f
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = media.kind,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .aspectRatio(
+                                    ratio.coerceIn(0.45f, 2.2f),
+                                )
+                                .heightIn(max = 360.dp),
+                            contentScale = ContentScale.Fit,
+                        )
+                    } else {
+                        Text(
+                            "Preview unavailable",
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(16.dp),
+                        )
+                    }
+                }
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                displayName,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(
+                onClick = {
+                    TelegramManager.saveToDownloads(
+                        localPath, displayName, media.mime,
+                    )
+                },
+                modifier = Modifier.size(36.dp),
+            ) {
+                Icon(
+                    Icons.Outlined.SaveAlt,
+                    "Save to Downloads",
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            OutlinedButton(
+                onClick = {
+                    openLocalFile(context, localPath, media.mime)
+                },
+                shape = PillShape,
+            ) {
+                Icon(
+                    Icons.Outlined.OpenInNew, null,
+                    modifier = Modifier.size(16.dp),
+                )
+                Spacer(Modifier.size(6.dp))
+                Text("Open")
+            }
+        }
+        return
+    }
+
     val icon = when (media.kind) {
         "photo" -> Icons.Outlined.Photo
         "video", "video_message" -> Icons.Outlined.Videocam
@@ -1644,12 +1981,13 @@ private fun MediaContent(
         "voice" -> Icons.Outlined.Mic
         "audio" -> Icons.Outlined.MusicNote
         "gif" -> Icons.Outlined.Gif
-        "sticker" -> Icons.Outlined.EmojiEmotions
+        "sticker", "sticker_tgs" -> Icons.Outlined.EmojiEmotions
         else -> Icons.Outlined.Description
     }
     val kindLabel = when (media.kind) {
         "video_message" -> "Video message"
         "video_sticker" -> "Video sticker"
+        "sticker_tgs" -> "Animated sticker"
         else -> media.kind.replaceFirstChar { it.uppercase() }
     }
     val details = buildList {
@@ -1688,12 +2026,30 @@ private fun MediaContent(
                 modifier = Modifier.size(18.dp),
                 strokeWidth = 2.dp,
             )
-            localPath != null -> OutlinedButton(
-                onClick = {
-                    openLocalFile(context, localPath, media.mime)
-                },
-                shape = PillShape,
-            ) { Text("Open") }
+            localPath != null -> {
+                IconButton(
+                    onClick = {
+                        TelegramManager.saveToDownloads(
+                            localPath, displayName, media.mime,
+                        )
+                    },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.SaveAlt,
+                        "Save to Downloads",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                OutlinedButton(
+                    onClick = {
+                        openLocalFile(
+                            context, localPath, media.mime,
+                        )
+                    },
+                    shape = PillShape,
+                ) { Text("Open") }
+            }
             else -> OutlinedButton(
                 onClick = {
                     TelegramManager.downloadMedia(message)
@@ -1706,6 +2062,211 @@ private fun MediaContent(
                 )
                 Spacer(Modifier.size(6.dp))
                 Text("Download")
+            }
+        }
+    }
+}
+
+/** Animated GIF via the platform decoder (API 28+); older
+ *  devices get the static first frame. No image library. */
+@Composable
+private fun AnimatedGif(path: String, modifier: Modifier) {
+    if (Build.VERSION.SDK_INT >= 28) {
+        AndroidView(
+            factory = { ctx ->
+                ImageView(ctx).apply {
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                    adjustViewBounds = true
+                }
+            },
+            update = { view ->
+                if (view.tag != path) {
+                    view.tag = path
+                    runCatching {
+                        val drawable = ImageDecoder.decodeDrawable(
+                            ImageDecoder.createSource(File(path)),
+                        )
+                        view.setImageDrawable(drawable)
+                        (drawable as? AnimatedImageDrawable)
+                            ?.start()
+                    }.onFailure {
+                        view.setImageBitmap(
+                            BitmapFactory.decodeFile(path),
+                        )
+                    }
+                }
+            },
+            modifier = modifier,
+        )
+    } else {
+        val bitmap = remember(path) {
+            runCatching {
+                BitmapFactory.decodeFile(path)?.asImageBitmap()
+            }.getOrNull()
+        }
+        if (bitmap != null) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = "GIF",
+                modifier = modifier,
+                contentScale = ContentScale.Fit,
+            )
+        }
+    }
+}
+
+/** Animated .tgs sticker: gunzip to Lottie JSON and play it
+ *  with lottie-compose (pinned in build.gradle.kts). */
+@Composable
+private fun TgsAnimation(path: String, modifier: Modifier) {
+    val json = remember(path) {
+        runCatching {
+            GZIPInputStream(File(path).inputStream())
+                .bufferedReader().use { it.readText() }
+        }.getOrNull()
+    }
+    if (json == null) {
+        Text(
+            "Animated sticker",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = modifier.padding(16.dp),
+        )
+        return
+    }
+    val composition by rememberLottieComposition(
+        LottieCompositionSpec.JsonString(json),
+    )
+    val progress by animateLottieCompositionAsState(
+        composition,
+        iterations = LottieConstants.IterateForever,
+    )
+    LottieAnimation(
+        composition = composition,
+        progress = { progress },
+        modifier = modifier,
+        contentScale = ContentScale.Fit,
+    )
+}
+
+/** Full-screen media viewer: fit scaling, pinch zoom + pan,
+ *  double-tap toggles zoom. Back closes just the viewer (stack
+ *  handler in App.kt). Save/Open stay one tap away. */
+@Composable
+private fun MediaViewer(viewer: TelegramManager.Viewer) {
+    val context = LocalContext.current
+    var scale by remember(viewer.path) { mutableFloatStateOf(1f) }
+    var offset by remember(viewer.path) {
+        mutableStateOf(Offset.Zero)
+    }
+    val transformState = rememberTransformableState {
+            zoomChange, panChange, _ ->
+        scale = (scale * zoomChange).coerceIn(1f, 6f)
+        offset = if (scale > 1f) offset + panChange
+            else Offset.Zero
+    }
+    Column(
+        Modifier.fillMaxSize().background(Color.Black),
+    ) {
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(
+                onClick = { TelegramManager.closeViewer() },
+            ) {
+                Icon(
+                    Icons.Outlined.Close, "Close viewer",
+                    tint = Color.White,
+                )
+            }
+            Text(
+                viewer.name.ifBlank { viewer.kind },
+                color = Color.White,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(
+                onClick = {
+                    TelegramManager.saveToDownloads(
+                        viewer.path, viewer.name, viewer.mime,
+                    )
+                },
+            ) {
+                Icon(
+                    Icons.Outlined.SaveAlt, "Save to Downloads",
+                    tint = Color.White,
+                )
+            }
+            IconButton(
+                onClick = {
+                    openLocalFile(
+                        context, viewer.path, viewer.mime,
+                    )
+                },
+            ) {
+                Icon(
+                    Icons.Outlined.OpenInNew, "Open externally",
+                    tint = Color.White,
+                )
+            }
+        }
+        Box(
+            Modifier.weight(1f).fillMaxWidth()
+                .pointerInput(viewer.path) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            if (scale > 1f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.5f
+                            }
+                        },
+                    )
+                }
+                .transformable(transformState),
+            contentAlignment = Alignment.Center,
+        ) {
+            val zoomed = Modifier.fillMaxSize()
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y,
+                )
+            val isTgs = viewer.kind == "sticker_tgs" ||
+                viewer.path.endsWith(".tgs", true)
+            val isGif = viewer.mime == "image/gif" ||
+                viewer.path.endsWith(".gif", true)
+            when {
+                isTgs -> TgsAnimation(viewer.path, zoomed)
+                isGif -> AnimatedGif(viewer.path, zoomed)
+                else -> {
+                    val bitmap = remember(viewer.path) {
+                        runCatching {
+                            BitmapFactory.decodeFile(viewer.path)
+                                ?.asImageBitmap()
+                        }.getOrNull()
+                    }
+                    if (bitmap != null) {
+                        Image(
+                            bitmap = bitmap,
+                            contentDescription = viewer.kind,
+                            modifier = zoomed,
+                            contentScale = ContentScale.Fit,
+                        )
+                    } else {
+                        Text(
+                            "Preview unavailable. Use Open " +
+                                "externally.",
+                            color = Color.White,
+                            modifier = Modifier.padding(24.dp),
+                        )
+                    }
+                }
             }
         }
     }
@@ -1752,7 +2313,7 @@ private fun FormattedText(message: TgMessage) {
                         ),
                         start, end,
                     )
-                    "strikethrough", "strike" -> addStyle(
+                    "strikethrough", "strike", "strikethroughentity" -> addStyle(
                         SpanStyle(
                             textDecoration =
                                 TextDecoration.LineThrough,
@@ -1781,7 +2342,8 @@ private fun FormattedText(message: TgMessage) {
                             "spoiler", "", start, end,
                         )
                     }
-                    "text_url", "url", "email", "phone" -> {
+                    "text_url", "url", "email", "phone",
+                    "texturl", "emailentity" -> {
                         addStyle(
                             SpanStyle(
                                 color = linkColor,
@@ -1797,7 +2359,8 @@ private fun FormattedText(message: TgMessage) {
                             "url", target, start, end,
                         )
                     }
-                    "mention", "mention_name", "text_mention" -> {
+                    "mention", "mention_name", "text_mention",
+                    "mentionname", "textmention" -> {
                         addStyle(
                             SpanStyle(color = linkColor),
                             start, end,
@@ -1818,6 +2381,21 @@ private fun FormattedText(message: TgMessage) {
                     )
                 }
             }
+        }
+    }
+    if (message.entities.isEmpty()) {
+        // No entities arrived (e.g. an echo of our own formatted
+        // send): render the composer markers ourselves instead
+        // of showing them raw.
+        val parsed = remember(message.id, message.text) {
+            parseMarkdownMarkers(message.text)
+        }
+        if (parsed != null) {
+            Text(
+                parsed,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            return
         }
     }
     val clickable = message.entities.any {
@@ -1862,10 +2440,110 @@ private fun FormattedText(message: TgMessage) {
     }
 }
 
+/**
+ * Fallback renderer for composer markers when a message carries
+ * no entities: **bold** / *bold*, _italic_, __underline__,
+ * ~strike~ / ~~strike~~, `code`, ||spoiler||, [text](url).
+ * Returns null when the text has no markers (render plain).
+ * Deliberately small: first closing marker wins, no nesting
+ * beyond one level, unmatched markers stay literal.
+ */
+private fun parseMarkdownMarkers(text: String): AnnotatedString? {
+    val markers = listOf(
+        "**" to "bold", "__" to "underline", "~~" to "strike",
+        "||" to "spoiler", "*" to "bold", "_" to "italic",
+        "~" to "strike", "`" to "code",
+    )
+    if (markers.none { text.contains(it.first) } &&
+        !text.contains("](")
+    ) {
+        return null
+    }
+    var found = false
+    val result = buildAnnotatedString {
+        var i = 0
+        while (i < text.length) {
+            // [label](url)
+            if (text[i] == '[') {
+                val close = text.indexOf("](", i)
+                val endParen = if (close > i) {
+                    text.indexOf(')', close + 2)
+                } else -1
+                if (close > i && endParen > close) {
+                    val label = text.substring(i + 1, close)
+                    val start = length
+                    append(label)
+                    addStyle(
+                        SpanStyle(
+                            textDecoration =
+                                TextDecoration.Underline,
+                        ),
+                        start, length,
+                    )
+                    found = true
+                    i = endParen + 1
+                    continue
+                }
+            }
+            val marker = markers.firstOrNull { (token, _) ->
+                text.startsWith(token, i)
+            }
+            if (marker != null) {
+                val (token, kind) = marker
+                val close = text.indexOf(token, i + token.length)
+                if (close > i + token.length) {
+                    val inner = text.substring(
+                        i + token.length, close,
+                    )
+                    if (!inner.contains('\n')) {
+                        val start = length
+                        append(inner)
+                        val style = when (kind) {
+                            "bold" -> SpanStyle(
+                                fontWeight = FontWeight.Bold,
+                            )
+                            "italic" -> SpanStyle(
+                                fontStyle = FontStyle.Italic,
+                            )
+                            "underline" -> SpanStyle(
+                                textDecoration =
+                                    TextDecoration.Underline,
+                            )
+                            "strike" -> SpanStyle(
+                                textDecoration =
+                                    TextDecoration.LineThrough,
+                            )
+                            "code" -> SpanStyle(
+                                fontFamily = FontFamily.Monospace,
+                            )
+                            else -> SpanStyle(
+                                background =
+                                    androidx.compose.ui.graphics
+                                        .Color.Gray,
+                                color =
+                                    androidx.compose.ui.graphics
+                                        .Color.Gray,
+                            )
+                        }
+                        addStyle(style, start, length)
+                        found = true
+                        i = close + token.length
+                        continue
+                    }
+                }
+            }
+            append(text[i])
+            i++
+        }
+    }
+    return if (found) result else null
+}
+
 // ── Profile view ─────────────────────────────────────────────────
 
 @Composable
 private fun TelegramProfileView() {
+    val context = LocalContext.current
     val profile by TelegramManager.profile.collectAsState()
     val loading by TelegramManager.profileLoading.collectAsState()
     Column(
@@ -1918,7 +2596,19 @@ private fun TelegramProfileView() {
                             bitmap = bitmap,
                             contentDescription = "Avatar",
                             modifier = Modifier.size(72.dp)
-                                .clip(CircleShape),
+                                .clip(CircleShape)
+                                .clickable {
+                                    avatarPath?.let { path ->
+                                        TelegramManager.openViewer(
+                                            TelegramManager.Viewer(
+                                                path = path,
+                                                kind = "photo",
+                                                mime = "image/jpeg",
+                                                name = current.title,
+                                            ),
+                                        )
+                                    }
+                                },
                             contentScale = ContentScale.Crop,
                         )
                     } else {
@@ -2036,6 +2726,138 @@ private fun TelegramProfileView() {
                     )
                 }
                 ProfileRow("ID", "${current.id}")
+            }
+        }
+        if (current.musicItems.isNotEmpty()) {
+            val musicDownloading by TelegramManager
+                .musicDownloading.collectAsState()
+            SectionLabel("Music")
+            RelayCard {
+                Column(
+                    Modifier.padding(
+                        horizontal = 18.dp, vertical = 6.dp,
+                    ),
+                ) {
+                    current.musicItems.forEach { item ->
+                        Row(
+                            Modifier.fillMaxWidth()
+                                .padding(vertical = 8.dp),
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                            horizontalArrangement =
+                                Arrangement.spacedBy(10.dp),
+                        ) {
+                            IconCircle(
+                                Icons.Outlined.MusicNote,
+                                "Music", size = 40.dp,
+                            )
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    item.title.ifBlank {
+                                        item.fileName
+                                            .ifBlank { "Track" }
+                                    },
+                                    style = MaterialTheme
+                                        .typography.bodyMedium,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow =
+                                        TextOverflow.Ellipsis,
+                                )
+                                val sub = buildList {
+                                    if (item.performer
+                                            .isNotBlank()
+                                    ) {
+                                        add(item.performer)
+                                    }
+                                    if (item.duration > 0) {
+                                        add(
+                                            formatDuration(
+                                                item.duration,
+                                            ),
+                                        )
+                                    }
+                                    if (item.size > 0) {
+                                        add(formatBytes(item.size))
+                                    }
+                                }.joinToString(" · ")
+                                if (sub.isNotBlank()) {
+                                    Text(
+                                        sub,
+                                        style = MaterialTheme
+                                            .typography.bodySmall,
+                                        color = MaterialTheme
+                                            .colorScheme
+                                            .onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow =
+                                            TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            val local = item.localPath
+                            when {
+                                item.ref in musicDownloading ->
+                                    CircularProgressIndicator(
+                                        modifier =
+                                            Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                    )
+                                local != null -> {
+                                    IconButton(
+                                        onClick = {
+                                            TelegramManager
+                                                .saveToDownloads(
+                                                    local,
+                                                    item.fileName
+                                                        .ifBlank {
+                                                            item.title +
+                                                                ".mp3"
+                                                        },
+                                                    "audio/mpeg",
+                                                )
+                                        },
+                                        modifier =
+                                            Modifier.size(36.dp),
+                                    ) {
+                                        Icon(
+                                            Icons.Outlined
+                                                .SaveAlt,
+                                            "Save to Downloads",
+                                            modifier =
+                                                Modifier.size(18.dp),
+                                        )
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            openLocalFile(
+                                                context, local,
+                                                "audio/*",
+                                            )
+                                        },
+                                        shape = PillShape,
+                                    ) { Text("Play") }
+                                }
+                                else -> OutlinedButton(
+                                    onClick = {
+                                        TelegramManager
+                                            .downloadMusic(item)
+                                    },
+                                    shape = PillShape,
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Download,
+                                        null,
+                                        modifier =
+                                            Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Download")
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if (current.botCommands.isNotEmpty()) {

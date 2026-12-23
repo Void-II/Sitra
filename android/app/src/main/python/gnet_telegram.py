@@ -31,15 +31,28 @@ loop Telethon lives on. Every function except validate_session /
 export_session returns via _wrap() and includes "session" so Kotlin
 can persist the (possibly rotated) StringSession after each call.
 
-Message object shape (v0.13.0 contract):
+Message object shape (v0.13.1 contract):
   {"id","text","outgoing","date","sender_id","sender_name",
-   "reply_to_id","forward_from","views",
+   "reply_to_id","reply_to_text","reply_to_sender",
+   "forward_from","views",
    "entities":[{"type","offset","length","url","user_id"}],
-   "media": null | {"kind","name","mime","size","duration",
-                    "width","height","emoji"},
+   "media": null | {"kind","name","file_name","mime","mime_type",
+                    "size","duration","width","height","emoji"},
    "reactions":[{"emoji","count","chosen"}],
    "buttons":[[{"text","type","url","data_b64"}]],
    "reply_keyboard":[[{"text"}]]}
+Entity "type" values match the Kotlin renderer exactly: bold,
+italic, underline, strikethrough, code, pre, blockquote, spoiler,
+text_url, url, mention, text_mention, email, phone, hashtag,
+cashtag, bot_command. Media "kind" includes "gif" (animated /
+image/gif) and "sticker_tgs" (application/x-tgsticker).
+v0.13.1 additions: mark_read / set_ghost_mode (ghost = never send
+read acknowledgements; history/dialogs/poll never ack either),
+forward_messages(hide_sender, no_caption), edit_message, profile
+"music_items" + download_music(ref, path). Note: Telethon 1.36's
+TL layer has no saved_music on UserFull and no GetSavedMusic
+request at all, so music_items is [] on this layer (extraction is
+wired and lights up if the bundled Telethon gains the fields).
 Entity offsets/lengths are UTF-16 code units, which is what
 Telegram (and Telethon) use natively; they pass through unchanged
 and the markdown parser below computes offsets in UTF-16 units.
@@ -47,8 +60,10 @@ and the markdown parser below computes offsets in UTF-16 units.
 
 import asyncio
 import base64
+import inspect
 import json
 import os
+import random
 import re
 import string
 import threading
@@ -300,8 +315,14 @@ def _epoch(value):
 # ----------------------------------------------------------------------
 # Markdown-ish composer parser.
 #
-#   **bold**  __italic__  `mono`  ```pre```  ||spoiler||
-#   ~~strike~~  [label](url)  lines starting "> " = blockquote
+#   **bold** / *bold*  _italic_  __underline__  `mono`  ```pre```
+#   ||spoiler||  ~~strike~~ / ~strike~  [label](url)
+#   lines starting "> " = blockquote
+#
+# Telegram markdown-v2 style: __ is underline, _ is italic.
+# Single _ never fires inside a word, so snake_case stays literal;
+# single * / _ require non-space flanking on the inner side, so
+# "2 * 3 * 4" stays literal too.
 #
 # Implemented by hand (not Telethon parse_mode) because quote and
 # spoiler need exact control and markers must be stripped with
@@ -313,9 +334,9 @@ def _epoch(value):
 
 _INLINE_MARKERS = (
     ("**", "bold"),
-    ("__", "italic"),
+    ("__", "underline"),
     ("||", "spoiler"),
-    ("~~", "strike"),
+    ("~~", "strikethrough"),
 )
 _LINK_RE = re.compile(r"\[([^\]\n]+)\]\(([^)\s]+)\)")
 
@@ -398,7 +419,7 @@ def _parse_inline(text, depth=0):
         if text[i] == "[":
             m = _LINK_RE.match(text, i)
             if m:
-                emit_formatted(m.group(1), "link", url=m.group(2))
+                emit_formatted(m.group(1), "text_url", url=m.group(2))
                 i = m.end()
                 continue
             emit("[")
@@ -423,6 +444,50 @@ def _parse_inline(text, depth=0):
                 matched = True
                 break
         if matched:
+            continue
+        # Single-marker Telegram style: *bold*, _italic_, ~strike~.
+        if text[i] in "*_~":
+            marker = text[i]
+            prev = text[i - 1] if i > 0 else ""
+            nxt = text[i + 1] if i + 1 < n else ""
+            # Opener: next char exists, is not space / same marker;
+            # "_" additionally must not follow a word char, which
+            # keeps snake_case_words literal.
+            opener_ok = bool(nxt) and not nxt.isspace() \
+                and nxt != marker
+            if marker == "_" and (prev.isalnum() or prev == "_"):
+                opener_ok = False
+            if opener_ok:
+                j = i + 1
+                closed = False
+                while True:
+                    j = text.find(marker, j + 1)
+                    if j < 0:
+                        break
+                    inner = text[i + 1:j]
+                    after = text[j + 1] if j + 1 < n else ""
+                    # Closer: inner non-empty, no space before the
+                    # marker, not a doubled marker; "_" closer must
+                    # not be followed by a word char either.
+                    if not inner or inner[-1].isspace() \
+                            or after == marker:
+                        continue
+                    if marker == "_" and (after.isalnum()
+                                           or after == "_"):
+                        continue
+                    emit_formatted(
+                        inner,
+                        {"*": "bold", "_": "italic"}.get(
+                            marker, "strikethrough"))
+                    i = j + 1
+                    closed = True
+                    break
+                if not closed:
+                    emit(marker)
+                    i += 1
+                continue
+            emit(marker)
+            i += 1
             continue
         emit(text[i])
         i += 1
@@ -483,6 +548,7 @@ def _entity_dicts_to_tl(entity_dicts):
         "italic": types.MessageEntityItalic,
         "underline": types.MessageEntityUnderline,
         "strike": types.MessageEntityStrike,
+        "strikethrough": types.MessageEntityStrike,
         "code": types.MessageEntityCode,
         "blockquote": types.MessageEntityBlockquote,
         "spoiler": types.MessageEntitySpoiler,
@@ -495,7 +561,7 @@ def _entity_dicts_to_tl(entity_dicts):
     out = []
     for e in entity_dicts or []:
         type_ = e["type"]
-        if type_ == "link":
+        if type_ in ("link", "text_url"):
             out.append(types.MessageEntityTextUrl(
                 e["offset"], e["length"], e.get("url") or ""))
         elif type_ == "pre":
@@ -514,12 +580,14 @@ _ENTITY_TYPES = {
     "MessageEntityBold": "bold",
     "MessageEntityItalic": "italic",
     "MessageEntityUnderline": "underline",
-    "MessageEntityStrike": "strike",
+    "MessageEntityStrike": "strikethrough",
     "MessageEntityCode": "code",
     "MessageEntityPre": "pre",
     "MessageEntityBlockquote": "blockquote",
-    "MessageEntityTextUrl": "link",
-    "MessageEntityUrl": "link",
+    # Kotlin styles "text_url"/"url"; the old "link" value matched
+    # nothing there, so links rendered as plain text.
+    "MessageEntityTextUrl": "text_url",
+    "MessageEntityUrl": "url",
     "MessageEntityMention": "mention",
     "MessageEntityMentionName": "text_mention",
     "InputMessageEntityMentionName": "text_mention",
@@ -527,7 +595,7 @@ _ENTITY_TYPES = {
     "MessageEntityEmail": "email",
     "MessageEntityPhone": "phone",
     "MessageEntityHashtag": "hashtag",
-    "MessageEntityCashtag": "hashtag",
+    "MessageEntityCashtag": "cashtag",
     "MessageEntityBotCommand": "bot_command",
 }
 
@@ -560,6 +628,7 @@ _MIME_EXT = {
     "video/quicktime": ".mov", "audio/mpeg": ".mp3",
     "audio/ogg": ".ogg", "audio/mp4": ".m4a", "audio/wav": ".wav",
     "application/pdf": ".pdf", "application/zip": ".zip",
+    "application/x-tgsticker": ".tgs",
     "text/plain": ".txt",
 }
 
@@ -585,7 +654,9 @@ def _media_obj(message):
         return {
             "kind": "photo",
             "name": "photo_{}.jpg".format(msg_id),
+            "file_name": "photo_{}.jpg".format(msg_id),
             "mime": "image/jpeg",
+            "mime_type": "image/jpeg",
             "size": size,
             "duration": 0,
             "width": width,
@@ -626,7 +697,9 @@ def _media_obj(message):
     if audio_attr is not None and not duration:
         duration = int(getattr(audio_attr, "duration", 0) or 0)
 
-    if has_sticker:
+    if mime == "application/x-tgsticker":
+        kind = "sticker_tgs"
+    elif has_sticker:
         kind = "video_sticker" if mime == "video/webm" else "sticker"
     elif mime == "image/webp":
         kind = "sticker"
@@ -658,7 +731,9 @@ def _media_obj(message):
     return {
         "kind": kind,
         "name": name,
+        "file_name": filename or name,
         "mime": mime,
+        "mime_type": mime,
         "size": int(getattr(doc, "size", 0) or 0),
         "duration": duration,
         "width": width,
@@ -674,6 +749,7 @@ _MEDIA_LABELS = {
     "voice": "[Voice message]",
     "audio": "[Audio]",
     "sticker": "[Sticker]",
+    "sticker_tgs": "[Sticker]",
     "video_sticker": "[Sticker]",
     "gif": "[GIF]",
     "file": "[File]",
@@ -854,6 +930,10 @@ def _message_obj(message):
         "sender_id": sender_id,
         "sender_name": sender_name,
         "reply_to_id": reply_to_id,
+        # Filled by _Client._serialize (needs an RPC / cache);
+        # "" when not a reply or resolution failed.
+        "reply_to_text": "",
+        "reply_to_sender": "",
         "forward_from": forward_from,
         "views": int(getattr(message, "views", 0) or 0),
         "entities": _entities_obj(message, text),
@@ -926,6 +1006,32 @@ def _parse_target(target):
     return "entity", target
 
 
+def _snippet(text, limit=120):
+    text = " ".join(str(text or "").split())
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
+    return text
+
+
+def _contract_entities(entity_dicts):
+    """Parser entity dicts -> contract entity objs."""
+    return [{
+        "type": e["type"], "offset": e["offset"],
+        "length": e["length"], "url": e.get("url") or "",
+        "user_id": int(e.get("user_id") or 0),
+    } for e in entity_dicts or []]
+
+
+def _chat_id_of(message):
+    try:
+        chat_id = int(getattr(message, "chat_id", 0) or 0)
+    except Exception:
+        chat_id = 0
+    if chat_id:
+        return chat_id
+    return _marked_peer_id(getattr(message, "peer_id", None))
+
+
 class _Client:
     def __init__(self):
         self.loop = None
@@ -938,6 +1044,13 @@ class _Client:
         self._poll_gen = 0
         self.inflight = 0  # _call RPCs currently running
         self._name_cache = {}  # marked peer id -> display name
+        # Ghost mode: while True, mark_read is a no-op and no read
+        # acknowledgement is ever sent. Survives start/stop; Kotlin
+        # re-applies it via set_ghost_mode. Default off.
+        self.ghost_mode = False
+        # (chat_id, msg_id) -> (reply snippet, sender name), for
+        # reply_to_text/reply_to_sender without refetching.
+        self._reply_cache = {}
 
     # -- lifecycle ---------------------------------------------------
     def start(self, api_id, api_hash, session_string):
@@ -964,7 +1077,7 @@ class _Client:
             timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.13.0",
+            app_version="0.13.1",
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)
@@ -1064,7 +1177,10 @@ class _Client:
     async def _serialize(self, messages):
         """Message list -> contract objs, filling missing sender /
         forward names from cache, resolving unknown peers best-effort
-        (get_entity is cache/session-first; failures leave "")."""
+        (get_entity is cache/session-first; failures leave "").
+        Also fills reply_to_text / reply_to_sender: cache first
+        (every serialized message seeds it), else one batched
+        get_messages(ids=[...]) per chat, best-effort."""
         messages = [m for m in messages if m is not None]
         objs = [_message_obj(m) for m in messages]
         wanted = {}  # marked id -> [(obj, field)]
@@ -1081,6 +1197,14 @@ class _Client:
                 if peer_id:
                     wanted.setdefault(peer_id, []).append(
                         (obj, "forward_from"))
+            # Seed the reply cache with this message itself, so a
+            # later reply to a visible message needs no RPC.
+            chat_id = _chat_id_of(message)
+            if chat_id and obj["id"]:
+                self._reply_cache[(chat_id, obj["id"])] = (
+                    _snippet(obj["text"] or _media_label(message)),
+                    obj["sender_name"], obj["sender_id"])
+        await self._resolve_replies(messages, objs, wanted)
         for peer_id, slots in list(wanted.items())[:30]:
             name = self._name_cache.get(peer_id, "")
             if not name:
@@ -1099,7 +1223,106 @@ class _Client:
     async def _serialize_one(self, message):
         return (await self._serialize([message]))[0]
 
+    async def _resolve_replies(self, messages, objs, wanted):
+        """Fill reply_to_text/reply_to_sender on objs in place.
+        Unknown sender names are queued into `wanted` for the
+        caller's name-resolution pass. Never raises."""
+        pending = {}  # chat_id -> {reply_id: [obj, ...]}
+        for message, obj in zip(messages, objs):
+            reply_id = obj["reply_to_id"]
+            if not reply_id:
+                continue
+            reply_to = getattr(message, "reply_to", None)
+            quote = getattr(reply_to, "quote_text", None) or ""
+            if quote:
+                obj["reply_to_text"] = _snippet(quote)
+            # Discussion replies point at another chat's message.
+            chat_id = _marked_peer_id(
+                getattr(reply_to, "reply_to_peer_id", None)) \
+                or _chat_id_of(message)
+            if not chat_id:
+                continue
+            cached = self._reply_cache.get((chat_id, reply_id))
+            if cached is not None:
+                text, sender, sender_id = cached
+                if not obj["reply_to_text"]:
+                    obj["reply_to_text"] = text
+                obj["reply_to_sender"] = sender
+                if not sender and sender_id:
+                    wanted.setdefault(sender_id, []).append(
+                        (obj, "reply_to_sender"))
+            else:
+                pending.setdefault(chat_id, {}).setdefault(
+                    reply_id, []).append(obj)
+        if not pending or self.client is None \
+                or not hasattr(self.client, "get_messages"):
+            return
+        if len(self._reply_cache) > 1000:
+            self._reply_cache.clear()
+        for chat_id, by_id in pending.items():
+            fetched = {}
+            try:
+                result = await self.client.get_messages(
+                    chat_id, ids=list(by_id.keys()))
+                if result is None:
+                    result = []
+                elif not isinstance(result, (list, tuple)):
+                    result = [result]
+                for m in result:
+                    if m is not None:
+                        fetched[int(getattr(m, "id", 0) or 0)] = m
+            except Exception:
+                fetched = {}
+            for reply_id, slots in by_id.items():
+                target = fetched.get(reply_id)
+                if target is None:
+                    # Negative-cache: deleted / inaccessible reply
+                    # targets must not cost an RPC on every load.
+                    self._reply_cache[(chat_id, reply_id)] = ("", "", 0)
+                    continue
+                tobj = _message_obj(target)
+                text = _snippet(
+                    tobj["text"] or _media_label(target))
+                sender = tobj["sender_name"]
+                sender_id = tobj["sender_id"]
+                if sender and sender_id:
+                    self._name_cache[sender_id] = sender
+                self._reply_cache[(chat_id, reply_id)] = (
+                    text, sender, sender_id)
+                for obj in slots:
+                    if not obj["reply_to_text"]:
+                        obj["reply_to_text"] = text
+                    obj["reply_to_sender"] = sender
+                    if not sender and sender_id:
+                        wanted.setdefault(sender_id, []).append(
+                            (obj, "reply_to_sender"))
+
+    # -- ghost mode / read acknowledgements ------------------------------
+    def set_ghost_mode(self, enabled):
+        self.ghost_mode = bool(enabled)
+        if self.client is not None:
+            try:
+                self.client._gnet_ghost_mode = self.ghost_mode
+            except Exception:
+                pass
+        return {"ok": True, "ghost": self.ghost_mode,
+                "session": self._session()}
+
+    async def _mark_read(self, chat_id, max_id=0):
+        # The ONLY read-acknowledgement path in this module.
+        # _dialogs / _history / polling never ack (iter_dialogs and
+        # get_messages don't mark read), so ghost mode only has to
+        # gate this one call.
+        if self.ghost_mode:
+            return {"ok": True, "ghost": True,
+                    "session": self._session()}
+        await self.client.send_read_acknowledge(
+            int(chat_id), max_id=int(max_id or 0) or None)
+        return {"ok": True, "ghost": False,
+                "session": self._session()}
+
     # -- dialogs / history ---------------------------------------------
+    # Neither acks reads; see _mark_read.
     async def _dialogs(self, limit):
         out = []
         async for dialog in self.client.iter_dialogs(limit=limit):
@@ -1137,18 +1360,26 @@ class _Client:
             "sender_id": 0,
             "sender_name": "",
             "reply_to_id": int(reply_to_id or 0),
+            "reply_to_text": "",
+            "reply_to_sender": "",
             "forward_from": "",
             "views": 0,
-            "entities": [{
-                "type": e["type"], "offset": e["offset"],
-                "length": e["length"], "url": e.get("url") or "",
-                "user_id": 0,
-            } for e in entity_dicts],
+            "entities": _contract_entities(entity_dicts),
             "media": None,
             "reactions": [],
             "buttons": [],
             "reply_keyboard": [],
         }
+
+    async def _serialize_sent(self, message, plain, entity_dicts):
+        """Serialize a just-sent/edited message, guaranteeing the
+        entities we sent are present so it renders formatted
+        immediately even if the server echo omits them."""
+        obj = await self._serialize_one(message)
+        if entity_dicts and not obj["entities"] \
+                and obj["text"] == plain:
+            obj["entities"] = _contract_entities(entity_dicts)
+        return obj
 
     async def _send_message(self, chat_id, text, reply_to_id,
                             quote_text):
@@ -1187,7 +1418,8 @@ class _Client:
                     plain, entity_dicts, reply_to_id)
                 return {"message": obj, "session": self._session()}
             return {
-                "message": await self._serialize_one(message),
+                "message": await self._serialize_sent(
+                    message, plain, entity_dicts),
                 "session": self._session(),
             }
         message = await self.client.send_message(
@@ -1197,7 +1429,25 @@ class _Client:
             parse_mode=None,
         )
         return {
-            "message": await self._serialize_one(message),
+            "message": await self._serialize_sent(
+                message, plain, entity_dicts),
+            "session": self._session(),
+        }
+
+    async def _edit_message(self, chat_id, msg_id, text):
+        plain, entity_dicts = parse_markdown(text or "")
+        message = await self.client.edit_message(
+            int(chat_id), int(msg_id), plain,
+            formatting_entities=_entity_dicts_to_tl(entity_dicts),
+            parse_mode=None,
+        )
+        if message is None:
+            obj = self._fallback_sent_obj(
+                plain, entity_dicts, 0, msg_id=int(msg_id))
+            return {"message": obj, "session": self._session()}
+        return {
+            "message": await self._serialize_sent(
+                message, plain, entity_dicts),
             "session": self._session(),
         }
 
@@ -1229,16 +1479,105 @@ class _Client:
                 int(chat_id), ids, revoke=bool(revoke))
         return {"ok": True, "session": self._session()}
 
-    async def _forward_messages(self, from_id, to_id, ids_csv):
+    async def _forward_messages(self, from_id, to_id, ids_csv,
+                                hide_sender=False, no_caption=False):
+        from_id = int(from_id)
+        to_id = int(to_id)
         ids = _parse_ids(ids_csv)
-        sent = await self.client.forward_messages(
-            int(to_id), ids, from_peer=int(from_id))
+        hide_sender = bool(hide_sender)
+        no_caption = bool(no_caption)
+        if not ids:
+            return {"messages": [], "session": self._session()}
+        # Telethon 1.36 forward_messages supports drop_author but
+        # NOT drop_media_captions (the TL ForwardMessagesRequest
+        # does). Inspect instead of assuming, so a newer Telethon
+        # takes the plain path automatically.
+        try:
+            params = inspect.signature(
+                self.client.forward_messages).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs = {}
+        if "drop_author" in params:
+            kwargs["drop_author"] = hide_sender
+        if "drop_media_captions" in params:
+            kwargs["drop_media_captions"] = no_caption
+        needs_drop_captions = no_caption \
+            and "drop_media_captions" not in params
+        needs_drop_author = hide_sender and "drop_author" not in params
+        if needs_drop_captions or needs_drop_author:
+            sent = await self._forward_raw_or_manual(
+                from_id, to_id, ids, hide_sender, no_caption)
+        else:
+            sent = await self.client.forward_messages(
+                to_id, ids, from_peer=from_id, **kwargs)
         if not isinstance(sent, (list, tuple)):
             sent = [sent]
         return {
-            "messages": await self._serialize(list(sent)),
+            "messages": await self._serialize(
+                [m for m in sent if m is not None]),
             "session": self._session(),
         }
+
+    async def _forward_raw_or_manual(self, from_id, to_id, ids,
+                                     hide_sender, no_caption):
+        """Forward flags the high-level API lacks. Preferred: the
+        raw TL ForwardMessagesRequest (drop_author +
+        drop_media_captions, server-side, no re-upload over the
+        relay). Only when that is unavailable (no TL loaded / no
+        input-peer resolution) fall back to manual re-send:
+        media re-sent with an empty caption, text re-sent with its
+        entities. Manual loses album grouping and forward metadata
+        (which hide_sender/no_caption want gone anyway) and may
+        re-upload; it is best-effort. A raw-request failure is NOT
+        retried manually: the forward may have landed server-side
+        and a manual retry would duplicate it."""
+        if _tl is not None and callable(self.client) \
+                and hasattr(self.client, "get_input_entity"):
+            functions = _tl["functions"]
+            from_peer = await self.client.get_input_entity(from_id)
+            to_peer = await self.client.get_input_entity(to_id)
+            request = functions.messages.ForwardMessagesRequest(
+                from_peer=from_peer,
+                id=list(ids),
+                to_peer=to_peer,
+                drop_author=True if hide_sender else None,
+                drop_media_captions=True if no_caption else None,
+                random_id=[random.getrandbits(63) for _ in ids],
+            )
+            result = await self.client(request)
+            getter = getattr(
+                self.client, "_get_response_message", None)
+            if getter is not None:
+                sent = getter(request, result, to_peer)
+                if sent is not None:
+                    return sent if isinstance(sent, list) else [sent]
+            # Fall through to update extraction.
+            updates = getattr(result, "updates", None) or []
+            return [u.message for u in updates
+                    if getattr(u, "message", None) is not None]
+        originals = await self.client.get_messages(
+            from_id, ids=list(ids))
+        if originals is None:
+            originals = []
+        elif not isinstance(originals, (list, tuple)):
+            originals = [originals]
+        sent = []
+        for message in originals:
+            if message is None:
+                continue
+            media = getattr(message, "media", None)
+            if media is not None and _media_obj(message) is not None:
+                sent.append(await self.client.send_file(
+                    to_id, media, caption="",
+                    formatting_entities=[], parse_mode=None))
+            else:
+                sent.append(await self.client.send_message(
+                    to_id, getattr(message, "message", "") or "",
+                    formatting_entities=list(
+                        getattr(message, "entities", None) or []),
+                    parse_mode=None))
+        return sent
 
     # -- media -----------------------------------------------------------
     async def _download_media(self, chat_id, msg_id, path):
@@ -1261,6 +1600,59 @@ class _Client:
             "session": self._session(),
         }
 
+    async def _download_music(self, ref, path):
+        """Download a profile-music document by its opaque ref
+        (see _encode_music_ref). Reconstructs the Document and
+        uses download_media; falls back to a raw
+        InputDocumentFileLocation + download_file."""
+        info = _decode_music_ref(ref)
+        types = _tl["types"]
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        attributes = []
+        if info.get("file_name"):
+            attributes.append(types.DocumentAttributeFilename(
+                info["file_name"]))
+        document = types.Document(
+            id=int(info["id"]),
+            access_hash=int(info["access_hash"]),
+            file_reference=base64.b64decode(
+                info.get("file_reference") or ""),
+            date=None,
+            mime_type=info.get("mime") or "audio/mpeg",
+            size=int(info.get("size") or 0),
+            dc_id=int(info.get("dc_id") or 0),
+            attributes=attributes,
+        )
+        saved = None
+        try:
+            saved = await self.client.download_media(
+                document, file=path)
+        except Exception:
+            saved = None
+        if not saved:
+            location = types.InputDocumentFileLocation(
+                id=document.id,
+                access_hash=document.access_hash,
+                file_reference=document.file_reference,
+                thumb_size="",
+            )
+            await self.client.download_file(
+                location, file=path,
+                dc_id=document.dc_id or None,
+                file_size=document.size or None)
+            saved = path
+        if not saved or not os.path.exists(saved):
+            raise ValueError("Download failed")
+        return {
+            "path": saved,
+            "size": os.path.getsize(saved),
+            "name": os.path.basename(saved),
+            "mime": document.mime_type,
+            "session": self._session(),
+        }
+
     async def _upload_file(self, chat_id, path, caption):
         plain, entity_dicts = parse_markdown(caption or "")
         message = await self.client.send_file(
@@ -1271,7 +1663,8 @@ class _Client:
             force_document=False,
         )
         return {
-            "message": await self._serialize_one(message),
+            "message": await self._serialize_sent(
+                message, plain, entity_dicts),
             "session": self._session(),
         }
 
@@ -1288,6 +1681,32 @@ class _Client:
             "size": os.path.getsize(saved),
             "session": self._session(),
         }
+
+    async def _saved_music_items(self, entity):
+        """Best-effort saved-music fetch via TL requests that only
+        exist on newer layers than Telethon 1.36 (none of these
+        names exist in 1.36, so this returns [] there)."""
+        if _tl is None:
+            return []
+        functions = _tl["functions"]
+        for namespace in ("users", "account", "messages"):
+            module = getattr(functions, namespace, None)
+            for name in ("GetSavedMusicRequest",
+                         "GetMusicRequest",
+                         "GetSavedMusicListRequest"):
+                request_cls = getattr(module, name, None) \
+                    if module is not None else None
+                if request_cls is None:
+                    continue
+                for args in ((entity,), (entity, 0, 0), ()):
+                    try:
+                        result = await self.client(request_cls(*args))
+                    except Exception:
+                        continue
+                    items = _music_items(result)
+                    if items:
+                        return items
+        return []
 
     # -- profile -----------------------------------------------------------
     async def _profile(self, chat_id):
@@ -1312,6 +1731,7 @@ class _Client:
             "has_avatar": photo is not None
             and not _cls(photo).endswith("Empty"),
             "music": "",
+            "music_items": [],
             "profile_videos": 0,
             "session": self._session(),
         }
@@ -1346,11 +1766,23 @@ class _Client:
                         result["birthday"] += ".{}".format(
                             int(birthday.year))
                 # saved_music exists only on newer TL layers than
-                # Telethon 1.36; getattr keeps this crash-free and
-                # it lights up if the bundled Telethon gains it.
+                # Telethon 1.36 (verified: UserFull has no such
+                # field and there is no GetSavedMusic request in
+                # 1.36 at all), so on this layer music_items stays
+                # [] and "music" stays "". Extraction below is
+                # wired so it lights up if Telethon gains the TL.
                 music = getattr(fu, "saved_music", None)
                 if music is not None:
                     result["music"] = _music_title(music)
+                    result["music_items"] = _music_items(music)
+                if not result["music_items"]:
+                    result["music_items"] = \
+                        await self._saved_music_items(entity)
+                if result["music_items"] and not result["music"]:
+                    first = result["music_items"][0]
+                    result["music"] = " - ".join(
+                        p for p in (first["performer"],
+                                    first["title"]) if p)
                 bot_info = getattr(fu, "bot_info", None)
                 result["bot_commands"] = _bot_commands(bot_info)
                 if getattr(fu, "profile_photo", None) is not None:
@@ -1533,6 +1965,84 @@ def _bot_commands(bot_info):
     } for c in commands]
 
 
+def _encode_music_ref(document, file_name=""):
+    """Opaque ref carrying everything download_music needs to
+    reconstruct the Document: id/access_hash/file_reference/dc."""
+    payload = {
+        "v": 1,
+        "id": int(getattr(document, "id", 0) or 0),
+        "access_hash": int(getattr(document, "access_hash", 0) or 0),
+        "dc_id": int(getattr(document, "dc_id", 0) or 0),
+        "mime": getattr(document, "mime_type", "") or "",
+        "size": int(getattr(document, "size", 0) or 0),
+        "file_name": file_name or "",
+        "file_reference": base64.b64encode(
+            bytes(getattr(document, "file_reference", b"") or b"")
+        ).decode("ascii"),
+    }
+    return base64.urlsafe_b64encode(
+        json.dumps(payload).encode("utf-8")).decode("ascii")
+
+
+def _decode_music_ref(ref):
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(
+            str(ref or "").encode("ascii")).decode("utf-8"))
+    except Exception:
+        raise ValueError("Invalid music ref")
+    if not isinstance(payload, dict) or not payload.get("id"):
+        raise ValueError("Invalid music ref")
+    return payload
+
+
+def _music_item(document):
+    if _cls(document) != "Document":
+        return None
+    title = performer = file_name = ""
+    duration = 0
+    for attr in getattr(document, "attributes", None) or []:
+        name = _cls(attr)
+        if name == "DocumentAttributeAudio":
+            title = getattr(attr, "title", "") or ""
+            performer = getattr(attr, "performer", "") or ""
+            duration = int(getattr(attr, "duration", 0) or 0)
+        elif name == "DocumentAttributeFilename":
+            file_name = getattr(attr, "file_name", "") or ""
+    return {
+        "title": title,
+        "performer": performer,
+        "duration": duration,
+        "size": int(getattr(document, "size", 0) or 0),
+        "file_name": file_name,
+        "ref": _encode_music_ref(document, file_name),
+    }
+
+
+def _music_items(value):
+    """Document | [Document] | result-with-documents -> items."""
+    if value is None:
+        return []
+    if _cls(value) == "Document":
+        item = _music_item(value)
+        return [item] if item else []
+    docs = None
+    if isinstance(value, (list, tuple)):
+        docs = value
+    else:
+        for attr in ("documents", "music", "items", "saved_music"):
+            docs = getattr(value, attr, None)
+            if docs:
+                break
+    items = []
+    for doc in docs or []:
+        # Entries may wrap the document (e.g. SavedMusic-like).
+        inner = getattr(doc, "document", None) or doc
+        item = _music_item(inner)
+        if item:
+            items.append(item)
+    return items
+
+
 def _music_title(music):
     if isinstance(music, str):
         return music
@@ -1652,6 +2162,20 @@ def send_message(chat_id, text, reply_to_id=0, quote_text=""):
         chat_id, text, reply_to_id, quote_text or "")))
 
 
+def edit_message(chat_id, msg_id, text):
+    return _wrap(lambda: _client._call(
+        _client._edit_message(chat_id, msg_id, text or "")))
+
+
+def mark_read(chat_id, max_id=0):
+    return _wrap(lambda: _client._call(
+        _client._mark_read(chat_id, int(max_id or 0))))
+
+
+def set_ghost_mode(enabled):
+    return _wrap(lambda: _client.set_ghost_mode(bool(enabled)))
+
+
 def react(chat_id, msg_id, emoji):
     return _wrap(lambda: _client._call(
         _client._react(chat_id, msg_id, emoji)))
@@ -1662,14 +2186,21 @@ def delete_messages(chat_id, ids_csv, revoke):
         _client._delete_messages(chat_id, ids_csv, revoke)))
 
 
-def forward_messages(from_id, to_id, ids_csv):
-    return _wrap(lambda: _client._call(
-        _client._forward_messages(from_id, to_id, ids_csv)))
+def forward_messages(from_id, to_id, ids_csv,
+                     hide_sender=False, no_caption=False):
+    return _wrap(lambda: _client._call(_client._forward_messages(
+        from_id, to_id, ids_csv,
+        bool(hide_sender), bool(no_caption))))
 
 
 def download_media(chat_id, msg_id, path):
     return _wrap(lambda: _client._call(
         _client._download_media(chat_id, msg_id, path)))
+
+
+def download_music(ref, path):
+    return _wrap(lambda: _client._call(
+        _client._download_music(ref, path)))
 
 
 def upload_file(chat_id, path, caption):

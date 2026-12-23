@@ -13,8 +13,8 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 40
-        versionName = "0.13.0"
+        versionCode = 41
+        versionName = "0.13.1"
         // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -80,6 +80,10 @@ dependencies {
     // BouncyCastle: per-user CA + on-the-fly leaf certificate generation.
     implementation("org.bouncycastle:bcprov-jdk18on:1.78.1")
     implementation("org.bouncycastle:bcpkix-jdk18on:1.78.1")
+    // Animated .tgs stickers (gzipped Lottie JSON). 6.6.2 is the
+    // release contemporaneous with compose-bom 2024.09.03 /
+    // Kotlin 2.0.20 / compileSdk 34; later 6.6.x raise compileSdk.
+    implementation("com.airbnb.android:lottie-compose:6.6.2")
 }
 
 chaquopy {

@@ -186,6 +186,9 @@ fun GNetRoot(vm: GNetViewModel) {
     val tgAuth by TelegramManager.auth.collectAsState()
     val tgOpenChatId by TelegramManager.openChatId.collectAsState()
     val tgProfileOpen by TelegramManager.profileOpen.collectAsState()
+    val tgViewer by TelegramManager.viewer.collectAsState()
+    val viewerOpen = tab == Tab.UTILITIES &&
+        utilityPage == UtilityPage.TELEGRAM && tgViewer != null
     val chatOpen = tab == Tab.UTILITIES &&
         utilityPage == UtilityPage.TELEGRAM &&
         tgAuth == TgAuth.READY && tgOpenChatId != null
@@ -193,7 +196,8 @@ fun GNetRoot(vm: GNetViewModel) {
         utilityPage == UtilityPage.TELEGRAM && tgProfileOpen
     // System back steps exactly one level up, never skips and
     // never exits from a sub-page:
-    // logs overlay -> close; Telegram profile -> chat/dialogs;
+    // logs overlay -> close; media viewer -> chat/profile;
+    // Telegram profile -> chat/dialogs;
     // Telegram chat -> dialogs; utility
     // sub-page -> utilities list; any other tab -> VPN home;
     // VPN home -> handler disabled, system exits.
@@ -201,11 +205,12 @@ fun GNetRoot(vm: GNetViewModel) {
     // utilities list; its own BackHandler, composed inside this
     // one, takes precedence while such a page is open.)
     BackHandler(
-        enabled = showLogs || profileOpen || chatOpen ||
-            tab != Tab.VPN,
+        enabled = showLogs || viewerOpen || profileOpen ||
+            chatOpen || tab != Tab.VPN,
     ) {
         when {
             showLogs -> showLogs = false
+            viewerOpen -> TelegramManager.closeViewer()
             profileOpen -> TelegramManager.closeProfile()
             chatOpen -> TelegramManager.closeChat()
             tab == Tab.UTILITIES &&

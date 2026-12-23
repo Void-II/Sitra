@@ -1,6 +1,10 @@
 package com.gnet.app.telegram
 
+import android.content.ContentValues
 import android.content.Context
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.security.keystore.KeyGenParameterSpec
@@ -96,6 +100,8 @@ data class TgMessage(
     val senderId: Long = 0,
     val senderName: String = "",
     val replyToId: Long = 0,
+    val replyToText: String = "",
+    val replyToSender: String = "",
     val forwardFrom: String = "",
     val views: Int = 0,
     val entities: List<TgEntity> = emptyList(),
@@ -104,6 +110,18 @@ data class TgMessage(
     val buttons: List<List<TgButton>> = emptyList(),
     val replyKeyboard: List<List<String>> = emptyList(),
     /** Downloaded media file in the local cache, if any. */
+    val localPath: String? = null,
+)
+
+data class TgMusicItem(
+    val title: String = "",
+    val performer: String = "",
+    val duration: Int = 0,
+    val size: Long = 0,
+    val fileName: String = "",
+    /** Opaque Python handle for download_music(ref, path). */
+    val ref: String = "",
+    /** Downloaded file in the local cache, if any. */
     val localPath: String? = null,
 )
 
@@ -122,6 +140,7 @@ data class TgProfile(
     val commonChats: Int = 0,
     val hasAvatar: Boolean = false,
     val music: String = "",
+    val musicItems: List<TgMusicItem> = emptyList(),
     val profileVideos: Int = 0,
     /** Downloaded avatar file in the local cache, if any. */
     val avatarPath: String? = null,
@@ -194,13 +213,16 @@ private fun JSONObject.toMessage(): TgMessage {
         senderId = optLong("sender_id"),
         senderName = optString("sender_name"),
         replyToId = optLong("reply_to_id"),
+        replyToText = optString("reply_to_text"),
+        replyToSender = optString("reply_to_sender"),
         forwardFrom = optString("forward_from"),
         views = optInt("views"),
         entities = optJSONArray("entities")?.let { arr ->
             List(arr.length()) { i ->
                 val e = arr.getJSONObject(i)
                 TgEntity(
-                    type = e.optString("type"),
+                    type = e.optString("type").lowercase()
+                        .removePrefix("messageentity"),
                     offset = e.optInt("offset"),
                     length = e.optInt("length"),
                     url = e.optString("url"),
@@ -211,8 +233,10 @@ private fun JSONObject.toMessage(): TgMessage {
         media = mediaObj?.let { m ->
             TgMedia(
                 kind = m.optString("kind", "file"),
-                name = m.optString("name"),
-                mime = m.optString("mime"),
+                name = m.optString("name")
+                    .ifBlank { m.optString("file_name") },
+                mime = m.optString("mime")
+                    .ifBlank { m.optString("mime_type") },
                 size = m.optLong("size"),
                 duration = m.optInt("duration"),
                 width = m.optInt("width"),
@@ -266,6 +290,8 @@ private fun TgMessage.toJson(): JSONObject = JSONObject().apply {
     put("sender_id", senderId)
     put("sender_name", senderName)
     put("reply_to_id", replyToId)
+    put("reply_to_text", replyToText)
+    put("reply_to_sender", replyToSender)
     put("forward_from", forwardFrom)
     put("views", views)
     put("entities", JSONArray().apply {
@@ -347,6 +373,19 @@ private fun JSONObject.toProfile(): TgProfile = TgProfile(
     commonChats = flexInt("common_chats"),
     hasAvatar = optBoolean("has_avatar"),
     music = flexString("music"),
+    musicItems = optJSONArray("music_items")?.let { arr ->
+        List(arr.length()) { i ->
+            val m = arr.getJSONObject(i)
+            TgMusicItem(
+                title = m.optString("title"),
+                performer = m.optString("performer"),
+                duration = m.optInt("duration"),
+                size = m.optLong("size"),
+                fileName = m.optString("file_name"),
+                ref = m.optString("ref"),
+            )
+        }
+    } ?: emptyList(),
     profileVideos = flexInt("profile_videos"),
 )
 
@@ -632,6 +671,68 @@ object TelegramManager {
     val openUrl: StateFlow<String?> = _openUrl
 
     fun clearNotice() { _notice.value = null }
+
+    /** Ghost mode: read marks are never sent while on, so unread
+     *  counts stay exactly as the server reports them. Persisted
+     *  in the telegram prefs; pushed to Python on start/toggle. */
+    private val _ghostMode = MutableStateFlow(false)
+    val ghostMode: StateFlow<Boolean> = _ghostMode
+    private var ghostLoaded = false
+
+    fun loadGhostMode(context: Context): Boolean {
+        if (!ghostLoaded) {
+            ghostLoaded = true
+            _ghostMode.value = context.getSharedPreferences(
+                "gnet_telegram", Context.MODE_PRIVATE,
+            ).getBoolean("ghost_mode", false)
+        }
+        return _ghostMode.value
+    }
+
+    fun setGhostMode(context: Context, enabled: Boolean) {
+        appContext = context.applicationContext
+        ghostLoaded = true
+        _ghostMode.value = enabled
+        context.getSharedPreferences(
+            "gnet_telegram", Context.MODE_PRIVATE,
+        ).edit().putBoolean("ghost_mode", enabled).apply()
+        pushGhostMode()
+        if (!enabled) {
+            // Turning ghost off while a chat is open reads it now.
+            _openChatId.value?.let { markRead(it) }
+        }
+        LogStore.log("telegram", "ghost mode $enabled")
+    }
+
+    private fun pushGhostMode() {
+        val mod = module ?: return
+        val enabled = _ghostMode.value
+        scope.launch {
+            runCatching { mod.callAttr("set_ghost_mode", enabled) }
+                .onFailure {
+                    LogStore.log(
+                        "telegram", "set_ghost_mode: ${it.message}",
+                    )
+                }
+        }
+    }
+
+    /** Full-screen media viewer (one back level above chat). */
+    data class Viewer(
+        val path: String,
+        val kind: String,
+        val mime: String = "",
+        val name: String = "",
+    )
+    private val _viewer = MutableStateFlow<Viewer?>(null)
+    val viewer: StateFlow<Viewer?> = _viewer
+    fun openViewer(viewer: Viewer) { _viewer.value = viewer }
+    fun closeViewer() { _viewer.value = null }
+
+    /** Profile-music downloads in flight, by ref. */
+    private val _musicDownloading =
+        MutableStateFlow<Set<String>>(emptySet())
+    val musicDownloading: StateFlow<Set<String>> = _musicDownloading
     fun clearOpenUrl() { _openUrl.value = null }
 
     // Polling desired state (screen visibility) vs last state sent
@@ -735,11 +836,26 @@ object TelegramManager {
         _messages.value.forEach { byId[it.id] = it }
         incoming.forEach { msg ->
             val old = byId[msg.id]
-            byId[msg.id] = if (msg.localPath == null &&
-                old?.localPath != null
-            ) {
-                msg.copy(localPath = old.localPath)
-            } else msg
+            var merged = msg
+            if (old != null) {
+                if (merged.localPath == null) {
+                    merged = merged.copy(localPath = old.localPath)
+                }
+                if (merged.replyToText.isBlank()) {
+                    merged = merged.copy(
+                        replyToText = old.replyToText,
+                        replyToSender = old.replyToSender,
+                    )
+                }
+                // A refresh/edit echo without entities must not
+                // strip formatting we already rendered.
+                if (merged.entities.isEmpty() &&
+                    merged.text == old.text
+                ) {
+                    merged = merged.copy(entities = old.entities)
+                }
+            }
+            byId[msg.id] = merged
         }
         _messages.value = byId.values.sortedBy { it.id }
     }
@@ -762,6 +878,7 @@ object TelegramManager {
         settings: GNetSettings,
     ) {
         appContext = context.applicationContext
+        loadGhostMode(context)
         val fingerprint =
             "$apiId|${apiHash.hashCode()}|" +
                 settings.selectedOutboundId + "|" +
@@ -776,11 +893,7 @@ object TelegramManager {
         // the client is READY.
         if (_chats.value.isEmpty()) loadCachedDialogs(context)
         _auth.value = TgAuth.STARTING
-        _status.value = if (settings.useGnetFor("telegram")) {
-            "Starting Telegram over relay..."
-        } else {
-            "Starting Telegram directly..."
-        }
+        _status.value = "Starting Telegram..."
         _error.value = null
         scope.launch {
             runCatching {
@@ -792,6 +905,9 @@ object TelegramManager {
                         useGnet = settings.useGnetFor("telegram"),
                     ),
                 )
+                runCatching {
+                    mod.callAttr("set_ghost_mode", _ghostMode.value)
+                }
                 val session = TelegramCredentials.loadSession(context)
                 val result = JSONObject(
                     mod.callAttr(
@@ -994,22 +1110,216 @@ object TelegramManager {
         }
     }
 
-    /** Utilities stop button: stop the Python client, polling
-     *  off, back to IDLE. Cached dialogs/messages stay on disk. */
+    /** Utilities stop button: stop the Python client + polling
+     *  until the utility is opened again (TelegramScreen then
+     *  auto-starts). Account, session, cached dialogs/messages
+     *  and the open chat are all kept: Stop is not log-out and
+     *  never removes the account. */
     fun stopClient() {
         desiredPolling = false
         scope.launch {
             runCatching { module?.callAttr("stop") }
             sentPolling = null
             startedWith = ""
-            _openChatId.value = null
-            _profileOpen.value = false
-            _profile.value = null
-            profileChatId = null
+            _viewer.value = null
             _auth.value = TgAuth.IDLE
             _status.value = "Stopped"
             _error.value = null
-            LogStore.log("telegram", "client stopped")
+            LogStore.log(
+                "telegram",
+                "client stopped (account/session kept)",
+            )
+        }
+    }
+
+    /** Mark a chat read on the server and clear its unread
+     *  badge. No-op in ghost mode. */
+    fun markRead(chatId: Long) {
+        if (_ghostMode.value) return
+        if (_chats.value.any { it.id == chatId && it.unread > 0 }) {
+            _chats.value = _chats.value.map {
+                if (it.id == chatId) it.copy(unread = 0) else it
+            }
+            saveDialogsCache()
+        }
+        val mod = module ?: return
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr("mark_read", chatId, 0L).toString(),
+                )
+                resultError(result)?.let {
+                    throw IllegalStateException(it)
+                }
+                saveSession(context, result)
+            }.onFailure {
+                LogStore.log("telegram", "mark_read: ${it.message}")
+            }
+        }
+    }
+
+    fun editMessage(messageId: Long, text: String) {
+        val chatId = _openChatId.value ?: return
+        if (text.isBlank()) return
+        val mod = module ?: return
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr(
+                        "edit_message", chatId, messageId,
+                        text.trim(),
+                    ).toString(),
+                )
+                resultError(result)?.let {
+                    throw IllegalStateException(it)
+                }
+                saveSession(context, result)
+                // Contract: returns the edited message JSON,
+                // either wrapped in "message" or bare.
+                val updated = result.optJSONObject("message")
+                    ?: result.takeIf { it.has("text") }
+                if (updated != null) {
+                    mergeMessages(listOf(updated.toMessage()))
+                } else {
+                    _messages.value = _messages.value.map {
+                        if (it.id == messageId) {
+                            it.copy(text = text.trim())
+                        } else it
+                    }
+                }
+                saveMessagesCache(chatId)
+            }.onFailure { fail(it, keepAuth = true) }
+        }
+    }
+
+    /** Copy a cached file into Downloads/g-net (all file types).
+     *  API 29+ via MediaStore RELATIVE_PATH Download/g-net;
+     *  older APIs write the public Downloads folder directly
+     *  (needs the legacy storage permission, so it can fail
+     *  there and reports so instead of pretending). */
+    fun saveToDownloads(path: String, name: String, mime: String) {
+        val context = appContext ?: return
+        scope.launch {
+            runCatching {
+                val source = File(path)
+                require(source.isFile) { "File not downloaded yet" }
+                val displayName = name.substringAfterLast('/')
+                    .ifBlank { source.name }
+                if (Build.VERSION.SDK_INT >= 29) {
+                    val values = ContentValues().apply {
+                        put(
+                            MediaStore.Downloads.DISPLAY_NAME,
+                            displayName,
+                        )
+                        put(
+                            MediaStore.Downloads.MIME_TYPE,
+                            mime.ifBlank {
+                                "application/octet-stream"
+                            },
+                        )
+                        put(
+                            MediaStore.Downloads.RELATIVE_PATH,
+                            Environment.DIRECTORY_DOWNLOADS +
+                                "/g-net",
+                        )
+                        put(MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = context.contentResolver
+                    val uri = resolver.insert(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        values,
+                    ) ?: throw IllegalStateException(
+                        "MediaStore insert failed",
+                    )
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            source.inputStream().use {
+                                it.copyTo(out)
+                            }
+                        } ?: throw IllegalStateException(
+                            "Cannot open Downloads entry",
+                        )
+                        values.clear()
+                        values.put(
+                            MediaStore.Downloads.IS_PENDING, 0,
+                        )
+                        resolver.update(uri, values, null, null)
+                    } catch (e: Exception) {
+                        resolver.delete(uri, null, null)
+                        throw e
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = File(
+                        Environment
+                            .getExternalStoragePublicDirectory(
+                                Environment.DIRECTORY_DOWNLOADS,
+                            ),
+                        "g-net",
+                    ).apply { mkdirs() }
+                    source.copyTo(
+                        File(dir, displayName), overwrite = true,
+                    )
+                }
+                _notice.value = "Saved to Downloads/g-net"
+                LogStore.log(
+                    "telegram", "saved $displayName to Downloads",
+                )
+            }.onFailure {
+                _notice.value = "Save failed: ${it.message}"
+                LogStore.log(
+                    "telegram", "save to downloads: ${it.message}",
+                )
+            }
+        }
+    }
+
+    /** Download one profile-music item into the cache. */
+    fun downloadMusic(item: TgMusicItem) {
+        val mod = module ?: return
+        val context = appContext ?: return
+        if (item.ref in _musicDownloading.value) return
+        _musicDownloading.value = _musicDownloading.value + item.ref
+        scope.launch {
+            runCatching {
+                val rawName = item.fileName
+                    .substringAfterLast('/')
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                    .ifBlank {
+                        (item.title.ifBlank { "music" })
+                            .replace(Regex("[^A-Za-z0-9._-]"), "_") +
+                            ".mp3"
+                    }
+                val target = File(
+                    mediaDir(context),
+                    "music_${item.ref.hashCode()}_$rawName",
+                )
+                val result = JSONObject(
+                    mod.callAttr(
+                        "download_music", item.ref,
+                        target.absolutePath,
+                    ).toString(),
+                )
+                resultError(result)?.let {
+                    throw IllegalStateException(it)
+                }
+                saveSession(context, result)
+                val path = result.optString("path")
+                    .ifBlank { target.absolutePath }
+                _profile.value = _profile.value?.let { profile ->
+                    profile.copy(
+                        musicItems = profile.musicItems.map {
+                            if (it.ref == item.ref) {
+                                it.copy(localPath = path)
+                            } else it
+                        },
+                    )
+                }
+            }.onFailure { fail(it, keepAuth = true) }
+            _musicDownloading.value =
+                _musicDownloading.value - item.ref
         }
     }
 
@@ -1088,13 +1398,9 @@ object TelegramManager {
             loadCachedMessages(context, chatId)
         } else emptyList()
         _hasMore.value = true
-        // Opening a chat clears its unread badge locally.
-        if (_chats.value.any { it.id == chatId && it.unread > 0 }) {
-            _chats.value = _chats.value.map {
-                if (it.id == chatId) it.copy(unread = 0) else it
-            }
-            saveDialogsCache()
-        }
+        // Ghost off: opening reads the chat (server mark + badge
+        // cleared). Ghost on: unread stays as the server has it.
+        if (!_ghostMode.value) markRead(chatId)
         fetchHistory(chatId, offsetId = 0L, older = false)
     }
 
@@ -1259,6 +1565,8 @@ object TelegramManager {
         fromChatId: Long,
         toChatId: Long,
         ids: List<Long>,
+        hideSender: Boolean = false,
+        noCaption: Boolean = false,
     ) {
         if (ids.isEmpty()) return
         val mod = module ?: return
@@ -1268,7 +1576,8 @@ object TelegramManager {
                 val result = JSONObject(
                     mod.callAttr(
                         "forward_messages", fromChatId, toChatId,
-                        ids.joinToString(","),
+                        ids.joinToString(","), hideSender,
+                        noCaption,
                     ).toString(),
                 )
                 resultError(result)?.let { throw IllegalStateException(it) }
@@ -1292,10 +1601,20 @@ object TelegramManager {
                 val rawName = media?.name.orEmpty()
                     .substringAfterLast('/')
                     .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                val mime = media?.mime.orEmpty()
                 val ext = when {
                     rawName.contains('.') -> ""
-                    media?.kind == "photo" ||
-                        media?.kind == "sticker" -> ".jpg"
+                    media?.kind == "sticker_tgs" ||
+                        mime == "application/x-tgsticker" -> ".tgs"
+                    mime == "image/gif" -> ".gif"
+                    mime == "image/webp" -> ".webp"
+                    mime == "image/png" -> ".png"
+                    mime.startsWith("image/") -> ".jpg"
+                    mime == "audio/ogg" -> ".ogg"
+                    mime.startsWith("audio/") -> ".mp3"
+                    mime.startsWith("video/") -> ".mp4"
+                    media?.kind == "photo" -> ".jpg"
+                    media?.kind == "sticker" -> ".webp"
                     media?.kind == "voice" -> ".ogg"
                     media?.kind == "audio" -> ".mp3"
                     media?.kind == "gif" ||
@@ -1585,6 +1904,11 @@ object TelegramManager {
                     if (isOpen) {
                         mergeMessages(listOf(message))
                         saveMessagesCache(chatId)
+                        if (!message.outgoing &&
+                            !_ghostMode.value
+                        ) {
+                            markRead(chatId)
+                        }
                     }
                     // Update the dialog row locally: preview,
                     // unread, move to top.
@@ -1593,8 +1917,12 @@ object TelegramManager {
                     if (existing != null) {
                         val updated = existing.copy(
                             lastMessage = previewOf(message),
-                            unread = if (!isOpen &&
-                                !message.outgoing
+                            // Increment unless the chat is open
+                            // and being read (ghost off). In
+                            // ghost mode even the open chat's
+                            // unread keeps counting.
+                            unread = if (!message.outgoing &&
+                                (!isOpen || _ghostMode.value)
                             ) {
                                 existing.unread + 1
                             } else existing.unread,
@@ -1619,7 +1947,8 @@ object TelegramManager {
                 "video", "video_message" -> "Video"
                 "voice" -> "Voice message"
                 "audio" -> "Audio"
-                "sticker", "video_sticker" -> "Sticker"
+                "sticker", "video_sticker", "sticker_tgs" ->
+                    "Sticker"
                 "gif" -> "GIF"
                 null -> ""
                 else -> "File"
@@ -1660,7 +1989,8 @@ object TelegramManager {
         when (result.optString("auth")) {
             "ready" -> {
                 _auth.value = TgAuth.READY
-                _status.value = "Connected over relay"
+                _status.value = ""
+                pushGhostMode()
             }
             "wait_phone" -> {
                 _auth.value = TgAuth.WAIT_PHONE
