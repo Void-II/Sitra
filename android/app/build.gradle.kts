@@ -13,8 +13,8 @@ android {
         applicationId = "com.gnet.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 44
-        versionName = "0.13.4"
+        versionCode = 45
+        versionName = "0.14.0"
         // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }

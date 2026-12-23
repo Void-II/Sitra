@@ -52,6 +52,10 @@ object UtilityAccounts {
         val activeCfId: String = "",
         val tgAccounts: List<TgAccount> = emptyList(),
         val activeTgId: String = "",
+        /** Groq API keys for the AI utility (encrypted with the rest). */
+        val groqKeys: List<String> = emptyList(),
+        /** Pinned Groq key index, -1 = auto rotate/failover. */
+        val groqPinned: Int = -1,
     ) {
         val activeCf: CfAccount?
             get() = cfAccounts.firstOrNull { it.id == activeCfId }
@@ -95,6 +99,11 @@ object UtilityAccounts {
                     }
                 } ?: emptyList(),
                 activeTgId = o.optString("activeTg"),
+                groqKeys = o.optJSONArray("groq")?.let { arr ->
+                    List(arr.length()) { arr.optString(it) }
+                        .filter { it.isNotBlank() }
+                } ?: emptyList(),
+                groqPinned = o.optInt("groqPinned", -1),
             )
         }.getOrDefault(State())
     }
@@ -103,6 +112,8 @@ object UtilityAccounts {
         val o = JSONObject().apply {
             put("activeCf", state.activeCfId)
             put("activeTg", state.activeTgId)
+            put("groqPinned", state.groqPinned)
+            put("groq", JSONArray(state.groqKeys))
             put("cf", JSONArray().apply {
                 state.cfAccounts.forEach { a ->
                     put(JSONObject().apply {
