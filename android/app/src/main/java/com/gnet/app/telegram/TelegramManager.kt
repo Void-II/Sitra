@@ -21,7 +21,9 @@ import com.gnet.app.data.TgAccount
 import com.gnet.app.data.UtilityAccounts
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -144,6 +146,25 @@ data class TgProfile(
     val profileVideos: Int = 0,
     /** Downloaded avatar file in the local cache, if any. */
     val avatarPath: String? = null,
+)
+
+/** Own account identity, persisted in the per-account cache
+ *  meta (meta.json) and restored before connecting, so the UI
+ *  can render account name/username instantly on reopen.
+ *  Refreshed from Python's "me" on every ready auth result. */
+data class TgMe(
+    val id: Long = 0,
+    val name: String = "",
+    val username: String = "",
+)
+
+/** Live download progress for one message-media or profile-music
+ *  download. [speedBps] is the average since the download
+ *  started (bytes/sec), as reported by Python's .progress file. */
+data class TgDownloadProgress(
+    val bytes: Long = 0,
+    val total: Long = 0,
+    val speedBps: Long = 0,
 )
 
 // ── JSON (Python contract shape; also the on-disk cache shape,
@@ -672,6 +693,40 @@ object TelegramManager {
 
     fun clearNotice() { _notice.value = null }
 
+    /** Epoch ms of the last successful dialogs or history fetch
+     *  for the active account (0 = never). Persisted per-account
+     *  in cache meta.json; loaded on start/account switch before
+     *  connecting, so "updated x ago" is right on reopen. */
+    private val _lastFetchAt = MutableStateFlow(0L)
+    val lastFetchAt: StateFlow<Long> = _lastFetchAt
+
+    /** Own account identity (see [TgMe]); null until known. */
+    private val _me = MutableStateFlow<TgMe?>(null)
+    val me: StateFlow<TgMe?> = _me
+
+    /** In-flight download progress keyed by message id for
+     *  message media. Profile music has no message id: its key
+     *  is [musicProgressKey] (a stable negative hash of the
+     *  music ref), so both share this one map and UI code can
+     *  look music up as downloadProgress[musicProgressKey(ref)].
+     *  Entries are seeded at download start (0/total) and removed
+     *  when the download finishes or fails. */
+    private val _downloadProgress =
+        MutableStateFlow<Map<Long, TgDownloadProgress>>(emptyMap())
+    val downloadProgress:
+        StateFlow<Map<Long, TgDownloadProgress>> = _downloadProgress
+
+    /** Stable negative [downloadProgress] key for a music ref. */
+    fun musicProgressKey(ref: String): Long {
+        val h = ref.hashCode().toLong()
+        return -(if (h < 0) -h else h) - 1L
+    }
+
+    /** UI media-player stop hook: set by the screen while a
+     *  player exists; invoked synchronously by [stopClient] so
+     *  playback stops with the utility Stop button. */
+    var onStopPlayback: (() -> Unit)? = null
+
     /** Ghost mode: read marks are never sent while on, so unread
      *  counts stay exactly as the server reports them. Persisted
      *  in the telegram prefs; pushed to Python on start/toggle. */
@@ -772,6 +827,115 @@ object TelegramManager {
     private fun mediaDir(context: Context): File =
         File(cacheDir(context), "media").apply { mkdirs() }
 
+    // Per-account cache meta (meta.json beside dialogs.json):
+    // last successful fetch time + own account identity. Loaded
+    // synchronously on start/account switch, before connecting,
+    // so reopening renders account + freshness instantly from
+    // cache while the refresh runs in the background.
+    private fun loadMeta(context: Context) {
+        runCatching {
+            val file = File(cacheDir(context), "meta.json")
+            if (!file.isFile) {
+                _lastFetchAt.value = 0L
+                _me.value = null
+                return
+            }
+            val obj = JSONObject(file.readText())
+            _lastFetchAt.value = obj.optLong("last_fetch_at")
+            val meId = obj.optLong("me_id")
+            val meName = obj.optString("me_name")
+            val meUsername = obj.optString("me_username")
+            _me.value = if (meId != 0L || meName.isNotBlank() ||
+                meUsername.isNotBlank()
+            ) {
+                TgMe(meId, meName, meUsername)
+            } else null
+        }.onFailure {
+            LogStore.log("telegram", "meta cache read: ${it.message}")
+        }
+    }
+
+    private fun saveMeta(context: Context) {
+        runCatching {
+            val obj = JSONObject()
+                .put("last_fetch_at", _lastFetchAt.value)
+                .put("me_id", _me.value?.id ?: 0L)
+                .put("me_name", _me.value?.name ?: "")
+                .put("me_username", _me.value?.username ?: "")
+            File(cacheDir(context), "meta.json")
+                .writeText(obj.toString())
+        }.onFailure {
+            LogStore.log("telegram", "meta cache write: ${it.message}")
+        }
+    }
+
+    /** Record a successful dialogs/history fetch (persisted). */
+    private fun markFetched(context: Context) {
+        _lastFetchAt.value = System.currentTimeMillis()
+        saveMeta(context)
+    }
+
+    /** Apply Python's "me" {id,name,username} (persisted). */
+    private fun applyMe(context: Context, result: JSONObject) {
+        val obj = result.optJSONObject("me") ?: return
+        val me = TgMe(
+            id = obj.optLong("id"),
+            name = obj.optString("name"),
+            username = obj.optString("username"),
+        )
+        if (me.id == 0L && me.name.isBlank() &&
+            me.username.isBlank()
+        ) return
+        _me.value = me
+        saveMeta(context)
+    }
+
+    // ── Download progress polling ────────────────────────────────
+    // Python writes <target>.progress JSON {bytes,total,
+    // speed_bps} ~every 500ms and deletes it on finish; poll it
+    // at 300ms while the (blocking Chaquopy) download call runs
+    // on another IO thread.
+
+    private fun setProgress(key: Long, progress: TgDownloadProgress) {
+        synchronized(this) {
+            _downloadProgress.value =
+                _downloadProgress.value + (key to progress)
+        }
+    }
+
+    private fun removeProgress(key: Long) {
+        synchronized(this) {
+            _downloadProgress.value = _downloadProgress.value - key
+        }
+    }
+
+    private fun pollDownloadProgress(key: Long, target: File): Job =
+        scope.launch {
+            val progressFile = File(target.absolutePath + ".progress")
+            while (true) {
+                runCatching {
+                    if (progressFile.isFile) {
+                        val obj = JSONObject(progressFile.readText())
+                        val progress = TgDownloadProgress(
+                            bytes = obj.optLong("bytes"),
+                            total = obj.optLong("total"),
+                            speedBps = obj.optLong("speed_bps"),
+                        )
+                        // Only update a live entry: a racing poll
+                        // after finish must not resurrect it.
+                        synchronized(this@TelegramManager) {
+                            if (key in _downloadProgress.value) {
+                                _downloadProgress.value =
+                                    _downloadProgress.value +
+                                        (key to progress)
+                            }
+                        }
+                    }
+                }
+                delay(300)
+            }
+        }
+
     private fun loadCachedDialogs(context: Context) {
         runCatching {
             val file = File(cacheDir(context), "dialogs.json")
@@ -869,6 +1033,7 @@ object TelegramManager {
         profileChatId = null
         _botCommands.value = emptyList()
         _hasMore.value = false
+        _downloadProgress.value = emptyMap()
     }
 
     fun start(
@@ -885,13 +1050,16 @@ object TelegramManager {
                 settings.scriptIds.joinToString(",") + "|" +
                 settings.useGnetFor("telegram") + "|" +
                 TelegramCredentials.activeAccountId(context)
+        // Instant render from cache, before any connect: meta
+        // (lastFetchAt + me) and dialogs load synchronously;
+        // the refresh below runs in the background and never
+        // blocks reopening on a fetch.
+        loadMeta(context)
+        if (_chats.value.isEmpty()) loadCachedDialogs(context)
         if (module != null && fingerprint == startedWith &&
             _auth.value != TgAuth.IDLE && _auth.value != TgAuth.ERROR
         ) return
         startedWith = fingerprint
-        // Instant dialogs from cache; refreshed in background once
-        // the client is READY.
-        if (_chats.value.isEmpty()) loadCachedDialogs(context)
         _auth.value = TgAuth.STARTING
         _status.value = "Starting Telegram..."
         _error.value = null
@@ -1029,6 +1197,10 @@ object TelegramManager {
             val account = state.activeTg ?: return@launch
             startedWith = ""
             clearChatState()
+            // New account's meta + dialogs instantly; start()
+            // reconnects and refreshes in the background.
+            loadMeta(context)
+            loadCachedDialogs(context)
             _auth.value = TgAuth.IDLE
             val apiId = account.apiId.toIntOrNull()
                 ?: TelegramCredentials.load(context).apiId
@@ -1081,6 +1253,8 @@ object TelegramManager {
             }
             startedWith = ""
             clearChatState()
+            _lastFetchAt.value = 0L
+            _me.value = null
             _auth.value = TgAuth.IDLE
             _status.value = "Account removed"
         }
@@ -1116,6 +1290,14 @@ object TelegramManager {
      *  and the open chat are all kept: Stop is not log-out and
      *  never removes the account. */
     fun stopClient() {
+        // Stop UI playback immediately, before the async client
+        // teardown below.
+        runCatching { onStopPlayback?.invoke() }
+            .onFailure {
+                LogStore.log(
+                    "telegram", "onStopPlayback: ${it.message}",
+                )
+            }
         desiredPolling = false
         scope.launch {
             runCatching { module?.callAttr("stop") }
@@ -1276,50 +1458,62 @@ object TelegramManager {
         }
     }
 
-    /** Download one profile-music item into the cache. */
+    /** Download one profile-music item into the cache.
+     *  Progress: [downloadProgress] at [musicProgressKey]. */
     fun downloadMusic(item: TgMusicItem) {
         val mod = module ?: return
         val context = appContext ?: return
         if (item.ref in _musicDownloading.value) return
         _musicDownloading.value = _musicDownloading.value + item.ref
+        val rawName = item.fileName
+            .substringAfterLast('/')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+            .ifBlank {
+                (item.title.ifBlank { "music" })
+                    .replace(Regex("[^A-Za-z0-9._-]"), "_") +
+                    ".mp3"
+            }
+        val target = File(
+            mediaDir(context),
+            "music_${item.ref.hashCode()}_$rawName",
+        )
+        val progressKey = musicProgressKey(item.ref)
+        setProgress(
+            progressKey,
+            TgDownloadProgress(bytes = 0, total = item.size),
+        )
+        val poller = pollDownloadProgress(progressKey, target)
         scope.launch {
-            runCatching {
-                val rawName = item.fileName
-                    .substringAfterLast('/')
-                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
-                    .ifBlank {
-                        (item.title.ifBlank { "music" })
-                            .replace(Regex("[^A-Za-z0-9._-]"), "_") +
-                            ".mp3"
-                    }
-                val target = File(
-                    mediaDir(context),
-                    "music_${item.ref.hashCode()}_$rawName",
-                )
-                val result = JSONObject(
-                    mod.callAttr(
-                        "download_music", item.ref,
-                        target.absolutePath,
-                    ).toString(),
-                )
-                resultError(result)?.let {
-                    throw IllegalStateException(it)
-                }
-                saveSession(context, result)
-                val path = result.optString("path")
-                    .ifBlank { target.absolutePath }
-                _profile.value = _profile.value?.let { profile ->
-                    profile.copy(
-                        musicItems = profile.musicItems.map {
-                            if (it.ref == item.ref) {
-                                it.copy(localPath = path)
-                            } else it
-                        },
+            try {
+                runCatching {
+                    val result = JSONObject(
+                        mod.callAttr(
+                            "download_music", item.ref,
+                            target.absolutePath,
+                        ).toString(),
                     )
-                }
-            }.onFailure { fail(it, keepAuth = true) }
-            _musicDownloading.value =
-                _musicDownloading.value - item.ref
+                    resultError(result)?.let {
+                        throw IllegalStateException(it)
+                    }
+                    saveSession(context, result)
+                    val path = result.optString("path")
+                        .ifBlank { target.absolutePath }
+                    _profile.value = _profile.value?.let { profile ->
+                        profile.copy(
+                            musicItems = profile.musicItems.map {
+                                if (it.ref == item.ref) {
+                                    it.copy(localPath = path)
+                                } else it
+                            },
+                        )
+                    }
+                }.onFailure { fail(it, keepAuth = true) }
+            } finally {
+                poller.cancel()
+                removeProgress(progressKey)
+                _musicDownloading.value =
+                    _musicDownloading.value - item.ref
+            }
         }
     }
 
@@ -1355,7 +1549,11 @@ object TelegramManager {
         scope.launch {
             runCatching { module?.callAttr("stop") }
             sentPolling = null
-            context?.let { TelegramCredentials.clearSession(it) }
+            context?.let {
+                TelegramCredentials.clearSession(it)
+                _me.value = null
+                saveMeta(it)
+            }
             startedWith = ""
             clearChatState()
             _auth.value = TgAuth.IDLE
@@ -1383,6 +1581,7 @@ object TelegramManager {
                     }
                 }
                 saveDialogsCache()
+                markFetched(context)
             }.onFailure { fail(it, keepAuth = true) }
             _loadingChats.value = false
         }
@@ -1441,6 +1640,7 @@ object TelegramManager {
                 )
                 resultError(result)?.let { throw IllegalStateException(it) }
                 saveSession(context, result)
+                markFetched(context)
                 if (chatId != _openChatId.value) return@runCatching
                 val arr = result.optJSONArray("messages")
                 val fetched = buildList {
@@ -1588,69 +1788,83 @@ object TelegramManager {
     }
 
     /** Download a message's media into the cache; marks
-     *  [TgMessage.localPath] and persists it. */
+     *  [TgMessage.localPath] and persists it. Progress:
+     *  [downloadProgress] keyed by message id. */
     fun downloadMedia(message: TgMessage) {
         val chatId = _openChatId.value ?: return
         val mod = module ?: return
         val context = appContext ?: return
         if (message.id in _downloading.value) return
         _downloading.value = _downloading.value + message.id
+        val media = message.media
+        val rawName = media?.name.orEmpty()
+            .substringAfterLast('/')
+            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        val mime = media?.mime.orEmpty()
+        val ext = when {
+            rawName.contains('.') -> ""
+            media?.kind == "sticker_tgs" ||
+                mime == "application/x-tgsticker" -> ".tgs"
+            mime == "image/gif" -> ".gif"
+            mime == "image/webp" -> ".webp"
+            mime == "image/png" -> ".png"
+            mime.startsWith("image/") -> ".jpg"
+            mime == "audio/ogg" -> ".ogg"
+            mime.startsWith("audio/") -> ".mp3"
+            mime.startsWith("video/") -> ".mp4"
+            media?.kind == "photo" -> ".jpg"
+            media?.kind == "sticker" -> ".webp"
+            media?.kind == "voice" -> ".ogg"
+            media?.kind == "audio" -> ".mp3"
+            media?.kind == "gif" ||
+                media?.kind?.contains("video") == true ->
+                ".mp4"
+            else -> ".bin"
+        }
+        val fileName = "msg_${chatId}_${message.id}_" +
+            rawName.ifBlank { media?.kind ?: "file" } + ext
+        val target = File(mediaDir(context), fileName)
+        setProgress(
+            message.id,
+            TgDownloadProgress(bytes = 0, total = media?.size ?: 0),
+        )
+        val poller = pollDownloadProgress(message.id, target)
         scope.launch {
-            runCatching {
-                val media = message.media
-                val rawName = media?.name.orEmpty()
-                    .substringAfterLast('/')
-                    .replace(Regex("[^A-Za-z0-9._-]"), "_")
-                val mime = media?.mime.orEmpty()
-                val ext = when {
-                    rawName.contains('.') -> ""
-                    media?.kind == "sticker_tgs" ||
-                        mime == "application/x-tgsticker" -> ".tgs"
-                    mime == "image/gif" -> ".gif"
-                    mime == "image/webp" -> ".webp"
-                    mime == "image/png" -> ".png"
-                    mime.startsWith("image/") -> ".jpg"
-                    mime == "audio/ogg" -> ".ogg"
-                    mime.startsWith("audio/") -> ".mp3"
-                    mime.startsWith("video/") -> ".mp4"
-                    media?.kind == "photo" -> ".jpg"
-                    media?.kind == "sticker" -> ".webp"
-                    media?.kind == "voice" -> ".ogg"
-                    media?.kind == "audio" -> ".mp3"
-                    media?.kind == "gif" ||
-                        media?.kind?.contains("video") == true ->
-                        ".mp4"
-                    else -> ".bin"
-                }
-                val fileName = "msg_${chatId}_${message.id}_" +
-                    rawName.ifBlank { media?.kind ?: "file" } + ext
-                val target = File(mediaDir(context), fileName)
-                val result = JSONObject(
-                    mod.callAttr(
-                        "download_media", chatId, message.id,
-                        target.absolutePath,
-                    ).toString(),
-                )
-                resultError(result)?.let { throw IllegalStateException(it) }
-                saveSession(context, result)
-                val path = result.optString("path")
-                    .ifBlank { target.absolutePath }
-                _messages.value = _messages.value.map { msg ->
-                    if (msg.id != message.id) msg else msg.copy(
-                        localPath = path,
-                        media = msg.media?.copy(
-                            name = result.optString("name")
-                                .ifBlank { msg.media.name },
-                            mime = result.optString("mime")
-                                .ifBlank { msg.media.mime },
-                            size = result.optLong("size")
-                                .takeIf { it > 0 } ?: msg.media.size,
-                        ),
+            try {
+                runCatching {
+                    val result = JSONObject(
+                        mod.callAttr(
+                            "download_media", chatId, message.id,
+                            target.absolutePath,
+                        ).toString(),
                     )
-                }
-                saveMessagesCache(chatId)
-            }.onFailure { fail(it, keepAuth = true) }
-            _downloading.value = _downloading.value - message.id
+                    resultError(result)?.let {
+                        throw IllegalStateException(it)
+                    }
+                    saveSession(context, result)
+                    val path = result.optString("path")
+                        .ifBlank { target.absolutePath }
+                    _messages.value = _messages.value.map { msg ->
+                        if (msg.id != message.id) msg else msg.copy(
+                            localPath = path,
+                            media = msg.media?.copy(
+                                name = result.optString("name")
+                                    .ifBlank { msg.media.name },
+                                mime = result.optString("mime")
+                                    .ifBlank { msg.media.mime },
+                                size = result.optLong("size")
+                                    .takeIf { it > 0 }
+                                    ?: msg.media.size,
+                            ),
+                        )
+                    }
+                    saveMessagesCache(chatId)
+                }.onFailure { fail(it, keepAuth = true) }
+            } finally {
+                poller.cancel()
+                removeProgress(message.id)
+                _downloading.value = _downloading.value - message.id
+            }
         }
     }
 
@@ -1986,6 +2200,7 @@ object TelegramManager {
             return
         }
         _error.value = null
+        applyMe(context, result)
         when (result.optString("auth")) {
             "ready" -> {
                 _auth.value = TgAuth.READY
@@ -1993,6 +2208,12 @@ object TelegramManager {
                 pushGhostMode()
             }
             "wait_phone" -> {
+                // Logged out / no session: cached identity is
+                // stale for this account slot.
+                if (_me.value != null) {
+                    _me.value = null
+                    saveMeta(context)
+                }
                 _auth.value = TgAuth.WAIT_PHONE
                 _status.value = "Waiting for phone number"
             }

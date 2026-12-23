@@ -52,6 +52,9 @@ forward_messages(hide_sender, no_caption), edit_message, profile
 "music_items" + download_music(ref, path). Telethon 1.46 (TL layer
 233) provides users.GetSavedMusicRequest and UserFull.saved_music,
 so profile music is fetched for real (see _saved_music_items).
+v0.13.3: fast download (512KB parts x4 per relay POST, progress
+file path+".progress", sequential fallback; see _ProgressWriter
+notes) and "me" {id,name,username} on ready auth results.
 Entity offsets/lengths are UTF-16 code units, which is what
 Telegram (and Telethon) use natively; they pass through unchanged
 and the markdown parser below computes offsets in UTF-16 units.
@@ -1031,6 +1034,235 @@ def _chat_id_of(message):
     return _marked_peer_id(getattr(message, "peer_id", None))
 
 
+# ----------------------------------------------------------------------
+# Fast download (v0.13.3).
+#
+# Bottleneck analysis: every MTProto packet is one relay POST
+# (Apps Script + Worker, ~2-3s). Telethon's download_media is
+# strictly sequential and picks its part size from
+# utils.get_appropriated_part_size(): 128KB for files <=100MB
+# (256KB <=750MB, 512KB above). So a normal file moved 128KB per
+# ~2.5s POST = ~50KB/s, and the relay RTT, not bandwidth, was the
+# limit. upload.GetFile allows limit up to 512KB with offset a
+# multiple of the limit, so:
+#
+#   * part size 512KB (4x fewer POSTs than 128KB), and
+#   * DOWNLOAD_CONCURRENCY GetFile requests per wave, sent as ONE
+#     list call client._call(sender, [req, ...]). Telethon's
+#     MTProtoSender.send(list) extends the MessagePacker deque
+#     atomically, so the whole wave packs into a single MTProto
+#     container = a single relay POST whose response container
+#     carries all rpc_results. (asyncio.gather of single calls
+#     would race the packer: the send loop can drain the deque
+#     after the first append, splitting the wave over 2 POSTs.)
+#
+# One wave therefore moves up to 4 x 512KB = 2MB per relay POST
+# (~16x the old bytes/POST). Real speedup is bounded by how fast
+# the relay path can move a ~2.7MB base64 envelope, so expect
+# several-x, not a guaranteed 16x; the wave size is the knob if
+# huge envelopes prove fragile (any fast-path failure falls back
+# to the old sequential download_media/download_file).
+#
+# Cross-DC: files often live on another DC. Telethon's stock path
+# discovers that via FILE_MIGRATE and borrows an exported sender
+# (auth export/import); we do the same up front when the
+# document/photo dc_id differs from the session DC, using
+# client._borrow_exported_sender/_return_exported_sender. The
+# borrowed sender's RelayConnection is constructed with that
+# dc_id, so its packets POST to the right web DC. A FILE_MIGRATE
+# mid-download (stale dc_id) re-borrows once. FILE_REFERENCE_
+# EXPIRED / FILEREF_UPGRADE_NEEDED refreshes the location once
+# via a caller-supplied refetch (message media only; profile
+# music has no refetch source and falls back). A FileCdnRedirect
+# result also falls back (cdn_supported is never set, matching
+# Telethon, so this should not occur).
+#
+# Progress: JSON {"bytes","total","speed_bps"} written to
+# path + ".progress", throttled to ~500ms, atomically replaced,
+# deleted when the download finishes (success or failure).
+# Kotlin polls that file; see TelegramManager.downloadProgress.
+# ----------------------------------------------------------------------
+
+DOWNLOAD_PART_SIZE = 512 * 1024
+DOWNLOAD_CONCURRENCY = 4
+_PROGRESS_INTERVAL = 0.5
+
+
+class _ProgressWriter:
+    """Throttled path+'.progress' JSON writer (see above)."""
+
+    def __init__(self, path, total):
+        self.path = str(path) + ".progress"
+        self.total = int(total or 0)
+        self.done = 0
+        self._started = time.monotonic()
+        self._last_write = 0.0
+        self.update(0, force=True)
+
+    def update(self, done, force=False):
+        self.done = int(done or 0)
+        now = time.monotonic()
+        if not force and now - self._last_write < _PROGRESS_INTERVAL:
+            return
+        self._last_write = now
+        elapsed = max(now - self._started, 0.001)
+        payload = json.dumps({
+            "bytes": self.done,
+            "total": self.total,
+            "speed_bps": int(self.done / elapsed),
+        })
+        try:
+            tmp = self.path + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(payload)
+            os.replace(tmp, self.path)
+        except Exception:
+            pass  # progress is best-effort, never fails a download
+
+    def callback(self, done, total):
+        """Telethon progress_callback(done, total) adapter."""
+        if total:
+            self.total = int(total)
+        self.update(done)
+
+    def finish(self):
+        for p in (self.path, self.path + ".tmp"):
+            try:
+                os.remove(p)
+            except Exception:
+                pass
+
+
+async def _parallel_download(fetch_wave, path, total, progress,
+                             part_size=DOWNLOAD_PART_SIZE,
+                             concurrency=DOWNLOAD_CONCURRENCY):
+    """Download `total` bytes to `path` in waves.
+
+    fetch_wave(offsets) -> awaitable of [bytes, ...] aligned with
+    offsets, each part part_size long except possibly the last.
+    Parts are written at their offsets, so completion order does
+    not matter. Raises on any short/long/missing part; the caller
+    falls back to a sequential download (which overwrites path).
+    """
+    total = int(total or 0)
+    if total <= 0:
+        raise ValueError("fast download needs a known size")
+    offsets = list(range(0, total, part_size))
+    done = 0
+    with open(path, "wb") as f:
+        f.truncate(total)
+        for i in range(0, len(offsets), concurrency):
+            wave = offsets[i:i + concurrency]
+            parts = await fetch_wave(wave)
+            if parts is None or len(parts) != len(wave):
+                raise ValueError(
+                    "fast download: wave returned {} parts for {} "
+                    "offsets".format(
+                        0 if parts is None else len(parts), len(wave)))
+            for offset, part in zip(wave, parts):
+                part = bytes(part or b"")
+                expected = min(part_size, total - offset)
+                if len(part) > expected:
+                    part = part[:expected]
+                if len(part) != expected:
+                    raise ValueError(
+                        "fast download: short part at {} "
+                        "({} of {} bytes)".format(
+                            offset, len(part), expected))
+                f.seek(offset)
+                f.write(part)
+                done += len(part)
+            progress.update(done)
+    if os.path.getsize(path) != total:
+        raise ValueError("fast download: size mismatch")
+    progress.update(done, force=True)
+    return done
+
+
+def _file_location(media):
+    """Message media / Document -> (input_location, dc_id, total)
+    or None when the fast path cannot handle it (unknown size,
+    cached/stripped photo size, webpage/poll/...). Mirrors
+    telethon.utils._get_file_info, except photos use the largest
+    entry of photo.sizes (the size _media_obj reports), never a
+    video size."""
+    types = _tl["types"]
+    cls = _cls(media)
+    if cls == "MessageMediaDocument":
+        media = getattr(media, "document", None)
+        cls = _cls(media)
+    elif cls == "MessageMediaPhoto":
+        media = getattr(media, "photo", None)
+        cls = _cls(media)
+    if cls == "Document":
+        total = int(getattr(media, "size", 0) or 0)
+        if total <= 0:
+            return None
+        return (
+            types.InputDocumentFileLocation(
+                id=int(media.id),
+                access_hash=int(media.access_hash),
+                file_reference=bytes(media.file_reference or b""),
+                thumb_size="",
+            ),
+            int(getattr(media, "dc_id", 0) or 0),
+            total,
+        )
+    if cls == "Photo":
+        best = None
+        best_area = -1
+        for s in getattr(media, "sizes", None) or []:
+            if _cls(s) not in ("PhotoSize", "PhotoSizeProgressive"):
+                continue  # cached/stripped/empty: fallback path
+            area = int(getattr(s, "w", 0) or 0) \
+                * int(getattr(s, "h", 0) or 0)
+            if area >= best_area:
+                best, best_area = s, area
+        if best is None or not getattr(best, "type", ""):
+            return None
+        total = int(getattr(best, "size", 0) or 0)
+        if not total:
+            sizes = getattr(best, "sizes", None) or []
+            total = int(max(sizes)) if sizes else 0
+        if total <= 0:
+            return None
+        return (
+            types.InputPhotoFileLocation(
+                id=int(media.id),
+                access_hash=int(media.access_hash),
+                file_reference=bytes(media.file_reference or b""),
+                thumb_size=best.type,
+            ),
+            int(getattr(media, "dc_id", 0) or 0),
+            total,
+        )
+    return None
+
+
+def _is_file_ref_error(exc):
+    name = _cls(exc)
+    text = str(exc)
+    return name in ("FileReferenceExpiredError",
+                    "FilerefUpgradeNeededError") \
+        or "FILE_REFERENCE_EXPIRED" in text \
+        or "FILEREF_UPGRADE_NEEDED" in text
+
+
+def _migrate_dc(exc):
+    if _cls(exc) == "FileMigrateError" \
+            or "FILE_MIGRATE" in str(exc):
+        return int(getattr(exc, "new_dc", 0) or 0)
+    return 0
+
+
+def _wave_errors(exc):
+    """Exceptions carried by a Telethon MultiError, else [exc]."""
+    inner = getattr(exc, "exceptions", None)
+    if inner:
+        return [e for e in inner if e is not None]
+    return [exc]
+
+
 class _Client:
     def __init__(self):
         self.loop = None
@@ -1076,7 +1308,7 @@ class _Client:
             timeout=90,
             device_model="G-net",
             system_version="Android",
-            app_version="0.13.2",
+            app_version="0.13.3",
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)
@@ -1086,10 +1318,38 @@ class _Client:
             self._on_message_deleted, tl["events"].MessageDeleted)
         await self.client.connect()
         authorized = await self.client.is_user_authorized()
-        return {
+        result = {
             "auth": "ready" if authorized else "wait_phone",
             "session": self.client.session.save(),
         }
+        if authorized:
+            # "me" lets Kotlin persist account name/id/username in
+            # its cache meta and render it instantly on reopen,
+            # before the next connect completes. Best-effort.
+            me = await self._me_obj()
+            if me:
+                result["me"] = me
+        return result
+
+    async def _me_obj(self):
+        try:
+            me = await self.client.get_me()
+        except Exception:
+            return None
+        if me is None:
+            return None
+        return {
+            "id": int(getattr(me, "id", 0) or 0),
+            "name": _display_name(me),
+            "username": getattr(me, "username", None) or "",
+        }
+
+    async def _ready_result(self):
+        result = {"auth": "ready", "session": self._session()}
+        me = await self._me_obj()
+        if me:
+            result["me"] = me
+        return result
 
     def stop(self):
         self.polling = False
@@ -1155,18 +1415,18 @@ class _Client:
         except _tl["PhoneNumberUnoccupiedError"]:
             return {"auth": "wait_registration",
                     "session": self._session()}
-        return {"auth": "ready", "session": self._session()}
+        return await self._ready_result()
 
     async def _sign_in_password(self, password):
         await self.client.sign_in(password=password)
-        return {"auth": "ready", "session": self._session()}
+        return await self._ready_result()
 
     async def _sign_up(self, code, first_name, last_name):
         await self.client.sign_up(
             code, first_name, last_name,
             phone=self.phone,
             phone_code_hash=self.phone_code_hash)
-        return {"auth": "ready", "session": self._session()}
+        return await self._ready_result()
 
     async def _log_out(self):
         await self.client.log_out()
@@ -1579,6 +1839,98 @@ class _Client:
         return sent
 
     # -- media -----------------------------------------------------------
+    def _log(self, message):
+        if _bridge is not None:
+            try:
+                _bridge.log(message)
+            except Exception:
+                pass
+
+    async def _fast_download(self, location, dc_id, total, path,
+                             progress, refresh_location=None):
+        """512KB parts, DOWNLOAD_CONCURRENCY per wave, one list
+        call (= one MTProto container = one relay POST) per wave.
+        See the fast-download notes above _ProgressWriter.
+        refresh_location: async () -> (location, dc_id, total)|None,
+        used once on FILE_REFERENCE_EXPIRED. Raises on any failure;
+        callers fall back to download_media/download_file."""
+        client = self.client
+        get_file = _tl["functions"].upload.GetFileRequest
+        state = {"location": location, "refreshed": False,
+                 "migrated": False}
+        borrowed = []
+
+        async def sender_for(target_dc):
+            session_dc = 0
+            try:
+                session_dc = int(client.session.dc_id or 0)
+            except Exception:
+                pass
+            if target_dc and session_dc and target_dc != session_dc:
+                sender = await client._borrow_exported_sender(
+                    target_dc)
+                borrowed.append(sender)
+                return sender
+            return client._sender
+
+        sender = await sender_for(int(dc_id or 0))
+
+        async def fetch_wave(offsets):
+            nonlocal sender
+            while True:
+                requests = [
+                    get_file(state["location"], offset=offset,
+                             limit=DOWNLOAD_PART_SIZE)
+                    for offset in offsets
+                ]
+                try:
+                    # One list call: sender.send(list) extends the
+                    # packer deque atomically -> one container ->
+                    # one relay POST for the whole wave.
+                    results = await client._call(sender, requests)
+                except Exception as e:
+                    errors = _wave_errors(e)
+                    migrate = next(
+                        (_migrate_dc(x) for x in errors
+                         if _migrate_dc(x)), 0)
+                    if migrate and not state["migrated"]:
+                        state["migrated"] = True
+                        sender = await sender_for(migrate)
+                        continue
+                    if any(_is_file_ref_error(x) for x in errors) \
+                            and not state["refreshed"] \
+                            and refresh_location is not None:
+                        state["refreshed"] = True
+                        fresh = await refresh_location()
+                        if fresh:
+                            state["location"] = fresh[0]
+                            if fresh[1]:
+                                sender = await sender_for(fresh[1])
+                            continue
+                    raise
+                parts = []
+                for result in results or []:
+                    if _cls(result) == "FileCdnRedirect":
+                        raise ValueError(
+                            "fast download: CDN redirect")
+                    data = getattr(result, "bytes", None)
+                    if data is None:
+                        raise ValueError(
+                            "fast download: empty GetFile result")
+                    parts.append(bytes(data))
+                return parts
+
+        try:
+            await _parallel_download(
+                fetch_wave, path, total, progress)
+        finally:
+            for borrowed_sender in borrowed:
+                try:
+                    await client._return_exported_sender(
+                        borrowed_sender)
+                except Exception:
+                    pass
+
     async def _download_media(self, chat_id, msg_id, path):
         message = await self.client.get_messages(
             int(chat_id), ids=int(msg_id))
@@ -1587,23 +1939,66 @@ class _Client:
         parent = os.path.dirname(os.path.abspath(path))
         if parent:
             os.makedirs(parent, exist_ok=True)
-        saved = await self.client.download_media(message, file=path)
-        if not saved:
-            raise ValueError("Download failed")
         media = _media_obj(message)
+        progress = _ProgressWriter(
+            path, media["size"] if media else 0)
+        fast = False
+        try:
+            located = _file_location(
+                getattr(message, "media", None))
+            if located is not None:
+                location, dc_id, total = located
+                progress.total = total
+                doc_id = int(getattr(location, "id", 0) or 0)
+
+                async def refresh_location():
+                    fresh_msg = await self.client.get_messages(
+                        int(chat_id), ids=int(msg_id))
+                    if fresh_msg is None:
+                        return None
+                    fresh = _file_location(
+                        getattr(fresh_msg, "media", None))
+                    # Media edited to a different file: do not
+                    # silently download the replacement.
+                    if fresh is None or int(
+                            getattr(fresh[0], "id", 0) or 0) != doc_id:
+                        return None
+                    return fresh
+
+                try:
+                    await self._fast_download(
+                        location, dc_id, total, path, progress,
+                        refresh_location=refresh_location)
+                    fast = True
+                except Exception as e:
+                    self._log(
+                        "fast download failed, falling back: "
+                        "{}: {}".format(type(e).__name__, e))
+            if not fast:
+                saved = await self.client.download_media(
+                    message, file=path,
+                    progress_callback=progress.callback)
+                if not saved:
+                    raise ValueError("Download failed")
+                path = saved
+        finally:
+            progress.finish()
         return {
-            "path": saved,
-            "size": os.path.getsize(saved),
-            "name": os.path.basename(saved),
+            "path": path,
+            "size": os.path.getsize(path),
+            "name": os.path.basename(path),
             "mime": media["mime"] if media else "",
+            "fast": fast,
             "session": self._session(),
         }
 
     async def _download_music(self, ref, path):
         """Download a profile-music document by its opaque ref
-        (see _encode_music_ref). Reconstructs the Document and
-        uses download_media; falls back to a raw
-        InputDocumentFileLocation + download_file."""
+        (see _encode_music_ref). Fast path first (no file-reference
+        refresh source exists for a bare ref, so an expired ref
+        falls back); fallback reconstructs the Document and uses
+        download_media, then a raw InputDocumentFileLocation +
+        download_file."""
         info = _decode_music_ref(ref)
         types = _tl["types"]
         parent = os.path.dirname(os.path.abspath(path))
@@ -1624,24 +2019,45 @@ class _Client:
             dc_id=int(info.get("dc_id") or 0),
             attributes=attributes,
         )
+        progress = _ProgressWriter(path, document.size)
+        fast = False
         saved = None
         try:
-            saved = await self.client.download_media(
-                document, file=path)
-        except Exception:
-            saved = None
-        if not saved:
-            location = types.InputDocumentFileLocation(
-                id=document.id,
-                access_hash=document.access_hash,
-                file_reference=document.file_reference,
-                thumb_size="",
-            )
-            await self.client.download_file(
-                location, file=path,
-                dc_id=document.dc_id or None,
-                file_size=document.size or None)
-            saved = path
+            located = _file_location(document)
+            if located is not None:
+                location, dc_id, total = located
+                try:
+                    await self._fast_download(
+                        location, dc_id, total, path, progress)
+                    fast = True
+                    saved = path
+                except Exception as e:
+                    self._log(
+                        "fast music download failed, falling "
+                        "back: {}: {}".format(
+                            type(e).__name__, e))
+            if not fast:
+                try:
+                    saved = await self.client.download_media(
+                        document, file=path,
+                        progress_callback=progress.callback)
+                except Exception:
+                    saved = None
+                if not saved:
+                    location = types.InputDocumentFileLocation(
+                        id=document.id,
+                        access_hash=document.access_hash,
+                        file_reference=document.file_reference,
+                        thumb_size="",
+                    )
+                    await self.client.download_file(
+                        location, file=path,
+                        dc_id=document.dc_id or None,
+                        file_size=document.size or None,
+                        progress_callback=progress.callback)
+                    saved = path
+        finally:
+            progress.finish()
         if not saved or not os.path.exists(saved):
             raise ValueError("Download failed")
         return {
@@ -1649,6 +2065,7 @@ class _Client:
             "size": os.path.getsize(saved),
             "name": os.path.basename(saved),
             "mime": document.mime_type,
+            "fast": fast,
             "session": self._session(),
         }
 

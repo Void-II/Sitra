@@ -4,7 +4,9 @@ import android.content.Intent
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
+import android.media.AudioAttributes
 import android.media.MediaPlayer
+import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Build
 import android.view.SurfaceHolder
@@ -56,6 +58,8 @@ import androidx.compose.material.icons.outlined.EmojiEmotions
 import androidx.compose.material.icons.outlined.Gif
 import androidx.compose.material.icons.outlined.Group
 import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material.icons.outlined.OpenInNew
@@ -76,9 +80,11 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -90,6 +96,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -140,6 +147,8 @@ import java.util.zip.GZIPInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.random.Random
+import kotlinx.coroutines.delay
 
 @Composable
 fun TelegramScreen(vm: GNetViewModel) {
@@ -263,7 +272,19 @@ fun TelegramScreen(vm: GNetViewModel) {
 
     DisposableEffect(Unit) {
         TelegramManager.setPolling(true)
-        onDispose { TelegramManager.setPolling(false) }
+        // Stop (Utilities) must also silence playback; leaving
+        // the Telegram page entirely releases the player. The
+        // player itself is file-level state, so it survives
+        // dialogs <-> chat <-> profile navigation inside here.
+        val stopPlayback = { TgAudioPlayer.stop() }
+        TelegramManager.onStopPlayback = stopPlayback
+        onDispose {
+            TelegramManager.setPolling(false)
+            if (TelegramManager.onStopPlayback === stopPlayback) {
+                TelegramManager.onStopPlayback = null
+            }
+            TgAudioPlayer.stop()
+        }
     }
     // Reopening the utility restarts a stopped client by itself
     // (Stop keeps the account/session; it is not log-out). Runs
@@ -293,15 +314,20 @@ fun TelegramScreen(vm: GNetViewModel) {
     }
 
     val openChat = chats.firstOrNull { it.id == openChatId }
-    if (auth == TgAuth.READY && profileOpen) {
-        TelegramProfileView()
+    if ((auth == TgAuth.READY || chats.isNotEmpty()) && profileOpen) {
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f)) { TelegramProfileView() }
+            TgMiniPlayerBar()
+        }
         return
     }
-    if (auth == TgAuth.READY && openChat != null) {
+    if ((auth == TgAuth.READY || chats.isNotEmpty()) && openChat != null) {
         TelegramChatView(openChat)
         return
     }
 
+    Column(Modifier.fillMaxSize()) {
+    Box(Modifier.weight(1f)) {
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 8.dp),
@@ -315,7 +341,8 @@ fun TelegramScreen(vm: GNetViewModel) {
                 "Chats direct from the app (Use G-net off)."
             },
         ) {
-            if (auth == TgAuth.READY) {
+            if (auth == TgAuth.READY || chats.isNotEmpty()) {
+                LastFetchTag()
                 IconButton(
                     onClick = { TelegramManager.loadChats() },
                 ) {
@@ -547,7 +574,9 @@ fun TelegramScreen(vm: GNetViewModel) {
         if (status.isNotBlank() && auth != TgAuth.READY) {
             SmallChip(status)
         }
-        if (auth == TgAuth.READY) {
+        if (auth == TgAuth.READY || chats.isNotEmpty()) {
+            // Cached chats render instantly on reopen while the
+            // client reconnects/refreshes in the background.
             // Refresh is the header icon; Export/Log out are in
             // the account box above.
             var showJoin by remember { mutableStateOf(false) }
@@ -658,9 +687,6 @@ fun TelegramScreen(vm: GNetViewModel) {
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    textAlign = startAlignFor(
-                                        chat.title,
-                                    ),
                                     modifier = Modifier.weight(1f),
                                 )
                                 // Row order: name, tags on the
@@ -681,9 +707,6 @@ fun TelegramScreen(vm: GNetViewModel) {
                                         .onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    textAlign = startAlignFor(
-                                        chat.lastMessage,
-                                    ),
                                     modifier = Modifier
                                         .fillMaxWidth(),
                                 )
@@ -955,6 +978,9 @@ fun TelegramScreen(vm: GNetViewModel) {
         }
         Spacer(Modifier.height(16.dp))
     }
+    }
+    TgMiniPlayerBar()
+    }
 }
 
 // ── Chat view ────────────────────────────────────────────────────
@@ -1071,7 +1097,6 @@ private fun TelegramChatView(chat: TgChat) {
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    textAlign = startAlignFor(chat.title),
                     modifier = Modifier.fillMaxWidth(),
                 )
                 val sub = when {
@@ -1261,6 +1286,10 @@ private fun TelegramChatView(chat: TgChat) {
             }
         }
 
+        TgMiniPlayerBar(
+            modifier = Modifier.padding(top = 8.dp),
+            horizontalPadding = 0.dp,
+        )
         Text(
             "*bold*  _italic_  __underline__  ~strike~  " +
                 "`code`  ||spoiler||  [link](url)",
@@ -1654,9 +1683,6 @@ private fun MessageBubble(
                         color = MaterialTheme.colorScheme.primary,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        textAlign = startAlignFor(
-                            message.senderName,
-                        ),
                         modifier = Modifier.fillMaxWidth()
                             .clickable {
                             if (message.senderId != 0L) {
@@ -1721,9 +1747,6 @@ private fun MessageBubble(
                                     .onSurfaceVariant,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                textAlign = startAlignFor(
-                                    message.replyToText,
-                                ),
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -1882,6 +1905,8 @@ private fun MediaContent(
     downloading: Boolean,
 ) {
     val context = LocalContext.current
+    val downloadProgress by TelegramManager.downloadProgress
+        .collectAsState()
     val localPath = message.localPath
     val isTgs = media.kind == "sticker_tgs" ||
         localPath?.endsWith(".tgs", true) == true
@@ -2038,6 +2063,8 @@ private fun MediaContent(
         return
     }
 
+    val isAudio = media.kind == "voice" ||
+        media.kind == "audio" || media.mime.startsWith("audio/")
     val icon = when (media.kind) {
         "photo" -> Icons.Outlined.Photo
         "video", "video_message" -> Icons.Outlined.Videocam
@@ -2052,6 +2079,7 @@ private fun MediaContent(
         "video_message" -> "Video message"
         "video_sticker" -> "Video sticker"
         "sticker_tgs" -> "Animated sticker"
+        "voice" -> "Voice message"
         else -> media.kind.replaceFirstChar { it.uppercase() }
     }
     val details = buildList {
@@ -2062,71 +2090,186 @@ private fun MediaContent(
         }
         if (media.emoji.isNotBlank()) add(media.emoji)
     }.joinToString(" · ")
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        IconCircle(icon, kindLabel, size = 40.dp)
-        Column(Modifier.weight(1f)) {
+    val progress = downloadProgress[message.id]
+    val playingThis = localPath != null &&
+        TgAudioPlayer.current?.path == localPath &&
+        TgAudioPlayer.isPlaying
+    fun toggleAudio() {
+        val path = localPath ?: return
+        TgAudioPlayer.playOrToggle(
+            TgNowPlaying(
+                path = path,
+                title = media.name.ifBlank { kindLabel },
+                subtitle = details,
+                isVoice = media.kind == "voice",
+                seed = message.id,
+            ),
+        )
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = if (isAudio && localPath != null) {
+                Modifier.fillMaxWidth().clip(CardShape)
+                    .clickable { toggleAudio() }
+            } else {
+                Modifier.fillMaxWidth()
+            },
+        ) {
+            IconCircle(icon, kindLabel, size = 40.dp)
+            Column(Modifier.weight(1f)) {
+                Text(
+                    media.name.ifBlank { kindLabel },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (details.isNotBlank()) {
+                    Text(
+                        details,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+            }
+            when {
+                downloading -> {
+                    val total = progress?.total?.toLong() ?: 0L
+                    val bytes = progress?.bytes?.toLong() ?: 0L
+                    if (progress != null && total > 0) {
+                        Text(
+                            "${(bytes * 100 / total)
+                                .coerceIn(0, 100)}%",
+                            style = MaterialTheme.typography
+                                .labelMedium.copy(
+                                    fontFamily = GeistMono,
+                                ),
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    } else {
+                        // No progress entry yet: indeterminate.
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    }
+                }
+                localPath != null -> {
+                    IconButton(
+                        onClick = {
+                            TelegramManager.saveToDownloads(
+                                localPath, displayName, media.mime,
+                            )
+                        },
+                        modifier = Modifier.size(36.dp),
+                    ) {
+                        Icon(
+                            Icons.Outlined.SaveAlt,
+                            "Save to Downloads",
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    if (isAudio) {
+                        OutlinedButton(
+                            onClick = { toggleAudio() },
+                            shape = PillShape,
+                        ) {
+                            Icon(
+                                if (playingThis) {
+                                    Icons.Outlined.Pause
+                                } else {
+                                    Icons.Outlined.PlayArrow
+                                },
+                                null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Spacer(Modifier.size(6.dp))
+                            Text(
+                                if (playingThis) "Pause"
+                                else "Play",
+                            )
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = {
+                                openLocalFile(
+                                    context, localPath, media.mime,
+                                )
+                            },
+                            shape = PillShape,
+                        ) { Text("Open") }
+                    }
+                }
+                else -> OutlinedButton(
+                    onClick = {
+                        TelegramManager.downloadMedia(message)
+                    },
+                    shape = PillShape,
+                ) {
+                    Icon(
+                        Icons.Outlined.Download, null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(Modifier.size(6.dp))
+                    Text("Download")
+                }
+            }
+        }
+        if (downloading && progress != null) {
+            val bytes = progress.bytes.toLong()
+            val total = progress.total.toLong()
+            val speed = progress.speedBps.toLong()
+            if (total > 0) {
+                LinearProgressIndicator(
+                    progress = {
+                        (bytes.toFloat() / total.toFloat())
+                            .coerceIn(0f, 1f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                        .height(4.dp).clip(PillShape),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme
+                        .surfaceVariant,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth()
+                        .height(4.dp).clip(PillShape),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme
+                        .surfaceVariant,
+                )
+            }
             Text(
-                media.name.ifBlank { kindLabel },
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = FontWeight.Medium,
+                buildString {
+                    if (total > 0) {
+                        append(
+                            "${(bytes * 100 / total)
+                                .coerceIn(0, 100)}% · ",
+                        )
+                        append(
+                            "${formatBytes(bytes)} / " +
+                                formatBytes(total),
+                        )
+                    } else {
+                        append(formatBytes(bytes))
+                    }
+                    if (speed > 0) {
+                        append(" · " + formatSpeed(speed))
+                    }
+                },
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontFamily = GeistMono,
+                ),
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (details.isNotBlank()) {
-                Text(
-                    details,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme
-                        .onSurfaceVariant,
-                    maxLines = 1,
-                )
-            }
-        }
-        when {
-            downloading -> CircularProgressIndicator(
-                modifier = Modifier.size(18.dp),
-                strokeWidth = 2.dp,
-            )
-            localPath != null -> {
-                IconButton(
-                    onClick = {
-                        TelegramManager.saveToDownloads(
-                            localPath, displayName, media.mime,
-                        )
-                    },
-                    modifier = Modifier.size(36.dp),
-                ) {
-                    Icon(
-                        Icons.Outlined.SaveAlt,
-                        "Save to Downloads",
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                OutlinedButton(
-                    onClick = {
-                        openLocalFile(
-                            context, localPath, media.mime,
-                        )
-                    },
-                    shape = PillShape,
-                ) { Text("Open") }
-            }
-            else -> OutlinedButton(
-                onClick = {
-                    TelegramManager.downloadMedia(message)
-                },
-                shape = PillShape,
-            ) {
-                Icon(
-                    Icons.Outlined.Download, null,
-                    modifier = Modifier.size(16.dp),
-                )
-                Spacer(Modifier.size(6.dp))
-                Text("Download")
-            }
         }
     }
 }
@@ -3046,6 +3189,8 @@ private fun TelegramProfileView() {
         ) {
             val musicDownloading by TelegramManager
                 .musicDownloading.collectAsState()
+            val downloadProgress by TelegramManager
+                .downloadProgress.collectAsState()
             SectionLabel("Music")
             RelayCard {
                 Column(
@@ -3067,6 +3212,34 @@ private fun TelegramProfileView() {
                     current.musicItems.forEach { item ->
                         Row(
                             Modifier.fillMaxWidth()
+                                .then(
+                                    if (item.localPath != null) {
+                                        Modifier.clickable {
+                                            TgAudioPlayer
+                                                .playOrToggle(
+                                                    TgNowPlaying(
+                                                        path = item
+                                                            .localPath!!,
+                                                        title = item
+                                                            .title
+                                                            .ifBlank {
+                                                                item
+                                                                    .fileName
+                                                                    .ifBlank {
+                                                                        "Track"
+                                                                    }
+                                                            },
+                                                        subtitle =
+                                                            item.performer,
+                                                        isVoice = false,
+                                                        seed = item.ref
+                                                            .hashCode()
+                                                            .toLong(),
+                                                    ),
+                                                )
+                                        }
+                                    } else Modifier,
+                                )
                                 .padding(vertical = 8.dp),
                             verticalAlignment =
                                 Alignment.CenterVertically,
@@ -3123,12 +3296,38 @@ private fun TelegramProfileView() {
                             }
                             val local = item.localPath
                             when {
-                                item.ref in musicDownloading ->
-                                    CircularProgressIndicator(
-                                        modifier =
-                                            Modifier.size(18.dp),
-                                        strokeWidth = 2.dp,
-                                    )
+                                item.ref in musicDownloading -> {
+                                    val mp = downloadProgress[
+                                        TelegramManager
+                                            .musicProgressKey(
+                                                item.ref,
+                                            ),
+                                    ]
+                                    if (mp != null &&
+                                        mp.total > 0
+                                    ) {
+                                        Text(
+                                            "${(mp.bytes * 100 /
+                                                mp.total)
+                                                .coerceIn(0, 100)}%",
+                                            style = MaterialTheme
+                                                .typography
+                                                .labelMedium.copy(
+                                                    fontFamily =
+                                                        GeistMono,
+                                                ),
+                                            color = MaterialTheme
+                                                .colorScheme
+                                                .onSurfaceVariant,
+                                        )
+                                    } else {
+                                        CircularProgressIndicator(
+                                            modifier =
+                                                Modifier.size(18.dp),
+                                            strokeWidth = 2.dp,
+                                        )
+                                    }
+                                }
                                 local != null -> {
                                     IconButton(
                                         onClick = {
@@ -3156,13 +3355,42 @@ private fun TelegramProfileView() {
                                     }
                                     OutlinedButton(
                                         onClick = {
-                                            openLocalFile(
-                                                context, local,
-                                                "audio/*",
-                                            )
+                                            TgAudioPlayer
+                                                .playOrToggle(
+                                                    TgNowPlaying(
+                                                        path = local,
+                                                        title = item
+                                                            .title
+                                                            .ifBlank {
+                                                                item
+                                                                    .fileName
+                                                                    .ifBlank {
+                                                                        "Track"
+                                                                    }
+                                                            },
+                                                        subtitle =
+                                                            item.performer,
+                                                        isVoice = false,
+                                                        seed = item.ref
+                                                            .hashCode()
+                                                            .toLong(),
+                                                    ),
+                                                )
                                         },
                                         shape = PillShape,
-                                    ) { Text("Play") }
+                                    ) {
+                                        Text(
+                                            if (
+                                                TgAudioPlayer.current
+                                                    ?.path == local &&
+                                                TgAudioPlayer.isPlaying
+                                            ) {
+                                                "Pause"
+                                            } else {
+                                                "Play"
+                                            },
+                                        )
+                                    }
                                 }
                                 else -> OutlinedButton(
                                     onClick = {
@@ -3241,10 +3469,512 @@ private fun ProfileRow(label: String, value: String) {
         Text(
             value,
             style = MaterialTheme.typography.bodyMedium,
-            textAlign = startAlignFor(value),
             modifier = Modifier.weight(0.6f),
         )
     }
+}
+
+
+// ── Internal audio / voice / music player ────────────────────────
+// File-level state (not remember): playback and the mini-player
+// survive dialogs <-> chat <-> profile navigation inside the
+// Telegram page. TelegramScreen's root DisposableEffect stops and
+// releases it when the page itself leaves composition, and
+// TelegramManager.onStopPlayback does the same on Utilities Stop.
+
+private data class TgNowPlaying(
+    val path: String,
+    val title: String,
+    val subtitle: String,
+    val isVoice: Boolean,
+    /** Deterministic waveform seed (message id / music ref). */
+    val seed: Long,
+)
+
+private object TgAudioPlayer {
+    var current by mutableStateOf<TgNowPlaying?>(null)
+        private set
+    var isPlaying by mutableStateOf(false)
+        private set
+    var positionMs by mutableLongStateOf(0L)
+        private set
+    var durationMs by mutableLongStateOf(0L)
+        private set
+    var speed by mutableFloatStateOf(1f)
+        private set
+    var error by mutableStateOf<String?>(null)
+        private set
+
+    private var player: MediaPlayer? = null
+    private var prepared = false
+
+    fun playOrToggle(item: TgNowPlaying) {
+        if (current?.path == item.path) toggle() else start(item)
+    }
+
+    fun toggle() {
+        val mp = player ?: return
+        if (!prepared) return
+        runCatching {
+            if (mp.isPlaying) {
+                mp.pause()
+                isPlaying = false
+                positionMs = mp.currentPosition.toLong()
+            } else {
+                // Restart from the top after completion.
+                if (durationMs > 0 &&
+                    positionMs >= durationMs - 250
+                ) {
+                    mp.seekTo(0)
+                    positionMs = 0L
+                }
+                mp.start()
+                applySpeed(mp)
+                isPlaying = true
+            }
+        }.onFailure {
+            error = "Cannot play this file"
+            isPlaying = false
+        }
+    }
+
+    fun seekTo(ms: Long) {
+        val mp = player ?: return
+        if (!prepared) return
+        val target = ms.coerceIn(0L, durationMs.coerceAtLeast(0L))
+        runCatching {
+            mp.seekTo(target.toInt())
+            positionMs = target
+        }
+    }
+
+    fun cycleSpeed() {
+        speed = when (speed) {
+            1f -> 1.5f
+            1.5f -> 2f
+            else -> 1f
+        }
+        // Applying playback params while paused can resume
+        // playback on some devices; store it and apply on the
+        // next start instead.
+        val mp = player
+        if (mp != null && prepared && isPlaying) {
+            runCatching { applySpeed(mp) }
+        }
+    }
+
+    fun stop() {
+        releasePlayer()
+        current = null
+        isPlaying = false
+        positionMs = 0L
+        durationMs = 0L
+        error = null
+        speed = 1f
+    }
+
+    /** Polled by the mini-player while it is on screen. */
+    fun refresh() {
+        val mp = player ?: return
+        if (!prepared) return
+        runCatching {
+            positionMs = mp.currentPosition.toLong()
+            if (mp.duration > 0) {
+                durationMs = mp.duration.toLong()
+            }
+            isPlaying = mp.isPlaying
+        }
+    }
+
+    private fun applySpeed(mp: MediaPlayer) {
+        mp.playbackParams = PlaybackParams()
+            .setSpeed(speed).setPitch(1f)
+    }
+
+    private fun releasePlayer() {
+        player?.let { mp ->
+            runCatching { mp.stop() }
+            runCatching { mp.release() }
+        }
+        player = null
+        prepared = false
+    }
+
+    private fun start(item: TgNowPlaying) {
+        releasePlayer()
+        current = item
+        isPlaying = false
+        positionMs = 0L
+        durationMs = 0L
+        error = null
+        if (!File(item.path).exists()) {
+            error = "File not found"
+            return
+        }
+        val mp = MediaPlayer()
+        player = mp
+        runCatching {
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(
+                        if (item.isVoice) {
+                            AudioAttributes.CONTENT_TYPE_SPEECH
+                        } else {
+                            AudioAttributes.CONTENT_TYPE_MUSIC
+                        },
+                    )
+                    .build(),
+            )
+            mp.setOnPreparedListener { ready ->
+                prepared = true
+                if (ready.duration > 0) {
+                    durationMs = ready.duration.toLong()
+                }
+                runCatching {
+                    ready.start()
+                    applySpeed(ready)
+                    isPlaying = true
+                }.onFailure {
+                    error = "Cannot play this file"
+                    isPlaying = false
+                }
+            }
+            mp.setOnCompletionListener {
+                isPlaying = false
+                if (durationMs > 0) positionMs = durationMs
+            }
+            mp.setOnErrorListener { _, _, _ ->
+                error = "Cannot play this file"
+                isPlaying = false
+                true
+            }
+            mp.setDataSource(item.path)
+            mp.prepareAsync()
+        }.onFailure {
+            error = "Cannot play this file"
+            isPlaying = false
+            releasePlayer()
+        }
+    }
+}
+
+/**
+ * Mini-player pinned above the composer in chat and at the
+ * bottom of the dialogs / profile pages. Renders nothing when
+ * no track is loaded.
+ */
+@Composable
+private fun TgMiniPlayerBar(
+    modifier: Modifier = Modifier,
+    horizontalPadding: Dp = 20.dp,
+) {
+    val current = TgAudioPlayer.current ?: return
+    LaunchedEffect(current.path) {
+        while (true) {
+            TgAudioPlayer.refresh()
+            delay(250)
+        }
+    }
+    var scrub by remember(current.path) {
+        mutableStateOf<Float?>(null)
+    }
+    val duration = TgAudioPlayer.durationMs
+    val fraction = scrub ?: if (duration > 0) {
+        (TgAudioPlayer.positionMs.toFloat() / duration.toFloat())
+            .coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+    val shownPosition = if (scrub != null && duration > 0) {
+        (fraction * duration).toLong()
+    } else {
+        TgAudioPlayer.positionMs
+    }
+    Surface(
+        shape = CardShape,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp, MaterialTheme.colorScheme.outlineVariant,
+        ),
+        modifier = modifier.fillMaxWidth()
+            .padding(horizontal = horizontalPadding, vertical = 6.dp),
+    ) {
+        Column(
+            Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                IconCircle(
+                    if (current.isVoice) {
+                        Icons.Outlined.Mic
+                    } else {
+                        Icons.Outlined.MusicNote
+                    },
+                    null,
+                    size = 36.dp,
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        current.title,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    val sub = TgAudioPlayer.error
+                        ?: current.subtitle
+                    if (sub.isNotBlank()) {
+                        Text(
+                            sub,
+                            style = MaterialTheme.typography
+                                .bodySmall,
+                            color = if (
+                                TgAudioPlayer.error != null
+                            ) {
+                                MaterialTheme.colorScheme.error
+                            } else {
+                                MaterialTheme.colorScheme
+                                    .onSurfaceVariant
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                TextButton(
+                    onClick = { TgAudioPlayer.cycleSpeed() },
+                    contentPadding = PaddingValues(
+                        horizontal = 8.dp, vertical = 4.dp,
+                    ),
+                ) {
+                    Text(
+                        when (TgAudioPlayer.speed) {
+                            1.5f -> "1.5x"
+                            2f -> "2x"
+                            else -> "1x"
+                        },
+                        style = MaterialTheme.typography
+                            .labelMedium.copy(
+                                fontFamily = GeistMono,
+                            ),
+                    )
+                }
+                IconButton(
+                    onClick = { TgAudioPlayer.toggle() },
+                    modifier = Modifier.size(40.dp),
+                ) {
+                    Icon(
+                        if (TgAudioPlayer.isPlaying) {
+                            Icons.Outlined.Pause
+                        } else {
+                            Icons.Outlined.PlayArrow
+                        },
+                        if (TgAudioPlayer.isPlaying) {
+                            "Pause"
+                        } else {
+                            "Play"
+                        },
+                    )
+                }
+                IconButton(
+                    onClick = { TgAudioPlayer.stop() },
+                    modifier = Modifier.size(36.dp),
+                ) {
+                    Icon(
+                        Icons.Outlined.Close, "Close player",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+            if (current.isVoice) {
+                VoiceWaveform(current.seed, fraction) { target ->
+                    if (duration > 0) {
+                        TgAudioPlayer.seekTo(
+                            (target * duration).toLong(),
+                        )
+                    }
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    formatClockMs(shownPosition),
+                    style = MaterialTheme.typography
+                        .labelSmall.copy(fontFamily = GeistMono),
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                )
+                Slider(
+                    value = fraction,
+                    onValueChange = { scrub = it },
+                    onValueChangeFinished = {
+                        scrub?.let { target ->
+                            if (duration > 0) {
+                                TgAudioPlayer.seekTo(
+                                    (target * duration).toLong(),
+                                )
+                            }
+                        }
+                        scrub = null
+                    },
+                    enabled = duration > 0,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    formatClockMs(duration),
+                    style = MaterialTheme.typography
+                        .labelSmall.copy(fontFamily = GeistMono),
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** Placeholder voice waveform: deterministic bar heights from
+ *  [seed], filled up to [fraction]; tap seeks. */
+@Composable
+private fun VoiceWaveform(
+    seed: Long,
+    fraction: Float,
+    onSeek: (Float) -> Unit,
+) {
+    val heights = remember(seed) {
+        val random = Random(seed)
+        List(36) { 0.3f + random.nextFloat() * 0.7f }
+    }
+    Row(
+        Modifier.fillMaxWidth().height(28.dp)
+            .pointerInput(seed) {
+                detectTapGestures { pos ->
+                    if (size.width > 0) {
+                        onSeek(
+                            (pos.x / size.width.toFloat())
+                                .coerceIn(0f, 1f),
+                        )
+                    }
+                }
+            },
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        heights.forEachIndexed { index, height ->
+            Box(
+                Modifier.weight(1f)
+                    .height((28f * height).dp)
+                    .clip(PillShape)
+                    .background(
+                        if (
+                            (index + 1).toFloat() /
+                                heights.size <= fraction
+                        ) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme
+                                .outlineVariant
+                        },
+                    ),
+            )
+        }
+    }
+}
+
+// ── Last-fetch tag ───────────────────────────────────────────────
+// Same fixed status-dot colors as the tags in Components.kt, so
+// green/amber/red stay semantic under dynamic/accent themes.
+private val TgTagGreen = Color(0xFF12B76A)
+private val TgTagAmber = Color(0xFFF79009)
+private val TgTagRed = Color(0xFFF04438)
+
+/**
+ * Vercel-like pill in the dialogs header: how long ago chats
+ * were last fetched. Green under 5 min, amber 5-60 min, red
+ * over 60 min, grey "never" before the first fetch. Re-ticks
+ * every 25 s so the label/color age live.
+ */
+@Composable
+private fun LastFetchTag() {
+    val lastFetchAt by TelegramManager.lastFetchAt.collectAsState()
+    var now by remember {
+        mutableLongStateOf(System.currentTimeMillis())
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(25_000)
+            now = System.currentTimeMillis()
+        }
+    }
+    val ageMs = if (lastFetchAt > 0) {
+        (now - lastFetchAt).coerceAtLeast(0L)
+    } else {
+        -1L
+    }
+    val label = when {
+        ageMs < 0 -> "never"
+        ageMs < 60_000 -> "just now"
+        ageMs < 3_600_000 -> "${ageMs / 60_000}m ago"
+        ageMs < 86_400_000 -> "${ageMs / 3_600_000}h ago"
+        else -> "${ageMs / 86_400_000}d ago"
+    }
+    val dotColor = when {
+        ageMs < 0 -> MaterialTheme.colorScheme.onSurfaceVariant
+        ageMs < 5 * 60_000 -> TgTagGreen
+        ageMs <= 60 * 60_000 -> TgTagAmber
+        else -> TgTagRed
+    }
+    Surface(
+        shape = PillShape,
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        border = BorderStroke(
+            1.dp, MaterialTheme.colorScheme.outlineVariant,
+        ),
+    ) {
+        Row(
+            Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Box(
+                Modifier.size(6.dp).clip(CircleShape)
+                    .background(dotColor),
+            )
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium.copy(
+                    fontFamily = GeistMono,
+                    fontWeight = FontWeight.Normal,
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+private fun formatClockMs(ms: Long): String {
+    val totalSec = (ms / 1000).coerceAtLeast(0L)
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val sec = totalSec % 60
+    return if (h > 0) {
+        "%d:%02d:%02d".format(h, m, sec)
+    } else {
+        "%d:%02d".format(m, sec)
+    }
+}
+
+private fun formatSpeed(bytesPerSec: Long): String = when {
+    bytesPerSec < 1024 -> "$bytesPerSec B/s"
+    bytesPerSec < 1024 * 1024 ->
+        "%.0f KB/s".format(bytesPerSec / 1024.0)
+    else -> "%.1f MB/s".format(bytesPerSec / (1024.0 * 1024))
 }
 
 // ── Small helpers ────────────────────────────────────────────────
@@ -3269,15 +3999,6 @@ private fun firstStrongDirection(text: String): LayoutDirection {
     }
     return LayoutDirection.Ltr
 }
-
-/** Start alignment matching [firstStrongDirection], for texts
- *  that sit in a row whose order must not flip (dialog title /
- *  preview, chat title): RTL text right-aligns in its slot,
- *  LTR text left-aligns, tags/unread stay where they are. */
-private fun startAlignFor(text: String): TextAlign =
-    if (firstStrongDirection(text) == LayoutDirection.Rtl) {
-        TextAlign.Right
-    } else TextAlign.Left
 
 /** A Telegram link that can be opened in-app: [target] is a
  *  canonical t.me link for TelegramManager.join (which parses
