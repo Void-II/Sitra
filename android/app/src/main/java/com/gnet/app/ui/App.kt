@@ -25,9 +25,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.ui.graphics.PathFillType
-import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -347,26 +344,6 @@ fun GNetRoot(vm: GNetViewModel) {
 }
 
 
-/** Sitra mark only (S + slash, no background), top bar. */
-@Composable
-private fun SitraMark(modifier: Modifier = Modifier) {
-    val sColor = MaterialTheme.colorScheme.onBackground
-    val slashColor = MaterialTheme.colorScheme.onSurfaceVariant
-    Canvas(modifier) {
-        val k = size.minDimension / 512f
-        val sPath = PathParser().parsePathString(
-            "M 258.76,383.43 Q 240.99,383.23 226.38,380.7 Q 211.77,378.18 203.11,371.21 Q 194.45,364.24 194.45,351.11 V L194.45,296.23 L 229.19,292.22 V L229.19,337.16 Q 229.19,345.92 235.02,350.8 Q 240.84,355.68 256.76,355.68 Q 267.38,355.68 273,353.24 Q 278.61,350.8 280.65,345.7 Q 282.69,340.61 282.69,332.85 V L282.69,301.96 Q 282.69,289.37 276.79,280.88 Q 270.9,272.38 257.55,268.34 L 228.19,259.65 Q 210.41,254.2 202.43,245.42 Q 194.45,236.63 194.45,217.86 V L194.45,168.5 Q 194.45,150.93 202.91,142.44 Q 211.36,133.96 225.88,131.23 Q 240.39,128.5 258.36,128.5 Q 275.53,128.5 288.73,131.33 Q 301.94,134.15 309.68,141.12 Q 317.43,148.09 317.43,160.82 V L317.43,215.7 L 282.69,220.91 V L282.69,177.57 Q 282.69,164.62 277.39,160.04 Q 272.09,155.45 256.96,155.45 Q 241.63,155.45 235.41,160.95 Q 229.19,166.44 229.19,181.66 V L229.19,209.12 Q 229.19,219.9 234.6,227.57 Q 240.01,235.24 250.54,238.47 L 282.29,248.16 Q 301.08,253.8 309.25,263.21 Q 317.43,272.61 317.43,291.2 V L317.43,342.22 Q 317.43,359.6 309.88,368.39 Q 302.34,377.17 289.24,380.2 Q 276.14,383.23 258.76,383.43 Z M292.56,57.08 L328.01,67.23 L219.44,454.92 L183.99,444.77 Z",
-        ).toPath().apply { fillType = PathFillType.EvenOdd }
-        val slashPath = PathParser().parsePathString(
-            "M303.49,60.33 L318.07,64.67 L208.51,451.67 L193.93,447.33 Z",
-        ).toPath()
-        withTransform({ scale(k, k) }) {
-            drawPath(sPath, sColor)
-            drawPath(slashPath, slashColor)
-        }
-    }
-}
-
 /** Mark + bold "Sitra  \u25CF  <Tab>" + mode chip + logs icon. */
 @Composable
 private fun GNetTopBar(
@@ -381,8 +358,6 @@ private fun GNetTopBar(
                 .padding(horizontal = 20.dp, vertical = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            SitraMark(Modifier.size(28.dp))
-            Spacer(Modifier.size(8.dp))
             Text(
                 "Sitra  \u25CF  ${tab.label}",
                 style = MaterialTheme.typography.titleLarge,
