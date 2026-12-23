@@ -93,7 +93,7 @@ class ProxyService : Service() {
     private fun startForegroundCompat() {
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL, "G-net", NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(CHANNEL, "Sitra", NotificationManager.IMPORTANCE_LOW),
         )
         val openIntent = PendingIntent.getActivity(
             this, 0,
@@ -106,7 +106,7 @@ class ProxyService : Service() {
             PendingIntent.FLAG_IMMUTABLE,
         )
         val notification: Notification = Notification.Builder(this, CHANNEL)
-            .setContentTitle("G-net is running")
+            .setContentTitle("Sitra is running")
             .setContentText("Proxy core active")
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(openIntent)

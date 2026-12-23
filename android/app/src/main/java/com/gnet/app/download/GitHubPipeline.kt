@@ -206,7 +206,7 @@ object GitHubPipeline {
             setRequestProperty("Authorization", "Bearer ${config.pat}")
             setRequestProperty("Accept", "application/vnd.github+json")
             setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
-            setRequestProperty("User-Agent", "G-net")
+            setRequestProperty("User-Agent", "Sitra")
         }
 
     private fun request(
@@ -247,7 +247,7 @@ object GitHubPipeline {
                     connectTimeout = 20_000
                     readTimeout = 60_000
                     instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", "G-net")
+                    setRequestProperty("User-Agent", "Sitra")
                 }
             }
             val code = conn.responseCode

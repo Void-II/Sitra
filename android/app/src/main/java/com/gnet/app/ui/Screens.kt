@@ -495,7 +495,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         // No in-page header: the top bar already shows
-        // "G-net ● Settings".
+        // "Sitra ● Settings".
         // Appearance: theme (incl. AMOLED), dynamic color, accent.
         SectionLabel("Appearance")
         RelayCard {
@@ -803,7 +803,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         "VPN mode routes device traffic through the " +
                             "tunnel. Proxy mode uses the local ports " +
                             "below. If DNS is slow, set Android " +
-                            "Private DNS to Automatic/Off — G-net " +
+                            "Private DNS to Automatic/Off — Sitra " +
                             "handles DNS in VPN mode.",
                     )
                 }
@@ -840,7 +840,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
 
         SwitchCard(
             "Auto-connect on app start",
-            "Start the VPN/proxy as soon as G-net opens.",
+            "Start the VPN/proxy as soon as Sitra opens.",
             settings.autoConnect,
         ) { v -> vm.update { it.copy(autoConnect = v) } }
         // Local proxy ports.
@@ -909,7 +909,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 "proxy. On the other device set HTTP proxy " +
                 "${lanIp ?: "<this phone IP>"}:${settings.httpPort} " +
                 "or SOCKS5 ${lanIp ?: "<this phone IP>"}:" +
-                "${settings.socksPort}. Restart G-net after toggling.",
+                "${settings.socksPort}. Restart Sitra after toggling.",
             settings.listenAll,
         ) { v -> vm.update { it.copy(listenAll = v) } }
 
@@ -1036,7 +1036,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             ) {
                 SwitchRow(
                     "Block DNS-over-HTTPS (DoH)",
-                    "Reject known DoH hosts so browsers use G-net's " +
+                    "Reject known DoH hosts so browsers use Sitra's " +
                         "DNS instead of leaking queries around it.",
                     settings.blockDoh,
                 ) { v -> vm.update { it.copy(blockDoh = v) } }
@@ -1046,7 +1046,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 SwitchRow(
                     "Block QUIC (UDP/443)",
                     "Drop QUIC in VPN mode; apps fall back to " +
-                        "TCP/443, which G-net can route.",
+                        "TCP/443, which Sitra can route.",
                     settings.blockQuic,
                 ) { v -> vm.update { it.copy(blockQuic = v) } }
                 HorizontalDivider(
@@ -2515,7 +2515,7 @@ fun LogsScreen(showHeader: Boolean = true) {
             IconButton(onClick = {
                 val send = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
-                    putExtra(Intent.EXTRA_SUBJECT, "G-net logs")
+                    putExtra(Intent.EXTRA_SUBJECT, "Sitra logs")
                     putExtra(Intent.EXTRA_TEXT, lines.joinToString("\n"))
                 }
                 runCatching {

@@ -1,6 +1,6 @@
-# G-net
+# Sitra
 
-Free DPI bypass with selectable outbounds. The G-net client talks to your own
+Free DPI bypass with selectable outbounds. The Sitra client talks to your own
 Google Apps Script (SNI-fronted as `www.google.com`), the script relays to
 your Cloudflare Worker, and the Worker fetches the target through an outbound
 you choose **per request**: direct, an HTTP proxy, a SOCKS5 proxy, or a
@@ -8,7 +8,7 @@ VLESS-over-WebSocket config.
 
 Inspired by [MasterHttpRelayVPN](https://github.com/masterking32/MasterHttpRelayVPN)
 and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-RUST)
-(MIT). G-net code is written fresh; the relay pattern is theirs.
+(MIT). Sitra code is written fresh; the relay pattern is theirs.
 
 > Backend (this folder): `Code.gs` + `worker.js` + `wrangler.toml` +
 > logo + tests. Tunnel mode (raw TCP via Durable Objects) shipped in
@@ -33,7 +33,7 @@ and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-R
 > platform dynamic color, no accent picker).
 
 > **v0.7.0 (app only, no backend redeploy):** Mahdi's Figma redesign —
-> G-net branding with B3 loop-G logo, bottom nav VPN / Downloader /
+> Sitra branding with B3 loop-G logo, bottom nav VPN / Downloader /
 > Telegram / Settings / About, logs icon in the top bar, VPN tab with
 > hero + Ping, dual Google/Cloudflare quota card, Routing and Setup
 > (CA Certificate / Deployments / Outbounds) accordions, dynamic color
@@ -47,7 +47,7 @@ and its Rust port [mhrv-rs](https://github.com/therealaleph/MasterHttpRelayVPN-R
 
 ```
 ┌────────────┐  TLS, SNI=www.google.com   ┌──────────────────┐
-│ G-net app  │ ─────────────────────────▶ │ Google edge      │
+│ Sitra app  │ ─────────────────────────▶ │ Google edge      │
 │ (MITM CA,  │   Host: script.google.com  │  └▶ Apps Script  │
 │  HTTP/     │ ◀───────────────────────── │     (Code.gs)    │
 │  SOCKS5)   │      JSON envelope         └────────┬─────────┘
@@ -131,7 +131,7 @@ Dashboard-paste alternative (no tunnel):
 4. Add a second Worker **secret** `ADMIN_KEY` (different from `AUTH_KEY`)
    for the management API. If unset, the API falls back to `AUTH_KEY`.
 5. Note the Worker URL, e.g. `https://g-net.<you>.workers.dev/`.
-   A GET on it returns `G-net worker` (health check / decoy).
+   A GET on it returns `Sitra worker` (health check / decoy).
 6. Add your first proxy via the API (or later from the app) — see
    [Management API](#management-api-kv-backed-outbounds). Static
    definitions in the `OUTBOUNDS` object / env `OUTBOUNDS_JSON` still
@@ -151,7 +151,7 @@ Dashboard-paste alternative (no tunnel):
 
 ### 3. Client
 
-Give the G-net app (phase 2) / any mhrv-compatible client:
+Give the Sitra app (phase 2) / any mhrv-compatible client:
 
 - Apps Script **Deployment ID** (one per Google account; more accounts =
   more quota/concurrency),
@@ -525,7 +525,7 @@ here.
 ## Credits
 
 Relay concept and Apps Script pattern: masterking32 (MasterHttpRelayVPN),
-therealaleph (mhrv-rs, MIT). G-net is an independent implementation.
+therealaleph (mhrv-rs, MIT). Sitra is an independent implementation.
 
 ## v0.5.0 notes
 
@@ -610,7 +610,7 @@ therealaleph (mhrv-rs, MIT). G-net is an independent implementation.
 
 - **Leaf issuer DN bug fixed:** leaves were minted with
   `X500Name(caCert.subjectX500Principal.name)`. Java renders the CA
-  subject as `O=G-net,CN=G-net CA` and BouncyCastle re-encoded the RDNs
+  subject as `O=Sitra,CN=Sitra CA` and BouncyCastle re-encoded the RDNs
   in that (reversed) order, so the leaf issuer never byte-matched the
   CA subject and chain building failed for every HTTPS site
   (`CERTIFICATE_UNKNOWN`), even with the CA installed. Issuer is now
@@ -760,7 +760,7 @@ Honest caveats:
 - Telegram: built-in TDLib client (io.github.tdlib-android:core:0.1.6,
   pinned, arm64-v8a only; APK grows ~21MB). Enter your own api_id /
   api_hash from my.telegram.org in the Telegram tab (stored encrypted).
-  With "Via G-net proxy" on, TDLib connects through the local SOCKS5
+  With "Via Sitra proxy" on, TDLib connects through the local SOCKS5
   proxy before login. Trust note: this is a young single-maintainer
   prebuilt native library holding a Telegram session; it is pinned and
   never auto-upgraded. Escape hatch is building TDLib from source.
@@ -972,7 +972,7 @@ Honest caveats:
 - **Utilities tab** replaces the Downloader/Telegram tabs:
   Browser (inactive), Downloader, Telegram, Cloudflare (new),
   GitHub (inactive), Email (inactive). Each utility has a persisted
-  "Use G-net" switch: on routes its calls through the relay
+  "Use Sitra" switch: on routes its calls through the relay
   envelope + selected outbound, off connects directly from the app
   (applied by Cloudflare and Telegram; Downloader behavior
   unchanged, switch stored).
@@ -1004,12 +1004,12 @@ Honest caveats:
   workers.dev domain on/off switch.
 - KV value write fixed: body now sent as application/octet-stream
   (text/plain was rejected by the CF API).
-- "Use G-net" switches persist in their own DataStore key with
+- "Use Sitra" switches persist in their own DataStore key with
   immediate atomic writes, so stale whole-settings snapshots can
   no longer flip them back on.
 - Telegram: Export/Logout in the account box, Refresh in header.
   Downloader/Telegram headers unified with Cloudflare style.
-- Top bar shows bold "G-net ● <Tab>"; in-page About/Settings/
+- Top bar shows bold "Sitra ● <Tab>"; in-page About/Settings/
   Utilities headers removed.
 - No backend redeploy needed.
 
@@ -1021,8 +1021,8 @@ Honest caveats:
   gains a Stop button per item (Telegram client, downloader jobs,
   AI generation; Cloudflare requests finish on their own).
 - AI utility: Workers AI chat with the active Cloudflare account
-  token, model picker, Use G-net switch respected.
-- Bigger bold "G-net ● Tab" top bar. New Script tab next to VPN
+  token, model picker, Use Sitra switch respected.
+- Bigger bold "Sitra ● Tab" top bar. New Script tab next to VPN
   holds Routing, Setup and Google IP scan; VPN tab gets a
   redesigned connection card and a Connect/Disconnect FAB.
 - Local proxy HTTP/SOCKS5 ports + Save now share one row.

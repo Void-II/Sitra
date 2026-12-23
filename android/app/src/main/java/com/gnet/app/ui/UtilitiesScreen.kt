@@ -73,7 +73,7 @@ private val UTILITIES = listOf(
         "browser", "Browser", Icons.Outlined.Language,
         UtilityPage.BROWSER,
         "Complete simple browser: tabs, homepage search, " +
-            "request builder and API tools. Use G-net on routes " +
+            "request builder and API tools. Use Sitra on routes " +
             "it through the local proxy and relay (no CA needed); " +
             "off is direct.",
     ),
@@ -87,7 +87,7 @@ private val UTILITIES = listOf(
         "telegram", "Telegram", Icons.Outlined.Send,
         UtilityPage.TELEGRAM,
         "Telegram client (Telethon) over the relay, or direct " +
-            "when Use G-net is off. Multiple accounts supported.",
+            "when Use Sitra is off. Multiple accounts supported.",
     ),
     UtilityEntry(
         "cloudflare", "Cloudflare", Icons.Outlined.Cloud,
@@ -99,7 +99,7 @@ private val UTILITIES = listOf(
         "ai", "AI", Icons.Outlined.AutoAwesome,
         UtilityPage.AI,
         "Chat with Cloudflare Workers AI models using the active " +
-            "Cloudflare account. Follows its own Use G-net switch.",
+            "Cloudflare account. Follows its own Use Sitra switch.",
     ),
     UtilityEntry(
         "github", "GitHub", Icons.Outlined.Code, null,
@@ -109,7 +109,7 @@ private val UTILITIES = listOf(
         "email", "Email", Icons.Outlined.Email,
         UtilityPage.EMAIL,
         "Gmail through your own Apps Script (GmailApp bridge in " +
-            "Code.gs), one deployment per account. Use G-net on " +
+            "Code.gs), one deployment per account. Use Sitra on " +
             "routes it through the relay and selected outbound; " +
             "off is direct HTTPS.",
     ),
@@ -117,7 +117,7 @@ private val UTILITIES = listOf(
 
 /**
  * Utilities tab: section list, each opening its page. Every utility
- * has a persisted "Use G-net" switch: on routes its network calls
+ * has a persisted "Use Sitra" switch: on routes its network calls
  * through the relay envelope, off connects directly from the app
  * (applied by Cloudflare and Telegram; stored for the rest).
  */
@@ -182,7 +182,7 @@ fun UtilitiesScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // No in-page header: the top bar already shows
-            // "G-net \u25CF Utilities".
+            // "Sitra \u25CF Utilities".
             Spacer(Modifier.height(4.dp))
             stopNotice?.let { notice ->
                 RelayCard {
@@ -287,7 +287,7 @@ fun UtilitiesScreen(
                                 enabled = entry.page != null,
                             )
                             Text(
-                                "Use G-net",
+                                "Use Sitra",
                                 style = MaterialTheme.typography
                                     .labelSmall,
                                 color = MaterialTheme.colorScheme

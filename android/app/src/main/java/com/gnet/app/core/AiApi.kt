@@ -56,7 +56,7 @@ object AiCatalog {
         "synthwave" to ", synthwave retro 80s style, neon grid, sunset gradient, chrome",
         "comic" to ", comic book art, bold ink outlines, halftone dots, vibrant pop colors",
     )
-    const val SYSTEM = "You are a helpful personal AI assistant in the G-net app. " +
+    const val SYSTEM = "You are a helpful personal AI assistant in the Sitra app. " +
         "Write Markdown: bold key parts, inline code for commands/paths/IDs, fenced code blocks, " +
         "short headings, bullet lists, small tables, > quote for key takeaway. Math as LaTeX. " +
         "Match the user's language, be direct. To give a downloadable file emit a fenced block " +
@@ -64,7 +64,7 @@ object AiCatalog {
         "marked unavailable."
 }
 
-/** Generic HTTP honoring Use-G-net (relay envelope vs direct). */
+/** Generic HTTP honoring Use-Sitra (relay envelope vs direct). */
 class AiHttp(private val settings: GNetSettings, private val useGnet: Boolean) {
     data class Resp(val status: Int, val body: ByteArray, val headers: Map<String, String>) {
         val text get() = body.toString(Charsets.UTF_8)

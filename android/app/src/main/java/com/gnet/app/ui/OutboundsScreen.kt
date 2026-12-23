@@ -108,7 +108,7 @@ fun OutboundsScreen(
         if (!embedded) {
             PageHeader(
                 "Outbounds",
-                "Manage the routes available to G-net.",
+                "Manage the routes available to Sitra.",
             )
         }
 

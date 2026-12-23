@@ -49,7 +49,7 @@ import javax.net.ssl.SSLSocketFactory
  * are generated on-device and stored ONLY in app-private storage
  * (filesDir/ca). Nothing is shipped with the app, nothing is shared between
  * users, and the private key never leaves the device. The user installs
- * ca.crt as a trusted root (guided from Settings); after that, G-net mints
+ * ca.crt as a trusted root (guided from Settings); after that, Sitra mints
  * short-lived per-domain leaf certificates on the fly for MITM.
  */
 class CaManager(private val context: Context) {
@@ -152,7 +152,7 @@ class CaManager(private val context: Context) {
         caDir.mkdirs()
         val keyPair = ecKeyPair()
         val now = System.currentTimeMillis()
-        val subject = X500Name("CN=G-net CA, O=G-net")
+        val subject = X500Name("CN=Sitra CA, O=Sitra")
         val builder = JcaX509v3CertificateBuilder(
             subject,
             BigInteger(64, random).or(BigInteger.ONE),
@@ -247,9 +247,9 @@ class CaManager(private val context: Context) {
         val now = System.currentTimeMillis()
         // Issuer MUST be the CA subject DN byte-for-byte. Do NOT round-trip
         // through subjectX500Principal.name: Java renders it
-        // "O=G-net,CN=G-net CA" and BouncyCastle's X500Name(String) then
+        // "O=Sitra,CN=Sitra CA" and BouncyCastle's X500Name(String) then
         // encodes the RDNs in that order — reversed vs the CA subject
-        // ("CN=G-net CA, O=G-net" as built in generate()). The leaf
+        // ("CN=Sitra CA, O=Sitra" as built in generate()). The leaf
         // signature was valid but the issuer DN never matched the CA
         // subject, so chain building failed for EVERY site and clients
         // sent CERTIFICATE_UNKNOWN (verified: openssl error 20 /

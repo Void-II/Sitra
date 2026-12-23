@@ -14,7 +14,7 @@ import java.net.URLEncoder
 /**
  * Cloudflare API v4 client for Utilities -> Cloudflare.
  *
- * Transport follows the utility's "Use G-net" switch: on = one
+ * Transport follows the utility's "Use Sitra" switch: on = one
  * relay-envelope item per API call through the selected outbound
  * (api.cloudflare.com may be unreachable directly on restricted
  * networks); off = direct HTTPS from the app. The API token rides

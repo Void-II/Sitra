@@ -209,7 +209,7 @@ object Probes {
                 val result = relay.fetch(
                     RelayItem(
                         url = url, method = "GET",
-                        headers = mapOf("User-Agent" to "G-net self-test"),
+                        headers = mapOf("User-Agent" to "Sitra self-test"),
                         body = null, contentType = null,
                         outbound = ob,
                         outboundIsInline = ob != SCRIPT_DIRECT_ID &&
@@ -253,7 +253,7 @@ object Probes {
                 RelayItem(
                     url = "https://example.com/",
                     method = "GET",
-                    headers = mapOf("User-Agent" to "G-net test"),
+                    headers = mapOf("User-Agent" to "Sitra test"),
                     body = null,
                     contentType = null,
                     outbound = outbound.inlineJson ?: outbound.id,

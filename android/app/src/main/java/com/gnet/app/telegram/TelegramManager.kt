@@ -432,7 +432,7 @@ private fun JSONObject.toProfile(): TgProfile = TgProfile(
  */
 class RelayBridge(
     private val settings: GNetSettings,
-    /** Utilities "Use G-net" switch: false = direct HTTPS POST to
+    /** Utilities "Use Sitra" switch: false = direct HTTPS POST to
      *  the web DC from the app, no relay envelope. */
     private val useGnet: Boolean = true,
 ) {
@@ -578,7 +578,7 @@ class RelayBridge(
         throw failure
     }
 
-    /** Direct apiw1 POST (Use G-net off). Same packet bytes; the
+    /** Direct apiw1 POST (Use Sitra off). Same packet bytes; the
      *  DC sees the phone's own IP. */
     private fun postDirect(url: String, body: ByteArray): ByteArray {
         val dc = url.substringAfter("://").substringBefore('/')
@@ -634,7 +634,7 @@ class RelayBridge(
 }
 
 /**
- * Telethon (embedded CPython via Chaquopy) over the G-net relay.
+ * Telethon (embedded CPython via Chaquopy) over the Sitra relay.
  * Python starts lazily on first Telegram-tab use, never at app
  * startup. Session string is stored KeyStore-encrypted.
  */
@@ -1590,7 +1590,7 @@ object TelegramManager {
         }
     }
 
-    /** Copy a cached file into Downloads/g-net (all file types).
+    /** Copy a cached file into Downloads/Sitra (all file types).
      *  API 29+ via MediaStore RELATIVE_PATH Download/g-net;
      *  older APIs write the public Downloads folder directly
      *  (needs the legacy storage permission, so it can fail
@@ -1618,7 +1618,7 @@ object TelegramManager {
                         put(
                             MediaStore.Downloads.RELATIVE_PATH,
                             Environment.DIRECTORY_DOWNLOADS +
-                                "/g-net",
+                                "/Sitra",
                         )
                         put(MediaStore.Downloads.IS_PENDING, 1)
                     }
@@ -1653,13 +1653,13 @@ object TelegramManager {
                             .getExternalStoragePublicDirectory(
                                 Environment.DIRECTORY_DOWNLOADS,
                             ),
-                        "g-net",
+                        "Sitra",
                     ).apply { mkdirs() }
                     source.copyTo(
                         File(dir, displayName), overwrite = true,
                     )
                 }
-                _notice.value = "Saved to Downloads/g-net"
+                _notice.value = "Saved to Downloads/Sitra"
                 LogStore.log(
                     "telegram", "saved $displayName to Downloads",
                 )
@@ -1757,7 +1757,7 @@ object TelegramManager {
         call("sign_up", code.trim(), firstName.trim(), lastName.trim())
 
     /**
-     * Log out the active account from G-net. By default this
+     * Log out the active account from Sitra. By default this
      * is LOCAL ONLY: the session stays valid server-side (it
      * can be re-imported / used elsewhere); only the local
      * copy + cached chats/messages/media/meta are removed.

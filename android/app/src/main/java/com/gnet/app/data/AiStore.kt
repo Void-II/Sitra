@@ -192,7 +192,7 @@ object AiStore {
             .put("errors", d.errors).put("keys", ks).toString()).apply()
     }
 
-    /** Save bytes to Downloads/g-net; returns display path or throws. */
+    /** Save bytes to Downloads/Sitra; returns display path or throws. */
     fun saveToDownloads(c: Context, name: String, bytes: ByteArray,
                         mime: String): String {
         val safe = name.substringAfterLast('/').substringAfterLast('\\')
@@ -202,7 +202,7 @@ object AiStore {
                 put(MediaStore.Downloads.DISPLAY_NAME, safe)
                 put(MediaStore.Downloads.MIME_TYPE, mime)
                 put(MediaStore.Downloads.RELATIVE_PATH,
-                    Environment.DIRECTORY_DOWNLOADS + "/g-net")
+                    Environment.DIRECTORY_DOWNLOADS + "/Sitra")
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
             val uri = c.contentResolver.insert(
@@ -214,10 +214,10 @@ object AiStore {
             c.contentResolver.update(uri, values, null, null)
         } else {
             val dir = File(Environment.getExternalStoragePublicDirectory(
-                Environment.DIRECTORY_DOWNLOADS), "g-net").apply { mkdirs() }
+                Environment.DIRECTORY_DOWNLOADS), "Sitra").apply { mkdirs() }
             File(dir, safe).writeBytes(bytes)
         }
-        return "Downloads/g-net/$safe"
+        return "Downloads/Sitra/$safe"
     }
 
     fun cacheFile(c: Context, name: String, bytes: ByteArray): File {

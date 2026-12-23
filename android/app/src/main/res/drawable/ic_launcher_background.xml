@@ -1,26 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Dark purple gradient tile behind the shield+G mark (logo.svg bg + glow). -->
-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
-    <item>
-        <shape android:shape="rectangle">
-            <gradient
-                android:type="linear"
-                android:angle="315"
-                android:startColor="#27104A"
-                android:centerColor="#150830"
-                android:endColor="#0C0518" />
-        </shape>
-    </item>
-    <item>
-        <shape android:shape="rectangle">
-            <gradient
-                android:type="radial"
-                android:centerX="0.32"
-                android:centerY="0.18"
-                android:gradientRadius="82%"
-                android:startColor="#387C3AED"
-                android:centerColor="#147C3AED"
-                android:endColor="#007C3AED" />
-        </shape>
-    </item>
-</layer-list>
+<!-- Sitra launcher background: solid gray from chosen icon. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <solid android:color="#4B5563" />
+</shape>

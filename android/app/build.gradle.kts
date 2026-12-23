@@ -10,11 +10,11 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.gnet.app"
+        applicationId = "com.sitra.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 50
-        versionName = "0.16.1"
+        versionCode = 51
+        versionName = "0.17.0"
         // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }

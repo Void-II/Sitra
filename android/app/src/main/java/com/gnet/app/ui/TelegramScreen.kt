@@ -244,7 +244,7 @@ fun TelegramScreen(vm: GNetViewModel) {
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        "This removes the account from G-net: " +
+                        "This removes the account from Sitra: " +
                             "the saved session and cached chats " +
                             "and media on this phone are deleted. " +
                             "The session itself stays valid, so " +
@@ -407,9 +407,9 @@ fun TelegramScreen(vm: GNetViewModel) {
         UtilityPageHeader(
             "Telegram",
             if (settings.useGnetFor("telegram")) {
-                "Chats through the G-net relay."
+                "Chats through the Sitra relay."
             } else {
-                "Chats direct from the app (Use G-net off)."
+                "Chats direct from the app (Use Sitra off)."
             },
         ) {
             if (auth == TgAuth.READY || chats.isNotEmpty()) {

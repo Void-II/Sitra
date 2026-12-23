@@ -21,6 +21,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.requiredHeight
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -131,11 +132,11 @@ import java.util.concurrent.Executor
 /**
  * Utilities -> Browser: complete simple browser.
  *
- * Purpose: pages ride the app's local HTTP proxy (Use G-net on)
+ * Purpose: pages ride the app's local HTTP proxy (Use Sitra on)
  * -> relay -> selected outbound, so browsing needs no CA
  * installation in other apps / system store. The WebView itself
  * terminates TLS normally; the local proxy only tunnels.
- * Use G-net off = direct from the app, proxy override cleared.
+ * Use Sitra off = direct from the app, proxy override cleared.
  * ProxyController is process-wide; this is the only WebView user
  * and the override is cleared on dispose.
  * Request builder + API tools use the relay envelope directly
@@ -289,7 +290,7 @@ internal fun normalizeBrowserUrl(raw: String, engine: String = "Google"): String
     return if (hostLike) "https://$text" else searchUrl(engine, text)
 }
 
-/** HTTP for request builder / tools / downloads, per Use-G-net. */
+/** HTTP for request builder / tools / downloads, per Use-Sitra. */
 private class BrowserHttp(
     private val settings: GNetSettings,
     private val useGnet: Boolean,
@@ -488,7 +489,7 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                                     "relay/outbound could not resolve it."
                             WebViewClient.ERROR_CONNECT ->
                                 "Connection failed. " + if (useGnet && !proxyRunning)
-                                    "Use G-net is on but the local proxy is not running."
+                                    "Use Sitra is on but the local proxy is not running."
                                     else "The site or outbound refused the connection."
                             WebViewClient.ERROR_TIMEOUT ->
                                 "Timed out. The relay path is slow or the site is down."
@@ -806,9 +807,9 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                 }
                 if (useGnet && !proxyRunning) {
                     Text(
-                        "Use G-net is on but the local proxy is not running. " +
+                        "Use Sitra is on but the local proxy is not running. " +
                             "Connect the VPN (or start the local proxy), or " +
-                            "turn Use G-net off for Browser in Utilities.",
+                            "turn Use Sitra off for Browser in Utilities.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall,
                     )
@@ -851,11 +852,11 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                             tab = tab, desktop = desktop, zoomPct = zoomPct,
                             routeTag = when {
                                 !useGnet -> "direct"
-                                proxyRunning -> "via G-net proxy"
+                                proxyRunning -> "via Sitra proxy"
                                 else -> "proxy not running"
                             },
                             routeInfo = "Complete simple browser. With " +
-                                "Use G-net on, pages go through the app's " +
+                                "Use Sitra on, pages go through the app's " +
                                 "local HTTP proxy (127.0.0.1:" +
                                 "${settings.httpPort}), then the relay " +
                                 "and selected outbound — no CA " +
@@ -996,7 +997,7 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                         BrowserPanel.TOOLS -> ApiToolsPanel(
                             http = { http() }, scope = scope,
                             routeLabel = if (useGnet)
-                                "via G-net relay/outbound" else "direct",
+                                "via Sitra relay/outbound" else "direct",
                             onClose = { panel = BrowserPanel.NONE },
                             onNotice = { notice = it },
                             registerJob = { toolJob = it },
@@ -1560,7 +1561,7 @@ private fun RequestBuilderPanel(
                     // Rectangular method dropdown selector.
                     OutlinedButton(onClick = { methodMenu = true },
                         shape = RectShape,
-                        modifier = Modifier.height(56.dp),
+                        modifier = Modifier.requiredHeight(56.dp),
                         contentPadding = PaddingValues(
                             horizontal = 12.dp, vertical = 0.dp)) {
                         Text(method)
@@ -1728,8 +1729,8 @@ private fun ApiToolsPanel(
                 "Resolver asks ip-api's EDNS echo for a fresh random " +
                     "hostname, so the answer names the DNS resolver " +
                     "that looked it up on this route (" + routeLabel +
-                    ", per the Use G-net switch) — the relay/outbound's " +
-                    "resolver with G-net on, this network's resolver " +
+                    ", per the Use Sitra switch) — the relay/outbound's " +
+                    "resolver with Sitra on, this network's resolver " +
                     "with it off. It also shows the HTTPS egress IP " +
                     "and Google's DoH resolver egress as a cross-check. " +
                     "It does not prove which resolver the WebView or " +
@@ -1935,11 +1936,11 @@ private fun ApiToolsPanel(
                     OutlinedTextField(dnsName, { dnsName = it },
                         label = { Text("Domain") }, singleLine = true,
                         shape = RectShape,
-                        modifier = Modifier.weight(1f).height(56.dp))
+                        modifier = Modifier.weight(1f).requiredHeight(56.dp))
                     Box {
                         OutlinedButton(onClick = { dnsTypeMenu = true },
                             shape = RectShape,
-                            modifier = Modifier.height(56.dp),
+                            modifier = Modifier.requiredHeight(56.dp),
                             contentPadding = PaddingValues(
                                 horizontal = 12.dp, vertical = 0.dp)) {
                             Text(dnsType, maxLines = 1)
@@ -1990,7 +1991,7 @@ private fun ApiToolsPanel(
                         shape = RectShape,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Uri),
-                        modifier = Modifier.weight(1f).height(56.dp))
+                        modifier = Modifier.weight(1f).requiredHeight(56.dp))
                     ToolButton("Check", "url-check", busyId,
                         height = 56.dp) {
                         run("url-check", "URL check") {
@@ -2049,7 +2050,7 @@ private fun ToolButton(label: String, id: String, busyId: String?,
     }
     if (selected) {
         Button(onClick = onClick, enabled = busyId == null,
-            shape = RectShape, modifier = Modifier.height(height),
+            shape = RectShape, modifier = Modifier.requiredHeight(height),
             colors = ButtonDefaults.buttonColors(
                 containerColor = MaterialTheme.colorScheme.onSurface,
                 contentColor = MaterialTheme.colorScheme.surface),
@@ -2057,7 +2058,7 @@ private fun ToolButton(label: String, id: String, busyId: String?,
         ) { content() }
     } else {
         OutlinedButton(onClick = onClick, enabled = busyId == null,
-            shape = RectShape, modifier = Modifier.height(height),
+            shape = RectShape, modifier = Modifier.requiredHeight(height),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
         ) { content() }
     }

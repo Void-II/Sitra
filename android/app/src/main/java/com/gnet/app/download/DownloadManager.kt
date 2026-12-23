@@ -590,7 +590,7 @@ object DownloadManager {
                     connectTimeout = 20_000
                     readTimeout = 120_000
                     instanceFollowRedirects = false
-                    setRequestProperty("User-Agent", "G-net")
+                    setRequestProperty("User-Agent", "Sitra")
                 }
             val code = conn.responseCode
             if (code in 301..308) {
@@ -817,7 +817,7 @@ object DownloadManager {
         val item = RelayItem(
             url = job.url,
             method = "GET",
-            headers = headers + mapOf("User-Agent" to "G-net"),
+            headers = headers + mapOf("User-Agent" to "Sitra"),
             body = null,
             contentType = null,
             followRedirects = true,

@@ -40,7 +40,7 @@ class SettingsStore(private val context: Context) {
     // never reset or clobber the cumulative counters.
     private val totalBytesUpKey = longPreferencesKey("total_bytes_up")
     private val totalBytesDownKey = longPreferencesKey("total_bytes_down")
-    // Per-utility "Use G-net" switches live in their own key, NOT in
+    // Per-utility "Use Sitra" switches live in their own key, NOT in
     // the settings JSON: whole-settings saves are debounced snapshots
     // taken from UI state, so a stale snapshot (or a stale flow
     // emission landing after the UI's edit-guard window) could
@@ -88,7 +88,7 @@ class SettingsStore(private val context: Context) {
     }
 
     /**
-     * Persist one utility's "Use G-net" switch immediately and
+     * Persist one utility's "Use Sitra" switch immediately and
      * atomically (read-modify-write of just its own key), instead of
      * waiting for the debounced whole-settings save. The in-process
      * copy is updated first so no in-flight settings snapshot can

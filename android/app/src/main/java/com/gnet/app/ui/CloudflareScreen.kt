@@ -65,7 +65,7 @@ import org.json.JSONObject
 /**
  * Utilities -> Cloudflare: manage Workers, KV, D1, bindings/secrets
  * and domains with a saved API token (multi-account, encrypted).
- * Calls follow the utility's Use G-net switch. Scope: single-file
+ * Calls follow the utility's Use Sitra switch. Scope: single-file
  * module Workers; D1 explore is tables + SQL console; secret values
  * are write-only (names listed), matching the Cloudflare API.
  */
@@ -159,7 +159,7 @@ fun CloudflareScreen(vm: GNetViewModel, onBack: () -> Unit) {
                     "dash.cloudflare.com, My Profile, API Tokens, " +
                     "with Workers Scripts, Workers KV Storage, D1 " +
                     "and Zone read permissions. Calls follow the " +
-                    "Use G-net switch for this utility.",
+                    "Use Sitra switch for this utility.",
             )
         }
         error?.let {
@@ -634,7 +634,7 @@ private fun CfHome(
                                 "export default {\n" +
                                     "  async fetch(request) {\n" +
                                     "    return new Response" +
-                                    "(\"Hello from G-net\");\n" +
+                                    "(\"Hello from Sitra\");\n" +
                                     "  }\n};\n",
                             ),
                         )

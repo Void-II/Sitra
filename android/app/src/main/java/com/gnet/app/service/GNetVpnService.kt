@@ -117,7 +117,7 @@ class GNetVpnService : VpnService() {
             }
         }
         val builder = Builder()
-            .setSession("G-net")
+            .setSession("Sitra")
             .setMtu(MTU)
             .addAddress(VPN_ADDR, 32)
             .addRoute("0.0.0.0", 0)

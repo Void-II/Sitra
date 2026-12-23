@@ -183,7 +183,7 @@ data class GNetSettings(
     val accentSeed: String = "",
     /** Cloudflare Workers free-plan requests/day assumption. */
     val cfQuotaPerDay: Int = 100_000,
-    /** Per-utility "Use G-net" switch (Utilities tab): true routes
+    /** Per-utility "Use Sitra" switch (Utilities tab): true routes
      *  the utility's network calls through the relay envelope,
      *  false connects directly from the app. Missing = true (first
      *  run). Persisted authoritatively in its own DataStore key by

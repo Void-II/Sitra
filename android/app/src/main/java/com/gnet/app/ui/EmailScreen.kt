@@ -106,7 +106,7 @@ import java.util.Locale
  * (Code.gs `mail` ops). One account = one script deployment running
  * as that Gmail account (name + script URL + AUTH_KEY, encrypted).
  * Lists/threads cache on disk for instant open; the header tag shows
- * last-fetch age. Transport follows the Use G-net switch (relay
+ * last-fetch age. Transport follows the Use Sitra switch (relay
  * envelope via the selected outbound, or direct HTTPS).
  */
 private sealed interface EmailPage {

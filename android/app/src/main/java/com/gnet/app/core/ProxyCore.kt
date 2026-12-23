@@ -147,7 +147,7 @@ class ProxyCore(
                 settings.blockDoh && isDohHost(host)
             ) {
                 logDohBlocked(host, "CONNECT")
-                HttpUtil.writeSimple(out, 403, "G-net: DoH blocked")
+                HttpUtil.writeSimple(out, 403, "Sitra: DoH blocked")
                 return
             }
             out.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray())
@@ -159,14 +159,14 @@ class ProxyCore(
         // Plain HTTP, absolute-form target.
         val uri = runCatching { URI(request.target) }.getOrNull()
         if (uri == null || uri.host == null) {
-            HttpUtil.writeSimple(out, 400, "G-net: expected absolute-form URL or CONNECT")
+            HttpUtil.writeSimple(out, 400, "Sitra: expected absolute-form URL or CONNECT")
             return
         }
         if (!settings.isPassthrough(uri.host) &&
             settings.blockDoh && isDohHost(uri.host)
         ) {
             logDohBlocked(uri.host, "plain HTTP")
-            HttpUtil.writeSimple(out, 403, "G-net: DoH blocked")
+            HttpUtil.writeSimple(out, 403, "Sitra: DoH blocked")
             return
         }
         val response = dispatchHttp(
@@ -381,7 +381,7 @@ class ProxyCore(
             }
             // Bytes may already be consumed by the failed handshake; a clean
             // fallback isn't possible on this connection. Close it — apps
-            // that pin certs should bypass G-net or use upstream raw mode
+            // that pin certs should bypass Sitra or use upstream raw mode
             // via SOCKS with a non-TLS first byte. (Documented limitation.)
             StatsStore.onError("MITM failed for $host")
             return
@@ -403,7 +403,7 @@ class ProxyCore(
                 } else {
                     HttpUtil.writeSimple(
                         sslOut, 501,
-                        "G-net: WebSocket not supported in Apps Script relay mode",
+                        "Sitra: WebSocket not supported in Apps Script relay mode",
                     )
                 }
                 return

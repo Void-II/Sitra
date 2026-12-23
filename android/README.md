@@ -1,4 +1,4 @@
-# G-net Android
+# Sitra Android
 
 Native Kotlin rewrite (not a fork of mhrv-rs). Jetpack Compose + Material 3,
 clean UI, orange accent, light + dark. Logo matches `../logo.svg`
@@ -84,7 +84,7 @@ attaches the APK to a GitHub Release on `v*` tags.
       IPv6 not routed (no v6 route; apps fall back to IPv4).
 - [ ] MITM failure fallback: if an app pins certificates / rejects the
       user CA, that connection is closed (handshake bytes are consumed).
-      Such apps need to bypass G-net; browsers work after CA install.
+      Such apps need to bypass Sitra; browsers work after CA install.
       Android 7+: only apps trusting user CAs (Chrome/Firefox) MITM;
       others get raw-TCP treatment only when they speak non-TLS or via
       upstream — same platform limitation as mhrv-rs.

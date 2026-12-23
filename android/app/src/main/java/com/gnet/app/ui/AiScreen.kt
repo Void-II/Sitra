@@ -68,7 +68,7 @@ private data class Attachment(val name: String, val mime: String, val bytes: Byt
  * Utilities -> AI: full AI suite adapted from Mahdi's Telegram bot.
  * Chat (CF + Groq), vision, image generation with styles, voice
  * in/out, translation, usage ledger, Groq key management. All calls
- * follow the "ai" Use G-net switch; Stop cancels the in-flight job.
+ * follow the "ai" Use Sitra switch; Stop cancels the in-flight job.
  */
 @Composable
 fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
@@ -436,7 +436,7 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
             title = "AI",
             info = "Chat, vision, images, voice and translation on " +
                 "Cloudflare Workers AI (active account) plus optional " +
-                "Groq keys. Requests follow the AI Use G-net switch.",
+                "Groq keys. Requests follow the AI Use Sitra switch.",
             actions = {
                 if (tab == "Chat" && messages.isNotEmpty()) {
                     IconButton(onClick = {
@@ -762,7 +762,7 @@ fun AiScreen(vm: GNetViewModel, stopToken: Int, onOpenCloudflare: () -> Unit) {
                             }) {
                                 Icon(Icons.Outlined.Download, null,
                                     Modifier.size(16.dp))
-                                Text(" Save to Downloads/g-net")
+                                Text(" Save to Downloads/Sitra")
                             }
                             OutlinedButton(shape = PillShape,
                                 onClick = { imageFull = true }) {

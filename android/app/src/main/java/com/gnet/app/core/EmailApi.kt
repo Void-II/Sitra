@@ -105,7 +105,7 @@ data class MailOutgoingAttachment(
  * bridge (Code.gs `mail` ops). One [MailAccount] = one script
  * deployment running as that Gmail account.
  *
- * Transport follows the utility's "Use G-net" switch: on = the mail
+ * Transport follows the utility's "Use Sitra" switch: on = the mail
  * envelope {k, mail, ...} is POSTed to the script URL as one relay
  * item through the selected outbound (the Worker / script-direct
  * fetch follows the Apps Script 302 to googleusercontent as a GET,
