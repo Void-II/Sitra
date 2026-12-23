@@ -112,7 +112,6 @@ import com.gnet.app.data.StatsStore
 import com.gnet.app.data.TrafficTotalsStore
 import com.gnet.app.service.ProxyService
 import com.gnet.app.telegram.TelegramManager
-import com.gnet.app.telegram.TgAuth
 import kotlinx.coroutines.delay
 
 enum class Tab(val label: String, val icon: ImageVector) {
@@ -183,15 +182,18 @@ fun GNetRoot(vm: GNetViewModel) {
     // here can step chat -> dialogs before anything else. (A
     // BackHandler inside TelegramScreen would be registered later
     // and would wrongly win over the logs overlay.)
-    val tgAuth by TelegramManager.auth.collectAsState()
     val tgOpenChatId by TelegramManager.openChatId.collectAsState()
     val tgProfileOpen by TelegramManager.profileOpen.collectAsState()
     val tgViewer by TelegramManager.viewer.collectAsState()
     val viewerOpen = tab == Tab.UTILITIES &&
         utilityPage == UtilityPage.TELEGRAM && tgViewer != null
+    // No READY requirement: a chat restored from cache (app
+    // restart, or after Stop) is on screen before the client
+    // reconnects, and back must still step chat -> dialogs
+    // instead of skipping to the utilities list.
     val chatOpen = tab == Tab.UTILITIES &&
         utilityPage == UtilityPage.TELEGRAM &&
-        tgAuth == TgAuth.READY && tgOpenChatId != null
+        tgOpenChatId != null
     val profileOpen = tab == Tab.UTILITIES &&
         utilityPage == UtilityPage.TELEGRAM && tgProfileOpen
     // System back steps exactly one level up, never skips and

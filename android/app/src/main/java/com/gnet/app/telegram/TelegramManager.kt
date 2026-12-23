@@ -668,6 +668,25 @@ object TelegramManager {
     val profileLoading: StateFlow<Boolean> = _profileLoading
     private var profileChatId: Long? = null
 
+    // Last open page (dialogs | chat | profile), persisted
+    // per-account in cache meta.json on every navigation, so
+    // leaving the utility or restarting the app reopens where
+    // the user was. Title/kind/username ride along so a chat
+    // or profile outside the cached dialogs still renders its
+    // header instantly. [restoredForAccount] makes restore
+    // once-per-account-per-process: re-entering the utility
+    // with live state never refetches or re-marks read.
+    private var lastPage = "dialogs"
+    private var lastChatId = 0L
+    private var lastChatTitle = ""
+    private var lastChatKind = ""
+    private var lastChatUsername = ""
+    private var lastProfileId = 0L
+    private var lastProfileTitle = ""
+    private var lastProfileKind = ""
+    private var lastProfileUsername = ""
+    private var restoredForAccount: String? = null
+
     private val _loadingChats = MutableStateFlow(false)
     val loadingChats: StateFlow<Boolean> = _loadingChats
     private val _loadingHistory = MutableStateFlow(false)
@@ -828,16 +847,18 @@ object TelegramManager {
         File(cacheDir(context), "media").apply { mkdirs() }
 
     // Per-account cache meta (meta.json beside dialogs.json):
-    // last successful fetch time + own account identity. Loaded
-    // synchronously on start/account switch, before connecting,
-    // so reopening renders account + freshness instantly from
-    // cache while the refresh runs in the background.
+    // last successful fetch time, own account identity and the
+    // last open page. Loaded synchronously on start/account
+    // switch, before connecting, so reopening renders account,
+    // freshness and the last chat/profile instantly from cache
+    // while the refresh runs in the background.
     private fun loadMeta(context: Context) {
         runCatching {
             val file = File(cacheDir(context), "meta.json")
             if (!file.isFile) {
                 _lastFetchAt.value = 0L
                 _me.value = null
+                clearLastPage()
                 return
             }
             val obj = JSONObject(file.readText())
@@ -850,6 +871,18 @@ object TelegramManager {
             ) {
                 TgMe(meId, meName, meUsername)
             } else null
+            lastPage = obj.optString("last_page", "dialogs")
+            lastChatId = obj.optLong("last_chat_id")
+            lastChatTitle = obj.optString("last_chat_title")
+            lastChatKind = obj.optString("last_chat_kind")
+            lastChatUsername =
+                obj.optString("last_chat_username")
+            lastProfileId = obj.optLong("last_profile_id")
+            lastProfileTitle =
+                obj.optString("last_profile_title")
+            lastProfileKind = obj.optString("last_profile_kind")
+            lastProfileUsername =
+                obj.optString("last_profile_username")
         }.onFailure {
             LogStore.log("telegram", "meta cache read: ${it.message}")
         }
@@ -862,10 +895,178 @@ object TelegramManager {
                 .put("me_id", _me.value?.id ?: 0L)
                 .put("me_name", _me.value?.name ?: "")
                 .put("me_username", _me.value?.username ?: "")
+                .put("last_page", lastPage)
+                .put("last_chat_id", lastChatId)
+                .put("last_chat_title", lastChatTitle)
+                .put("last_chat_kind", lastChatKind)
+                .put("last_chat_username", lastChatUsername)
+                .put("last_profile_id", lastProfileId)
+                .put("last_profile_title", lastProfileTitle)
+                .put("last_profile_kind", lastProfileKind)
+                .put(
+                    "last_profile_username",
+                    lastProfileUsername,
+                )
             File(cacheDir(context), "meta.json")
                 .writeText(obj.toString())
         }.onFailure {
             LogStore.log("telegram", "meta cache write: ${it.message}")
+        }
+    }
+
+    private fun clearLastPage() {
+        lastPage = "dialogs"
+        lastChatId = 0L
+        lastChatTitle = ""
+        lastChatKind = ""
+        lastChatUsername = ""
+        lastProfileId = 0L
+        lastProfileTitle = ""
+        lastProfileKind = ""
+        lastProfileUsername = ""
+    }
+
+    /** Remember the current navigation as the last page.
+     *  The chat/profile header fields come from the dialogs
+     *  list when present, else the open profile, else the
+     *  previously saved header for the same id. */
+    private fun persistLastPage(page: String) {
+        lastPage = page
+        val chatId = _openChatId.value ?: 0L
+        if (chatId != 0L) {
+            val chat = _chats.value.firstOrNull {
+                it.id == chatId
+            }
+            val profile = _profile.value
+                ?.takeIf { it.id == chatId }
+            if (lastChatId != chatId) {
+                lastChatTitle = ""
+                lastChatKind = ""
+                lastChatUsername = ""
+            }
+            lastChatId = chatId
+            lastChatTitle = chat?.title
+                ?: profile?.title
+                ?: lastChatTitle
+            lastChatKind = chat?.kind
+                ?: profile?.kind ?: lastChatKind
+            lastChatUsername = chat?.username
+                ?: profile?.username ?: lastChatUsername
+        } else {
+            lastChatId = 0L
+            lastChatTitle = ""
+            lastChatKind = ""
+            lastChatUsername = ""
+        }
+        val profileId = profileChatId ?: 0L
+        if (page == "profile" && profileId != 0L) {
+            val chat = _chats.value.firstOrNull {
+                it.id == profileId
+            }
+            val profile = _profile.value
+                ?.takeIf { it.id == profileId }
+            if (lastProfileId != profileId) {
+                lastProfileTitle = ""
+                lastProfileKind = ""
+                lastProfileUsername = ""
+            }
+            lastProfileId = profileId
+            lastProfileTitle = profile?.title
+                ?: chat?.title ?: lastProfileTitle
+            lastProfileKind = profile?.kind
+                ?: chat?.kind ?: lastProfileKind
+            lastProfileUsername = profile?.username
+                ?: chat?.username ?: lastProfileUsername
+        } else {
+            lastProfileId = 0L
+            lastProfileTitle = ""
+            lastProfileKind = ""
+            lastProfileUsername = ""
+        }
+        appContext?.let { saveMeta(it) }
+    }
+
+    /**
+     * Restore the last open page for the active account from
+     * cache only: no network, no mark-read. Safe to call on
+     * every entry into the Telegram utility; it applies once
+     * per account per process (live state already holds the
+     * page after that) and again after an account switch.
+     * The background refresh runs when the client next
+     * reaches READY (see [refreshOpenPage]); reopening still
+     * auto-starts a stopped client via the screen, as before.
+     */
+    fun restoreLastSession(context: Context) {
+        appContext = context.applicationContext
+        loadGhostMode(context)
+        val accountId =
+            TelegramCredentials.activeAccountId(context)
+        if (restoredForAccount == accountId) return
+        restoredForAccount = accountId
+        loadMeta(context)
+        if (_chats.value.isEmpty()) loadCachedDialogs(context)
+        when {
+            lastPage == "profile" && lastProfileId != 0L -> {
+                if (lastChatId != 0L) {
+                    restoreOpenChat(context, lastChatId)
+                }
+                profileChatId = lastProfileId
+                val avatar = avatarFile(context, lastProfileId)
+                _profile.value = TgProfile(
+                    id = lastProfileId,
+                    title = lastProfileTitle
+                        .ifBlank { "Profile" },
+                    kind = lastProfileKind,
+                    username = lastProfileUsername,
+                    avatarPath = if (avatar.isFile) {
+                        avatar.absolutePath
+                    } else null,
+                )
+                _profileOpen.value = true
+            }
+            lastPage == "chat" && lastChatId != 0L ->
+                restoreOpenChat(context, lastChatId)
+            else -> return
+        }
+        LogStore.log(
+            "telegram",
+            "restored last page $lastPage " +
+                "chat=$lastChatId profile=$lastProfileId",
+        )
+    }
+
+    /** Open [chatId] from cache without fetching or marking
+     *  read; a header stub joins the dialogs list when the
+     *  chat is not in it, so the chat view can render. */
+    private fun restoreOpenChat(context: Context, chatId: Long) {
+        if (_chats.value.none { it.id == chatId }) {
+            _chats.value = listOf(
+                TgChat(
+                    id = chatId,
+                    title = lastChatTitle.ifBlank { "Chat" },
+                    lastMessage = "",
+                    unread = 0,
+                    kind = lastChatKind,
+                    username = lastChatUsername,
+                ),
+            ) + _chats.value
+        }
+        _openChatId.value = chatId
+        _messages.value = loadCachedMessages(context, chatId)
+        _hasMore.value = true
+    }
+
+    /** Background refresh of the restored/open page once the
+     *  client is READY: history (+ mark-read unless ghost
+     *  mode is on) and/or the profile, keeping the cached
+     *  render on screen meanwhile. */
+    private fun refreshOpenPage() {
+        if (module == null) return
+        profileChatId?.takeIf { _profileOpen.value }
+            ?.let { fetchProfile(it) }
+        _openChatId.value?.let { chatId ->
+            if (!_ghostMode.value) markRead(chatId)
+            fetchHistory(chatId, offsetId = 0L, older = false)
         }
     }
 
@@ -1034,6 +1235,10 @@ object TelegramManager {
         _botCommands.value = emptyList()
         _hasMore.value = false
         _downloadProgress.value = emptyMap()
+        // In-memory last page goes too; the next restore
+        // reloads it from the (possibly new) account's meta.
+        clearLastPage()
+        restoredForAccount = null
     }
 
     fun start(
@@ -1051,11 +1256,11 @@ object TelegramManager {
                 settings.useGnetFor("telegram") + "|" +
                 TelegramCredentials.activeAccountId(context)
         // Instant render from cache, before any connect: meta
-        // (lastFetchAt + me) and dialogs load synchronously;
-        // the refresh below runs in the background and never
-        // blocks reopening on a fetch.
-        loadMeta(context)
-        if (_chats.value.isEmpty()) loadCachedDialogs(context)
+        // (lastFetchAt + me + last page), dialogs and the last
+        // chat/profile load synchronously; the refresh below
+        // runs in the background and never blocks reopening
+        // on a fetch.
+        restoreLastSession(context)
         if (module != null && fingerprint == startedWith &&
             _auth.value != TgAuth.IDLE && _auth.value != TgAuth.ERROR
         ) return
@@ -1086,6 +1291,7 @@ object TelegramManager {
                 if (_auth.value == TgAuth.READY) {
                     applyPolling()
                     loadChats()
+                    refreshOpenPage()
                 }
             }.onFailure { fail(it) }
         }
@@ -1626,6 +1832,9 @@ object TelegramManager {
             context?.let {
                 TelegramCredentials.clearSession(it)
                 _me.value = null
+                // Back to the login page: no last page to
+                // restore until the next login navigates.
+                clearLastPage()
                 saveMeta(it)
             }
             startedWith = ""
@@ -1649,11 +1858,24 @@ object TelegramManager {
                 resultError(result)?.let { throw IllegalStateException(it) }
                 saveSession(context, result)
                 val arr = result.optJSONArray("dialogs")
-                _chats.value = buildList {
+                val fetched = buildList {
                     if (arr != null) for (i in 0 until arr.length()) {
                         add(arr.getJSONObject(i).toChat())
                     }
                 }
+                // Keep the open chat listed even when the
+                // dialogs page lacks it (restored stub, or a
+                // chat opened from a profile): dropping it
+                // would dump the user back to the list.
+                val openId = _openChatId.value
+                val openStub = openId?.let { id ->
+                    _chats.value.firstOrNull { it.id == id }
+                }
+                _chats.value = if (openStub != null &&
+                    fetched.none { it.id == openId }
+                ) {
+                    listOf(openStub) + fetched
+                } else fetched
                 saveDialogsCache()
                 markFetched(context)
             }.onFailure { fail(it, keepAuth = true) }
@@ -1664,8 +1886,28 @@ object TelegramManager {
     fun openChat(chatId: Long) {
         _openChatId.value = chatId
         _profileOpen.value = false
+        profileChatId = null
         _botCommands.value = emptyList()
         val context = appContext
+        // A chat opened from a profile may not be in the
+        // dialogs list; stub it in so the chat view renders
+        // (header from the profile) instead of falling back
+        // to the list.
+        if (_chats.value.none { it.id == chatId }) {
+            val profile = _profile.value
+                ?.takeIf { it.id == chatId }
+            _chats.value = listOf(
+                TgChat(
+                    id = chatId,
+                    title = profile?.title ?: "Chat",
+                    lastMessage = "",
+                    unread = 0,
+                    kind = profile?.kind ?: "",
+                    username = profile?.username ?: "",
+                ),
+            ) + _chats.value
+        }
+        persistLastPage("chat")
         // Instant history from cache, refreshed in background.
         _messages.value = if (context != null) {
             loadCachedMessages(context, chatId)
@@ -1684,6 +1926,7 @@ object TelegramManager {
         profileChatId = null
         _messages.value = emptyList()
         _hasMore.value = false
+        persistLastPage("dialogs")
     }
 
     /** Fetch the next 20 messages older than the oldest loaded. */
@@ -2002,6 +2245,13 @@ object TelegramManager {
         profileChatId = chatId
         _profileOpen.value = true
         _profile.value = null
+        persistLastPage("profile")
+        fetchProfile(chatId)
+    }
+
+    /** Fetch/refresh the open profile in the background.
+     *  A restored stub stays on screen until this lands. */
+    private fun fetchProfile(chatId: Long) {
         val mod = module ?: return
         val context = appContext ?: return
         _profileLoading.value = true
@@ -2025,6 +2275,11 @@ object TelegramManager {
                     _botCommands.value =
                         _profile.value!!.botCommands
                 }
+                // Header is known now; keep the saved last
+                // page's stub accurate for the next restore.
+                if (_profileOpen.value) {
+                    persistLastPage("profile")
+                }
             }.onFailure { fail(it, keepAuth = true) }
             _profileLoading.value = false
         }
@@ -2034,6 +2289,11 @@ object TelegramManager {
         _profileOpen.value = false
         _profile.value = null
         profileChatId = null
+        // Back lands on the chat under the profile, or the
+        // dialogs list; that becomes the last page.
+        persistLastPage(
+            if (_openChatId.value != null) "chat" else "dialogs",
+        )
     }
 
     private fun avatarFile(context: Context, chatId: Long): File =
@@ -2255,6 +2515,7 @@ object TelegramManager {
                 if (_auth.value == TgAuth.READY) {
                     applyPolling()
                     loadChats()
+                    refreshOpenPage()
                 }
             }.onFailure { fail(it) }
         }

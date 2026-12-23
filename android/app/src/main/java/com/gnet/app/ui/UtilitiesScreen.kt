@@ -292,7 +292,7 @@ fun UtilitiesScreen(
         // No wrapper header/back button here: each utility page
         // renders one Cloudflare-style header itself, and system
         // back steps one level up via App.kt's stack handler.
-        UtilityPage.BROWSER -> BrowserScreen(vm)
+        UtilityPage.BROWSER -> BrowserScreen(vm) { onPage(UtilityPage.LIST) }
         UtilityPage.DOWNLOADER -> DownloaderScreen(settings)
         UtilityPage.TELEGRAM -> TelegramScreen(vm)
         UtilityPage.CLOUDFLARE -> CloudflareScreen(vm) {

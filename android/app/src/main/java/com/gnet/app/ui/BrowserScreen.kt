@@ -16,6 +16,8 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -26,18 +28,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.automirrored.outlined.ExitToApp
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Bookmark
 import androidx.compose.material.icons.outlined.BookmarkBorder
@@ -49,7 +55,7 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.FindInPage
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Language
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.MoreVert
 import androidx.compose.material.icons.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.Refresh
@@ -62,10 +68,10 @@ import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material.icons.outlined.ZoomIn
 import androidx.compose.material.icons.outlined.ZoomOut
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -79,6 +85,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -87,9 +94,11 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -137,6 +146,15 @@ object BrowserControl {
 }
 
 private data class LinkItem(val title: String, val url: String, val at: Long = 0)
+
+/** Rectangular (near-square) shape for browser selectors/buttons. */
+private val RectShape = RoundedCornerShape(4.dp)
+
+private data class SavedTab(val title: String, val url: String, val isHome: Boolean)
+
+private data class SavedSession(
+    val tabs: List<SavedTab>, val activeIndex: Int, val homeQuery: String,
+)
 
 private object BrowserStore {
     private fun prefs(c: Context) =
@@ -186,13 +204,20 @@ private object BrowserStore {
 
     fun shortcuts(c: Context): List<LinkItem> {
         val saved = links(c, "shortcuts")
-        if (saved.isNotEmpty() || prefs(c).contains("shortcuts")) return saved
+        if (saved.isNotEmpty() || prefs(c).contains("shortcuts")) {
+            // httpbin was a default once; drop it from saved lists too.
+            val cleaned = saved.filterNot {
+                it.title.equals("httpbin", ignoreCase = true) ||
+                    it.url.contains("httpbin.org", ignoreCase = true)
+            }
+            if (cleaned.size != saved.size) saveLinks(c, "shortcuts", cleaned)
+            return cleaned
+        }
         return listOf(
             LinkItem("Wikipedia", "https://en.wikipedia.org"),
             LinkItem("GitHub", "https://github.com"),
             LinkItem("Cloudflare", "https://dash.cloudflare.com"),
             LinkItem("Telegram Web", "https://web.telegram.org"),
-            LinkItem("httpbin", "https://httpbin.org"),
         )
     }
     fun saveShortcuts(c: Context, items: List<LinkItem>) = saveLinks(c, "shortcuts", items)
@@ -208,6 +233,36 @@ private object BrowserStore {
     }
     fun clearRequests(c: Context) =
         prefs(c).edit().putString("requests", "[]").apply()
+
+    /** Last session: tabs (title/url/home), active tab, homepage query.
+     *  The search engine persists separately via [engine]/[setEngine]. */
+    fun saveSession(c: Context, tabs: List<SavedTab>,
+                    activeIndex: Int, homeQuery: String) {
+        if (tabs.isEmpty()) return
+        val arr = JSONArray()
+        tabs.take(30).forEach {
+            arr.put(JSONObject().put("t", it.title).put("u", it.url)
+                .put("home", it.isHome))
+        }
+        val o = JSONObject().put("tabs", arr)
+            .put("active", activeIndex.coerceIn(0, tabs.lastIndex))
+            .put("homeQuery", homeQuery)
+        prefs(c).edit().putString("session", o.toString()).apply()
+    }
+
+    fun session(c: Context): SavedSession? = runCatching {
+        val raw = prefs(c).getString("session", null) ?: return null
+        val o = JSONObject(raw)
+        val arr = o.optJSONArray("tabs") ?: return null
+        val tabs = List(arr.length()) { i ->
+            val t = arr.getJSONObject(i)
+            SavedTab(t.optString("t"), t.optString("u"),
+                t.optBoolean("home", t.optString("u").isBlank()))
+        }.filter { it.isHome || it.url.startsWith("http") }
+        if (tabs.isEmpty()) null else SavedSession(
+            tabs, o.optInt("active", 0).coerceIn(0, tabs.lastIndex),
+            o.optString("homeQuery"))
+    }.getOrNull()
 }
 
 private val SEARCH_ENGINES = linkedMapOf(
@@ -324,7 +379,7 @@ private enum class BrowserPanel { NONE, MENU, TABS, HISTORY, BOOKMARKS, REQUESTS
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-fun BrowserScreen(vm: GNetViewModel) {
+fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
     val context = LocalContext.current
     val settings by vm.settings.collectAsState()
     val useGnet = settings.useGnetFor("browser")
@@ -484,18 +539,62 @@ fun BrowserScreen(vm: GNetViewModel) {
         return tab
     }
 
-    // First tab.
+    fun saveSession() {
+        if (tabs.isEmpty()) return
+        BrowserStore.setEngine(context, engine)
+        BrowserStore.saveSession(
+            context,
+            tabs.map { SavedTab(it.title, it.url, it.isHome) },
+            tabs.indexOfFirst { it.id == activeId }.coerceAtLeast(0),
+            homeQuery,
+        )
+    }
+    val saveSessionState by rememberUpdatedState { saveSession() }
+
+    // Restore the last session (tabs/URLs/titles, active tab,
+    // homepage query; engine was restored from the store above),
+    // or start with one homepage tab. Save on leaving the browser
+    // (dispose) — the LaunchedEffect below also persists every
+    // change, so an app kill/backgrounding keeps the session too.
     DisposableEffect(Unit) {
-        if (tabs.isEmpty()) newTab()
+        if (tabs.isEmpty()) {
+            val saved = BrowserStore.session(context)
+            if (saved == null) {
+                newTab()
+            } else {
+                homeQuery = saved.homeQuery
+                saved.tabs.forEach { st ->
+                    // Only the active tab loads now; the rest load
+                    // on first selection (relay bandwidth).
+                    val t = newTab()
+                    t.title = st.title.ifBlank { if (st.isHome) "Home" else st.url }
+                    t.url = st.url
+                    t.isHome = st.isHome
+                }
+                val active = tabs[saved.activeIndex.coerceIn(0, tabs.lastIndex)]
+                activeId = active.id
+                address = if (active.isHome) "" else active.url
+                if (!active.isHome && active.url.isNotBlank()) {
+                    active.webView.loadUrl(active.url)
+                }
+            }
+        }
         onDispose {
+            saveSessionState()
             tabs.forEach { it.webView.stopLoading(); it.webView.destroy() }
             tabs.clear()
             BrowserControl.stop = null
         }
     }
+    val activeForSave = activeTab()
+    LaunchedEffect(tabs.size, activeId, homeQuery, engine,
+        activeForSave?.url, activeForSave?.isHome, activeForSave?.title) {
+        saveSession()
+    }
     DisposableEffect(useGnet, settings.httpPort) {
         applyBrowserProxy(useGnet, settings.httpPort)
-        activeTab()?.takeIf { !it.isHome }?.webView?.reload()
+        activeTab()?.takeIf { !it.isHome && it.webView.url != null }
+            ?.webView?.reload()
         onDispose { applyBrowserProxy(false, settings.httpPort) }
     }
     DisposableEffect(tabs.size) {
@@ -507,9 +606,24 @@ fun BrowserScreen(vm: GNetViewModel) {
     }
 
     val tab = activeTab()
-    BackHandler(enabled = panel != BrowserPanel.NONE) { panel = BrowserPanel.NONE }
-    BackHandler(enabled = panel == BrowserPanel.NONE && tab?.canBack == true) {
-        tab?.webView?.goBack()
+    // Always enabled while the browser is open, and composed inside
+    // App.kt's stack handler, so back steps exactly one level here
+    // and never falls through to the app-level exit/list jump:
+    // open panel -> close it; page with history -> one page back;
+    // page without history -> homepage; homepage -> utilities list.
+    BackHandler {
+        when {
+            panel != BrowserPanel.NONE -> {
+                if (panel == BrowserPanel.FIND) tab?.webView?.clearMatches()
+                panel = BrowserPanel.NONE
+            }
+            tab != null && !tab.isHome && tab.canBack -> tab.webView.goBack()
+            tab != null && !tab.isHome -> {
+                tab.isHome = true; tab.title = "Home"; address = ""
+                saveSession()
+            }
+            else -> { saveSession(); onExit() }
+        }
     }
 
     fun load(raw: String) {
@@ -523,107 +637,114 @@ fun BrowserScreen(vm: GNetViewModel) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        Column(
-            Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            UtilityPageHeader(
-                "Browser",
-                "Complete simple browser. With Use G-net on, pages go " +
-                    "through the app's local HTTP proxy " +
-                    "(127.0.0.1:${settings.httpPort}), then the relay " +
-                    "and selected outbound — no CA installation needed. " +
-                    "The VPN or local proxy must be running. Off = direct. " +
-                    "Request builder and API tools follow the same switch.",
+        // Header only while browsing / on the homepage: hidden
+        // whenever a panel (menu, tabs, history, bookmarks, web
+        // requests, API tools, find) is open. No title, route tag
+        // or info button here — those live in the browser menu.
+        if (panel == BrowserPanel.NONE) {
+            Column(
+                Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                SmallChip(when {
-                    !useGnet -> "direct"
-                    proxyRunning -> "via G-net proxy"
-                    else -> "proxy not running"
-                })
-            }
-            // Address bar row.
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { tab?.webView?.goBack() },
-                    enabled = tab?.canBack == true, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowBack, "Back",
-                        modifier = Modifier.size(19.dp))
+                Row(verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                    // Thin rectangular URL box.
+                    Surface(
+                        shape = RectShape,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp,
+                            MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier.weight(1f).height(40.dp),
+                    ) {
+                        Box(Modifier.padding(horizontal = 12.dp),
+                            contentAlignment = Alignment.CenterStart) {
+                            if (address.isEmpty()) {
+                                Text("Address or search",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    maxLines = 1)
+                            }
+                            BasicTextField(
+                                value = address,
+                                onValueChange = { address = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium
+                                    .copy(color = MaterialTheme.colorScheme
+                                        .onSurface),
+                                cursorBrush = SolidColor(
+                                    MaterialTheme.colorScheme.onSurface),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(
+                                    onGo = { load(address) }),
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                    }
+                    if ((tab?.progress ?: 0) in 1..99) {
+                        IconButton(onClick = { tab?.webView?.stopLoading() },
+                            modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.Close, "Stop loading",
+                                modifier = Modifier.size(19.dp))
+                        }
+                    } else {
+                        IconButton(onClick = {
+                            if (tab == null || tab.isHome) load(address)
+                            else tab.webView.reload()
+                        }, modifier = Modifier.size(36.dp)) {
+                            Icon(Icons.Outlined.Refresh, "Reload",
+                                modifier = Modifier.size(19.dp))
+                        }
+                    }
+                    IconButton(onClick = { panel = BrowserPanel.TABS },
+                        modifier = Modifier.size(36.dp)) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(Icons.Outlined.Tab, "Tabs",
+                                modifier = Modifier.size(20.dp))
+                            Text("${tabs.size}",
+                                style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    IconButton(onClick = { panel = BrowserPanel.MENU },
+                        modifier = Modifier.size(36.dp)) {
+                        Icon(Icons.Outlined.MoreVert, "Browser menu",
+                            modifier = Modifier.size(20.dp))
+                    }
                 }
-                IconButton(onClick = { tab?.webView?.goForward() },
-                    enabled = tab?.canForward == true, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, "Forward",
-                        modifier = Modifier.size(19.dp))
-                }
-                OutlinedTextField(
-                    value = address,
-                    onValueChange = { address = it },
-                    placeholder = { Text("Address or search") },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = { load(address) }),
-                    modifier = Modifier.weight(1f),
-                )
                 if ((tab?.progress ?: 0) in 1..99) {
-                    IconButton(onClick = { tab?.webView?.stopLoading() },
-                        modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Outlined.Close, "Stop loading",
-                            modifier = Modifier.size(19.dp))
-                    }
-                } else {
-                    IconButton(onClick = {
-                        if (tab == null || tab.isHome) load(address)
-                        else tab.webView.reload()
-                    }, modifier = Modifier.size(34.dp)) {
-                        Icon(Icons.Outlined.Refresh, "Reload",
-                            modifier = Modifier.size(19.dp))
-                    }
+                    LinearProgressIndicator(
+                        progress = { (tab?.progress ?: 0) / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
-                IconButton(onClick = { panel = BrowserPanel.TABS },
-                    modifier = Modifier.size(34.dp)) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Icon(Icons.Outlined.Tab, "Tabs", modifier = Modifier.size(20.dp))
-                        Text("${tabs.size}",
-                            style = MaterialTheme.typography.labelSmall)
+                notice?.let {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(it, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f))
+                        IconButton(onClick = { notice = null },
+                            modifier = Modifier.size(28.dp)) {
+                            Icon(Icons.Outlined.Close, "Dismiss",
+                                modifier = Modifier.size(16.dp))
+                        }
                     }
                 }
-                IconButton(onClick = { panel = BrowserPanel.MENU },
-                    modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Outlined.MoreVert, "Browser menu",
-                        modifier = Modifier.size(20.dp))
+                tab?.error?.let {
+                    if (!tab.isHome) Text(it,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall, maxLines = 3)
                 }
-            }
-            if ((tab?.progress ?: 0) in 1..99) {
-                LinearProgressIndicator(
-                    progress = { (tab?.progress ?: 0) / 100f },
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            notice?.let {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(it, style = MaterialTheme.typography.bodySmall,
+                if (useGnet && !proxyRunning) {
+                    Text(
+                        "Use G-net is on but the local proxy is not running. " +
+                            "Connect the VPN (or start the local proxy), or " +
+                            "turn Use G-net off for Browser in Utilities.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f))
-                    IconButton(onClick = { notice = null },
-                        modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Outlined.Close, "Dismiss",
-                            modifier = Modifier.size(16.dp))
-                    }
+                        style = MaterialTheme.typography.bodySmall,
+                    )
                 }
-            }
-            tab?.error?.let {
-                if (!tab.isHome) Text(it,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodySmall, maxLines = 3)
-            }
-            if (useGnet && !proxyRunning) {
-                Text(
-                    "Use G-net is on but the local proxy is not running. " +
-                        "Connect the VPN (or start the local proxy), or " +
-                        "turn Use G-net off for Browser in Utilities.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodySmall,
-                )
             }
         }
 
@@ -663,6 +784,29 @@ fun BrowserScreen(vm: GNetViewModel) {
                     when (panel) {
                         BrowserPanel.MENU -> BrowserMenu(
                             tab = tab, desktop = desktop, zoomPct = zoomPct,
+                            routeTag = when {
+                                !useGnet -> "direct"
+                                proxyRunning -> "via G-net proxy"
+                                else -> "proxy not running"
+                            },
+                            routeInfo = "Complete simple browser. With " +
+                                "Use G-net on, pages go through the app's " +
+                                "local HTTP proxy (127.0.0.1:" +
+                                "${settings.httpPort}), then the relay " +
+                                "and selected outbound — no CA " +
+                                "installation needed. The VPN or local " +
+                                "proxy must be running. Off = direct. " +
+                                "Request builder and API tools follow " +
+                                "the same switch.",
+                            onBack = {
+                                tab?.webView?.goBack()
+                                panel = BrowserPanel.NONE
+                            },
+                            onForward = {
+                                tab?.webView?.goForward()
+                                panel = BrowserPanel.NONE
+                            },
+                            onExit = { saveSession(); onExit() },
                             bookmarked = tab != null &&
                                 bookmarks.any { it.url == tab.url },
                             onClose = { panel = BrowserPanel.NONE },
@@ -721,6 +865,10 @@ fun BrowserScreen(vm: GNetViewModel) {
                             onSelect = { t ->
                                 activeId = t.id
                                 address = if (t.isHome) "" else t.url
+                                if (!t.isHome && t.url.isNotBlank() &&
+                                    t.webView.url.isNullOrBlank()) {
+                                    t.webView.loadUrl(t.url)
+                                }
                                 panel = BrowserPanel.NONE
                             },
                             onNew = { newTab(); panel = BrowserPanel.NONE },
@@ -729,8 +877,13 @@ fun BrowserScreen(vm: GNetViewModel) {
                                 tabs.remove(t)
                                 if (tabs.isEmpty()) newTab()
                                 else if (activeId == t.id) {
-                                    activeId = tabs.last().id
-                                    address = tabs.last().url
+                                    val last = tabs.last()
+                                    activeId = last.id
+                                    address = if (last.isHome) "" else last.url
+                                    if (!last.isHome && last.url.isNotBlank() &&
+                                        last.webView.url.isNullOrBlank()) {
+                                        last.webView.loadUrl(last.url)
+                                    }
                                 }
                             },
                         )
@@ -818,35 +971,78 @@ private fun BrowserHome(
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Spacer(Modifier.height(24.dp))
-        Icon(Icons.Outlined.Language, null, Modifier.size(44.dp),
-            tint = MaterialTheme.colorScheme.primary)
-        Text("G-net Browser", style = MaterialTheme.typography.headlineMedium)
-        Text("Browsing through the relay needs no CA installation.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-        OutlinedTextField(
-            value = query, onValueChange = onQuery,
-            placeholder = { Text("Search with $engine") },
-            leadingIcon = { Icon(Icons.Outlined.Search, null) },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-            keyboardActions = KeyboardActions(onSearch = { onSearch() }),
-            modifier = Modifier.fillMaxWidth(),
-        )
-        Row(
-            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        // Search box: rectangular engine dropdown on the left
+        // inside the box, square magnifier button on the right.
+        Surface(
+            shape = RectShape,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp,
+                MaterialTheme.colorScheme.outlineVariant),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
         ) {
-            SEARCH_ENGINES.keys.forEach { name ->
-                FilterChip(
-                    selected = engine == name,
-                    onClick = { onEngine(name) },
-                    label = { Text(name) },
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                var engineMenu by remember { mutableStateOf(false) }
+                Box {
+                    Row(
+                        Modifier.height(48.dp)
+                            .clickable { engineMenu = true }
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(engine, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.width(92.dp))
+                        Icon(Icons.Outlined.KeyboardArrowDown,
+                            "Search engine", Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme
+                                .onSurfaceVariant)
+                    }
+                    DropdownMenu(expanded = engineMenu,
+                        onDismissRequest = { engineMenu = false }) {
+                        SEARCH_ENGINES.keys.forEach { name ->
+                            DropdownMenuItem(text = { Text(name) },
+                                onClick = {
+                                    onEngine(name); engineMenu = false
+                                })
+                        }
+                    }
+                }
+                Box(Modifier.width(1.dp).height(48.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant))
+                Box(Modifier.weight(1f).padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.CenterStart) {
+                    if (query.isEmpty()) {
+                        Text("Search",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant, maxLines = 1)
+                    }
+                    BasicTextField(
+                        value = query, onValueChange = onQuery,
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyLarge
+                            .copy(color = MaterialTheme.colorScheme.onSurface),
+                        cursorBrush = SolidColor(
+                            MaterialTheme.colorScheme.onSurface),
+                        keyboardOptions = KeyboardOptions(
+                            imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = { onSearch() }),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Box(
+                    Modifier.size(48.dp)
+                        .background(MaterialTheme.colorScheme.onSurface)
+                        .clickable { onSearch() },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Outlined.Search, "Search",
+                        Modifier.size(22.dp),
+                        tint = MaterialTheme.colorScheme.surface)
+                }
             }
-        }
-        Button(onClick = onSearch, modifier = Modifier.fillMaxWidth()) {
-            Text("Search")
         }
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("Shortcuts", style = MaterialTheme.typography.titleMedium,
@@ -943,22 +1139,28 @@ private fun BrowserHome(
 
 @Composable
 private fun MenuRow(icon: androidx.compose.ui.graphics.vector.ImageVector,
-                    label: String, onClick: () -> Unit) {
+                    label: String, enabled: Boolean = true,
+                    onClick: () -> Unit) {
+    val tint = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant
+        else MaterialTheme.colorScheme.outlineVariant
     Row(
-        Modifier.fillMaxWidth().clickable { onClick() }
+        Modifier.fillMaxWidth().clickable(enabled = enabled) { onClick() }
             .padding(horizontal = 20.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(icon, null, Modifier.size(21.dp),
-            tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Icon(icon, null, Modifier.size(21.dp), tint = tint)
         Spacer(Modifier.width(14.dp))
-        Text(label, style = MaterialTheme.typography.bodyLarge)
+        Text(label, style = MaterialTheme.typography.bodyLarge,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface
+                else MaterialTheme.colorScheme.outlineVariant)
     }
 }
 
 @Composable
 private fun BrowserMenu(
     tab: BrowserTab?, desktop: Boolean, zoomPct: Int, bookmarked: Boolean,
+    routeTag: String, routeInfo: String,
+    onBack: () -> Unit, onForward: () -> Unit, onExit: () -> Unit,
     onClose: () -> Unit, onHome: () -> Unit, onNewTab: () -> Unit,
     onBookmark: () -> Unit, onPanel: (BrowserPanel) -> Unit,
     onDesktop: (Boolean) -> Unit, onZoom: (Int) -> Unit,
@@ -967,23 +1169,39 @@ private fun BrowserMenu(
     Column(Modifier.fillMaxSize()) {
         PanelHeader("Browser menu", onClose)
         Column(Modifier.verticalScroll(rememberScrollState())) {
-            MenuRow(Icons.Outlined.Home, "Home", onHome)
-            MenuRow(Icons.Outlined.Add, "New tab", onNewTab)
+            // Route tag + info, moved here from the header.
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SmallChip(routeTag)
+                Spacer(Modifier.weight(1f))
+                InfoButton("Browser", routeInfo)
+            }
+            MenuRow(Icons.AutoMirrored.Outlined.ArrowBack, "Back",
+                enabled = tab != null && !tab.isHome && tab.canBack,
+                onClick = onBack)
+            MenuRow(Icons.AutoMirrored.Outlined.ArrowForward, "Forward",
+                enabled = tab != null && !tab.isHome && tab.canForward,
+                onClick = onForward)
+            MenuRow(Icons.Outlined.Home, "Home", onClick = onHome)
+            MenuRow(Icons.Outlined.Add, "New tab", onClick = onNewTab)
             MenuRow(Icons.Outlined.Tab, "Tabs") { onPanel(BrowserPanel.TABS) }
             if (tab != null && !tab.isHome) {
                 MenuRow(
                     if (bookmarked) Icons.Outlined.Bookmark
                     else Icons.Outlined.BookmarkBorder,
                     if (bookmarked) "Remove bookmark" else "Bookmark this page",
-                    onBookmark,
+                    onClick = onBookmark,
                 )
                 MenuRow(Icons.Outlined.FindInPage, "Find in page") {
                     onPanel(BrowserPanel.FIND)
                 }
-                MenuRow(Icons.Outlined.ContentCopy, "Copy URL", onCopyUrl)
-                MenuRow(Icons.Outlined.Share, "Share URL", onShare)
+                MenuRow(Icons.Outlined.ContentCopy, "Copy URL", onClick = onCopyUrl)
+                MenuRow(Icons.Outlined.Share, "Share URL", onClick = onShare)
                 MenuRow(Icons.Outlined.OpenInNew, "Open in external browser",
-                    onExternal)
+                    onClick = onExternal)
             }
             MenuRow(Icons.Outlined.History, "History") {
                 onPanel(BrowserPanel.HISTORY)
@@ -1027,6 +1245,9 @@ private fun BrowserMenu(
                     Icon(Icons.Outlined.ZoomIn, "Zoom in")
                 }
             }
+            HorizontalDivider(Modifier.padding(vertical = 6.dp))
+            MenuRow(Icons.AutoMirrored.Outlined.ExitToApp,
+                "Exit browser", onClick = onExit)
         }
     }
 }
@@ -1223,8 +1444,15 @@ private fun RequestBuilderPanel(
             Row(verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Box {
-                    OutlinedButton(onClick = { methodMenu = true }) {
+                    // Rectangular method dropdown selector.
+                    OutlinedButton(onClick = { methodMenu = true },
+                        shape = RectShape,
+                        modifier = Modifier.height(56.dp),
+                        contentPadding = PaddingValues(
+                            horizontal = 12.dp, vertical = 0.dp)) {
                         Text(method)
+                        Icon(Icons.Outlined.KeyboardArrowDown, "Method",
+                            Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = methodMenu,
                         onDismissRequest = { methodMenu = false }) {
@@ -1238,6 +1466,7 @@ private fun RequestBuilderPanel(
                 OutlinedTextField(
                     value = url, onValueChange = { url = it },
                     placeholder = { Text("https://example.com/api") },
+                    shape = RectShape,
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                     modifier = Modifier.weight(1f),
@@ -1251,8 +1480,18 @@ private fun RequestBuilderPanel(
             if (method !in listOf("GET", "HEAD")) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("JSON", "Form", "Raw").forEach { t ->
-                        FilterChip(selected = bodyType == t,
-                            onClick = { bodyType = t }, label = { Text(t) })
+                        if (bodyType == t) {
+                            Button(onClick = { bodyType = t },
+                                shape = RectShape,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme
+                                        .colorScheme.onSurface,
+                                    contentColor = MaterialTheme
+                                        .colorScheme.surface)) { Text(t) }
+                        } else {
+                            OutlinedButton(onClick = { bodyType = t },
+                                shape = RectShape) { Text(t) }
+                        }
                     }
                 }
                 OutlinedTextField(
@@ -1272,6 +1511,7 @@ private fun RequestBuilderPanel(
                 Switch(checked = follow, onCheckedChange = { follow = it })
             }
             Button(onClick = { send() }, enabled = !busy,
+                shape = RectShape,
                 modifier = Modifier.fillMaxWidth()) {
                 if (busy) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -1337,21 +1577,27 @@ private fun ApiToolsPanel(
     registerJob: (Job?) -> Unit,
 ) {
     val context = LocalContext.current
-    var busy by remember { mutableStateOf<String?>(null) }
+    // Id of the one running tool; only its button spins, the rest
+    // are disabled while it runs.
+    var busyId by remember { mutableStateOf<String?>(null) }
+    // Which input section is open: "dns", "url", or none.
+    var openTool by remember { mutableStateOf<String?>(null) }
     var cards by remember { mutableStateOf<List<Pair<String, String>>>(emptyList()) }
     var dnsName by remember { mutableStateOf("example.com") }
     var dnsType by remember { mutableStateOf("A") }
+    var dnsTypeMenu by remember { mutableStateOf(false) }
     var checkUrl by remember { mutableStateOf("https://example.com") }
 
-    fun run(label: String, block: suspend () -> Pair<String, String>) {
-        busy = label
+    fun run(id: String, label: String, block: suspend () -> Pair<String, String>) {
+        if (busyId != null) return
+        busyId = id
         val job = scope.launch {
             runCatching { block() }
                 .onSuccess { cards = listOf(it) + cards }
                 .onFailure {
                     cards = listOf(label to "Failed: ${it.message}") + cards
                 }
-            busy = null
+            busyId = null
         }
         registerJob(job)
     }
@@ -1369,133 +1615,172 @@ private fun ApiToolsPanel(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text("Free no-key checks. They follow the Browser Use G-net " +
-                "switch, so with it on they report the relay/outbound " +
-                "egress identity, not your phone.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-            ToolButton("My IP + location/ISP (httpbin + ip-api)", busy) {
-                run("My IP") {
-                    val origin = runCatching {
-                        getJson("https://httpbin.org/ip").optString("origin")
-                    }.getOrDefault("")
-                    val d = getJson(
-                        "http://ip-api.com/json/?fields=status,message,country," +
-                            "regionName,city,zip,lat,lon,timezone,isp,org,as," +
-                            "mobile,proxy,hosting,query")
-                    "My IP" to listOf(
-                        "IP: ${d.optString("query").ifBlank { origin }}",
-                        "httpbin origin: $origin",
-                        "Location: ${d.optString("city")}, " +
-                            "${d.optString("regionName")}, ${d.optString("country")}",
-                        "ISP: ${d.optString("isp")}",
-                        "Org: ${d.optString("org")}",
-                        "ASN: ${d.optString("as")}",
-                        "Timezone: ${d.optString("timezone")}",
-                        "Mobile: ${d.optBoolean("mobile")} · " +
-                            "Proxy/VPN: ${d.optBoolean("proxy")} · " +
-                            "Hosting/DC: ${d.optBoolean("hosting")}",
-                    ).joinToString("\n")
-                }
-            }
-            ToolButton("Fraud / risk flags (ip-api + ipwho.is)", busy) {
-                run("Fraud / risk") {
-                    val a = getJson(
-                        "http://ip-api.com/json/?fields=query,country,isp,org,as," +
-                            "mobile,proxy,hosting")
-                    val w = getJson("https://ipwho.is/")
-                    val sec = w.optJSONObject("security") ?: JSONObject()
-                    val conn = w.optJSONObject("connection") ?: JSONObject()
-                    var score = 0
-                    val flags = mutableListOf<String>()
-                    fun flag(name: String, on: Boolean, points: Int) {
-                        flags += "$name: ${if (on) "YES" else "no"}"
-                        if (on) score += points
+            // One row of rectangular tool buttons (scrolls sideways
+            // if needed). DNS / URL check open their input below.
+            Row(
+                Modifier.fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                ToolButton("IP", "ip", busyId) {
+                    run("ip", "IP") {
+                        val origin = runCatching {
+                            getJson("https://httpbin.org/ip").optString("origin")
+                        }.getOrDefault("")
+                        val d = getJson(
+                            "http://ip-api.com/json/?fields=status,message,country," +
+                                "regionName,city,zip,lat,lon,timezone,isp,org,as," +
+                                "mobile,proxy,hosting,query")
+                        "IP" to listOf(
+                            "IP: ${d.optString("query").ifBlank { origin }}",
+                            "httpbin origin: $origin",
+                            "Location: ${d.optString("city")}, " +
+                                "${d.optString("regionName")}, ${d.optString("country")}",
+                            "ISP: ${d.optString("isp")}",
+                            "Org: ${d.optString("org")}",
+                            "ASN: ${d.optString("as")}",
+                            "Timezone: ${d.optString("timezone")}",
+                            "Mobile: ${d.optBoolean("mobile")} · " +
+                                "Proxy/VPN: ${d.optBoolean("proxy")} · " +
+                                "Hosting/DC: ${d.optBoolean("hosting")}",
+                        ).joinToString("\n")
                     }
-                    flag("Proxy/VPN (ip-api)", a.optBoolean("proxy"), 35)
-                    flag("Hosting/datacenter (ip-api)", a.optBoolean("hosting"), 25)
-                    flag("Proxy (ipwho.is)", sec.optBoolean("proxy"), 20)
-                    flag("VPN (ipwho.is)", sec.optBoolean("vpn"), 20)
-                    flag("Tor (ipwho.is)", sec.optBoolean("tor"), 40)
-                    flag("Hosting (ipwho.is)", sec.optBoolean("hosting"), 15)
-                    val level = when {
-                        score >= 60 -> "HIGH"
-                        score >= 30 -> "MEDIUM"
-                        score > 0 -> "LOW"
-                        else -> "CLEAN"
-                    }
-                    "Fraud / risk" to (
-                        "IP: ${a.optString("query")} (${a.optString("country")})\n" +
-                        "ISP: ${a.optString("isp")} · ${conn.optString("org")}\n" +
-                        "ASN: ${a.optString("as")}\n" +
-                        flags.joinToString("\n") +
-                        "\nRisk score: ${score.coerceAtMost(100)}/100 ($level)\n" +
-                        "Note: free flags only; a clean score is not proof " +
-                        "a service will accept this egress."
-                    )
                 }
-            }
-            ToolButton("Request headers seen by server (httpbin)", busy) {
-                run("Headers") {
-                    val d = getJson("https://httpbin.org/headers")
-                    "Headers" to prettyBody(d.toString())
-                }
-            }
-            ToolButton("UUID + delay test (httpbin)", busy) {
-                run("UUID / delay") {
-                    val u = getJson("https://httpbin.org/uuid")
-                    val started = System.currentTimeMillis()
-                    http().request("GET", "https://httpbin.org/delay/2")
-                    "UUID / delay" to "UUID: ${u.optString("uuid")}\n" +
-                        "2s delay round-trip: ${System.currentTimeMillis() - started} ms"
-                }
-            }
-            HorizontalDivider()
-            Text("DNS lookup (dns.google)",
-                style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                OutlinedTextField(dnsName, { dnsName = it },
-                    label = { Text("Domain") }, singleLine = true,
-                    modifier = Modifier.weight(1f))
-                listOf("A", "AAAA", "CNAME", "MX", "TXT", "NS").forEach { t ->
-                    FilterChip(selected = dnsType == t,
-                        onClick = { dnsType = t }, label = { Text(t) })
-                }
-            }
-            ToolButton("Resolve DNS", busy) {
-                run("DNS $dnsName $dnsType") {
-                    val d = getJson("https://dns.google/resolve?name=" +
-                        URLEncoder.encode(dnsName.trim(), "UTF-8") +
-                        "&type=$dnsType")
-                    val answers = d.optJSONArray("Answer")
-                    val lines = if (answers == null || answers.length() == 0) {
-                        listOf("No $dnsType records (status ${d.optInt("Status")}).")
-                    } else List(answers.length()) { i ->
-                        val a = answers.getJSONObject(i)
-                        "${a.optString("data")}  (TTL ${a.optInt("TTL")})"
-                    }
-                    "DNS $dnsName $dnsType" to lines.joinToString("\n")
-                }
-            }
-            HorizontalDivider()
-            Text("URL status / headers checker",
-                style = MaterialTheme.typography.titleMedium)
-            OutlinedTextField(checkUrl, { checkUrl = it },
-                label = { Text("URL") }, singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
-                modifier = Modifier.fillMaxWidth())
-            ToolButton("Check URL (no redirect follow)", busy) {
-                run("URL check") {
-                    val target = normalizeBrowserUrl(checkUrl)
-                        ?: error("Enter a URL")
-                    val resp = http().request("GET", target,
-                        followRedirects = false)
-                    "URL check" to "HTTP ${resp.status} · ${resp.body.size} B · " +
-                        "${resp.ms} ms\n" +
-                        resp.headers.entries.joinToString("\n") {
-                            "${it.key}: ${it.value}"
+                ToolButton("Fraud", "fraud", busyId) {
+                    run("fraud", "Fraud") {
+                        val a = getJson(
+                            "http://ip-api.com/json/?fields=query,country,isp,org,as," +
+                                "mobile,proxy,hosting")
+                        val w = getJson("https://ipwho.is/")
+                        val sec = w.optJSONObject("security") ?: JSONObject()
+                        val conn = w.optJSONObject("connection") ?: JSONObject()
+                        var score = 0
+                        val flags = mutableListOf<String>()
+                        fun flag(name: String, on: Boolean, points: Int) {
+                            flags += "$name: ${if (on) "YES" else "no"}"
+                            if (on) score += points
                         }
+                        flag("Proxy/VPN (ip-api)", a.optBoolean("proxy"), 35)
+                        flag("Hosting/datacenter (ip-api)", a.optBoolean("hosting"), 25)
+                        flag("Proxy (ipwho.is)", sec.optBoolean("proxy"), 20)
+                        flag("VPN (ipwho.is)", sec.optBoolean("vpn"), 20)
+                        flag("Tor (ipwho.is)", sec.optBoolean("tor"), 40)
+                        flag("Hosting (ipwho.is)", sec.optBoolean("hosting"), 15)
+                        val level = when {
+                            score >= 60 -> "HIGH"
+                            score >= 30 -> "MEDIUM"
+                            score > 0 -> "LOW"
+                            else -> "CLEAN"
+                        }
+                        "Fraud" to (
+                            "IP: ${a.optString("query")} (${a.optString("country")})\n" +
+                            "ISP: ${a.optString("isp")} · ${conn.optString("org")}\n" +
+                            "ASN: ${a.optString("as")}\n" +
+                            flags.joinToString("\n") +
+                            "\nRisk score: ${score.coerceAtMost(100)}/100 ($level)\n" +
+                            "Note: free flags only; a clean score is not proof " +
+                            "a service will accept this egress."
+                        )
+                    }
+                }
+                ToolButton("Delay", "delay", busyId) {
+                    run("delay", "Delay") {
+                        val started = System.currentTimeMillis()
+                        http().request("GET", "https://httpbin.org/delay/2")
+                        "Delay" to "2s delay round-trip: " +
+                            "${System.currentTimeMillis() - started} ms"
+                    }
+                }
+                ToolButton("Headers", "headers", busyId) {
+                    run("headers", "Headers") {
+                        val d = getJson("https://httpbin.org/headers")
+                        "Headers" to prettyBody(d.toString())
+                    }
+                }
+                ToolButton("UUID", "uuid", busyId) {
+                    run("uuid", "UUID") {
+                        val u = getJson("https://httpbin.org/uuid")
+                        "UUID" to "UUID: ${u.optString("uuid")}"
+                    }
+                }
+                ToolButton("DNS", "dns", busyId,
+                    selected = openTool == "dns") {
+                    openTool = if (openTool == "dns") null else "dns"
+                }
+                ToolButton("URL check", "url", busyId,
+                    selected = openTool == "url") {
+                    openTool = if (openTool == "url") null else "url"
+                }
+            }
+            if (openTool == "dns") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(dnsName, { dnsName = it },
+                        label = { Text("Domain") }, singleLine = true,
+                        shape = RectShape,
+                        modifier = Modifier.weight(1f))
+                    Box {
+                        OutlinedButton(onClick = { dnsTypeMenu = true },
+                            shape = RectShape,
+                            modifier = Modifier.height(56.dp),
+                            contentPadding = PaddingValues(
+                                horizontal = 12.dp, vertical = 0.dp)) {
+                            Text(dnsType)
+                            Icon(Icons.Outlined.KeyboardArrowDown,
+                                "Record type", Modifier.size(18.dp))
+                        }
+                        DropdownMenu(expanded = dnsTypeMenu,
+                            onDismissRequest = { dnsTypeMenu = false }) {
+                            listOf("A", "AAAA", "CNAME", "MX", "TXT", "NS")
+                                .forEach { t ->
+                                    DropdownMenuItem(text = { Text(t) },
+                                        onClick = {
+                                            dnsType = t; dnsTypeMenu = false
+                                        })
+                                }
+                        }
+                    }
+                    ToolButton("Resolve", "dns-resolve", busyId) {
+                        run("dns-resolve", "DNS $dnsName $dnsType") {
+                            val d = getJson("https://dns.google/resolve?name=" +
+                                URLEncoder.encode(dnsName.trim(), "UTF-8") +
+                                "&type=$dnsType")
+                            val answers = d.optJSONArray("Answer")
+                            val lines = if (answers == null ||
+                                answers.length() == 0) {
+                                listOf("No $dnsType records " +
+                                    "(status ${d.optInt("Status")}).")
+                            } else List(answers.length()) { i ->
+                                val a = answers.getJSONObject(i)
+                                "${a.optString("data")}  (TTL ${a.optInt("TTL")})"
+                            }
+                            "DNS $dnsName $dnsType" to lines.joinToString("\n")
+                        }
+                    }
+                }
+            }
+            if (openTool == "url") {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(checkUrl, { checkUrl = it },
+                        label = { Text("URL") }, singleLine = true,
+                        shape = RectShape,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri),
+                        modifier = Modifier.weight(1f))
+                    ToolButton("Check", "url-check", busyId) {
+                        run("url-check", "URL check") {
+                            val target = normalizeBrowserUrl(checkUrl)
+                                ?: error("Enter a URL")
+                            val resp = http().request("GET", target,
+                                followRedirects = false)
+                            "URL check" to "HTTP ${resp.status} · " +
+                                "${resp.body.size} B · ${resp.ms} ms\n" +
+                                resp.headers.entries.joinToString("\n") {
+                                    "${it.key}: ${it.value}"
+                                }
+                        }
+                    }
                 }
             }
             cards.forEach { (title, body) ->
@@ -1522,15 +1807,34 @@ private fun ApiToolsPanel(
     }
 }
 
+/**
+ * Rectangular API-tool button. Spinner only on the tapped/running
+ * button ([id] == [busyId]); every button is disabled while any
+ * tool runs.
+ */
 @Composable
-private fun ToolButton(label: String, busy: String?, onClick: () -> Unit) {
-    OutlinedButton(onClick = onClick, enabled = busy == null,
-        modifier = Modifier.fillMaxWidth()) {
-        if (busy != null) {
+private fun ToolButton(label: String, id: String, busyId: String?,
+                       selected: Boolean = false, onClick: () -> Unit) {
+    val content: @Composable () -> Unit = {
+        if (busyId == id) {
             CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
             Spacer(Modifier.width(8.dp))
         }
-        Text(label, modifier = Modifier.weight(1f))
+        Text(label, maxLines = 1)
+    }
+    if (selected) {
+        Button(onClick = onClick, enabled = busyId == null,
+            shape = RectShape, modifier = Modifier.height(44.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.onSurface,
+                contentColor = MaterialTheme.colorScheme.surface),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+        ) { content() }
+    } else {
+        OutlinedButton(onClick = onClick, enabled = busyId == null,
+            shape = RectShape, modifier = Modifier.height(44.dp),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+        ) { content() }
     }
 }
 

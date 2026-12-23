@@ -166,6 +166,17 @@ fun TelegramScreen(vm: GNetViewModel) {
     val loadingChats by TelegramManager.loadingChats.collectAsState()
     val viewer by TelegramManager.viewer.collectAsState()
     val openUrl by TelegramManager.openUrl.collectAsState()
+    // Last-session restore: reopen on the last page (dialogs,
+    // chat or profile) from cache on the first frame, before
+    // any connect/fetch. Once per account per process, so
+    // leaving and re-entering the utility keeps live state
+    // with no refetch; the LaunchedEffect below still
+    // auto-starts a stopped client, whose READY refresh
+    // updates the restored page in the background.
+    remember(context) {
+        TelegramManager.restoreLastSession(context)
+        true
+    }
     LaunchedEffect(notice) {
         notice?.let {
             Toast.makeText(context, it, Toast.LENGTH_LONG).show()
