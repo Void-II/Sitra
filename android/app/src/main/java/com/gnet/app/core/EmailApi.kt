@@ -346,7 +346,12 @@ class EmailApi(
             if (r.status !in 200..299) {
                 throw IOException(
                     "Mail script HTTP ${r.status} via relay " +
-                        "(outbound ${item.outbound})",
+                        "(outbound ${item.outbound})" +
+                        if (r.status == 403) {
+                            " — Apps Script not authorized: run " +
+                                "authorizeSitra in the editor, approve " +
+                                "Gmail, redeploy New version, access Anyone"
+                        } else "",
                 )
             }
             r.body.toString(Charsets.UTF_8)
@@ -433,7 +438,14 @@ class EmailApi(
             } ?: ByteArray(0)
             conn.disconnect()
             if (status !in 200..299) {
-                throw IOException("Mail script HTTP $status (direct)")
+                throw IOException(
+                    "Mail script HTTP $status (direct)" +
+                        if (status == 403) {
+                            " — Apps Script not authorized: run " +
+                                "authorizeSitra in the editor, approve " +
+                                "Gmail, redeploy New version, access Anyone"
+                        } else "",
+                )
             }
             return bytes.toString(Charsets.UTF_8)
         }

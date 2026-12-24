@@ -851,7 +851,14 @@ class RelayClient(
             return followRedirect(location, sni, trace, readTimeoutMs)
         }
         if (resp.status !in 200..299) {
-            throw IllegalStateException("Apps Script HTTP ${resp.status}")
+            throw IllegalStateException(
+                "Apps Script HTTP ${resp.status}" +
+                    if (resp.status == 403) {
+                        " — script not authorized (run authorizeSitra " +
+                            "in the editor, approve, redeploy New " +
+                            "version, access Anyone)"
+                    } else "",
+            )
         }
         return maybeGunzip(resp)
     }

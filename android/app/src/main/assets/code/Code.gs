@@ -98,10 +98,18 @@
  *   deployment per Gmail account. Anyone holding AUTH_KEY + the
  *   deployment URL has full read/send access to that mailbox: keep
  *   AUTH_KEY long and private, exactly like the relay key.
- *   SETUP for mail: paste this Code.gs, deploy a NEW VERSION of the
- *   Web App (Execute as "Me", access "Anyone"), and approve the
- *   Gmail authorization prompt when Google asks (first mail call /
- *   first run). Without that approval mail ops return an error.
+ *   SETUP for mail (ORDER MATTERS — adding GmailApp changes the
+ *   script's OAuth scopes, and until you re-authorize, Google
+ *   answers EVERY web-app call with HTTP 403, relay included):
+ *     1. Paste this Code.gs, KEEP your AUTH_KEY and WORKER_URL
+ *        values (pasting resets them to CHANGE_ME placeholders).
+ *     2. In the editor, select function authorizeSitra and Run it.
+ *        Approve every permission (Gmail read/send, external
+ *        requests). This is the step that clears the 403.
+ *     3. Deploy > Manage deployments > edit (pencil) > Version:
+ *        New version, Execute as "Me", Who has access "Anyone"
+ *        (NOT "Anyone with Google account" — the app POSTs without
+ *        a Google sign-in and gets 403), then Deploy.
  *   Caps: list max 50 threads, message bodies truncated (plain
  *   100k / HTML 200k chars), attachment download 15 MB, send
  *   attachments 7 MB total decoded. GmailApp/MailApp daily quotas
@@ -114,6 +122,21 @@
 // CHANGE_ME for script-only mode (see header).
 var AUTH_KEY = 'CHANGE_ME_TO_A_LONG_RANDOM_SECRET';
 var WORKER_URL = 'https://CHANGE_ME.workers.dev/';
+
+/** RUN THIS ONCE in the Apps Script editor after pasting a Code.gs
+ *  that adds new services (e.g. GmailApp): it triggers Google's
+ *  authorization prompt for every scope this script needs. Until
+ *  approved, the Web App returns HTTP 403 for relay AND mail. */
+function authorizeSitra() {
+  var report = {};
+  report.inboxUnread = GmailApp.getInboxUnreadCount();
+  report.aliases = GmailApp.getAliases();
+  report.sendQuotaRemaining = MailApp.getRemainingDailyQuota();
+  report.workerConfigured = hasWorker_();
+  report.authKeySet = isConfigured_();
+  Logger.log(JSON.stringify(report));
+  return report;
+}
 
 var MAX_BATCH_ITEMS = 200;   // hard cap per client request
 var WORKER_CHUNK = 40;       // items per UrlFetchApp call to the Worker
@@ -501,7 +524,7 @@ function mailLabels_() {
     labels.push({ name: label.getName(), system: false, unread: unread });
   });
   var me = '';
-  try { me = Session.getEffectiveUser().getEmail() || ''; } catch (e) {}
+  try { me = GmailApp.getAliases()[0] || ''; } catch (e) {}
   var quota = -1;
   try { quota = MailApp.getRemainingDailyQuota(); } catch (e) {}
   return { labels: labels, me: me, sendQuotaRemaining: quota };

@@ -122,9 +122,11 @@ private const val EMAIL_SETUP_INFO =
         "1) Open script.google.com signed in as the Gmail account, " +
         "create a project and paste the current Code.gs (About tab " +
         "has it embedded). 2) Set AUTH_KEY in Code.gs to a long " +
-        "random secret. 3) Deploy as Web App: Execute as Me, access " +
-        "Anyone, and approve the Gmail authorization when Google " +
-        "asks. 4) Add the account here with the /exec deployment " +
+        "random secret (keep WORKER_URL too). 3) In the editor run " +
+        "authorizeSitra and approve Gmail — until you do, Google " +
+        "returns HTTP 403 for mail AND relay. 4) Deploy as Web " +
+        "App New version: Execute as Me, access Anyone (not Anyone " +
+        "with Google account). 5) Add the account here with /exec " +
         "URL (or deployment ID) and the same AUTH_KEY. One " +
         "deployment per Gmail account. Anyone with the URL + key " +
         "can read and send that mailbox, so keep the key private. " +
