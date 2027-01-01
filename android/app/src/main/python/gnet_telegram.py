@@ -58,6 +58,15 @@ notes) and "me" {id,name,username} on ready auth results.
 Entity offsets/lengths are UTF-16 code units, which is what
 Telegram (and Telethon) use natively; they pass through unchanged
 and the markdown parser below computes offsets in UTF-16 units.
+Dialog objs additionally carry pinned/archived/muted/verified/
+online/last_date/last_outgoing/last_entities/mention_unread/
+draft/typing/is_saved/folder_ids; dialogs() returns
+{dialogs, folders:[{id,title}], stories:[{chat_id,title,unread}],
+session} (folders/stories/archived best-effort). Chat actions:
+pin_chat / archive_chat / mute_chat / delete_chat /
+clear_history / search_all(query) -> {hits:[{chat_id,chat_title,
+message_id,text,date,entities}]}. mark_read takes force=True
+only for an explicit user "mark as read" tap (ghost bypass).
 """
 
 import asyncio
@@ -599,27 +608,88 @@ _ENTITY_TYPES = {
     "MessageEntityHashtag": "hashtag",
     "MessageEntityCashtag": "cashtag",
     "MessageEntityBotCommand": "bot_command",
+    "MessageEntityCustomEmoji": "custom_emoji",
 }
 
 
+def _raw_text(message):
+    """The unformatted message/caption text, never markdown.
+
+    Telethon's custom Message.message (the TL field) and
+    .raw_text are both the plain text the entity offsets index
+    into; .text is the parse_mode-formatted rendering and must
+    never be serialized (it would inject ** markers and shift
+    every offset). Media captions live in the same field, so
+    captioned media needs no special case. The client is also
+    created with parse_mode=None (see _start) so .text can
+    never silently format anywhere else either."""
+    text = getattr(message, "message", None)
+    if isinstance(text, str) and text:
+        return text
+    raw = getattr(message, "raw_text", None)
+    if isinstance(raw, str) and raw:
+        return raw
+    return text if isinstance(text, str) else ""
+
+
+def _entity_user_id(entity):
+    """Mention-name target id. MessageEntityMentionName carries
+    a plain int user_id, but InputMessageEntityMentionName
+    carries an InputUser object; int() on that raised and took
+    the whole history/dialogs serialization down with it."""
+    value = getattr(entity, "user_id", 0)
+    if isinstance(value, (int, float)):
+        return int(value)
+    inner = getattr(value, "user_id", 0)
+    return int(inner) if isinstance(inner, (int, float)) else 0
+
+
 def _entities_obj(message, text):
+    """Contract entities for a message. Always a list (possibly
+    empty), offsets/lengths UTF-16 units into `text` unchanged.
+
+    Source is message.entities (present on TL Message and on
+    Telethon's custom Message alike, captions included; it is
+    None only when the message truly has no formatting). If
+    that is empty, fall back to get_entities_text(), which
+    pairs each entity with its covered text -- it reads the
+    same .entities, so it only helps shapes where .entities
+    is not directly exposed, but it costs nothing."""
+    raw_entities = getattr(message, "entities", None) or []
+    if not raw_entities:
+        getter = getattr(message, "get_entities_text", None)
+        if callable(getter):
+            try:
+                raw_entities = [
+                    pair[0] for pair in (getter() or [])
+                    if isinstance(pair, (list, tuple)) and pair
+                ]
+            except Exception:
+                raw_entities = []
     out = []
-    for e in getattr(message, "entities", None) or []:
+    for e in raw_entities:
         type_ = _ENTITY_TYPES.get(_cls(e))
         if type_ is None:
-            continue  # custom emoji / bank card / unknown: not in contract
+            continue  # bank card / unknown: not in contract
+        try:
+            offset = int(getattr(e, "offset", 0) or 0)
+            length = int(getattr(e, "length", 0) or 0)
+        except Exception:
+            continue
+        if length <= 0 or offset < 0:
+            continue
         url = getattr(e, "url", "") or ""
         if _cls(e) == "MessageEntityUrl" and not url and text:
             try:
-                url = _u16slice(text, e.offset, e.length)
+                url = _u16slice(text, offset, length)
             except Exception:
                 url = ""
         out.append({
             "type": type_,
-            "offset": int(getattr(e, "offset", 0) or 0),
-            "length": int(getattr(e, "length", 0) or 0),
+            "offset": offset,
+            "length": length,
             "url": url,
-            "user_id": int(getattr(e, "user_id", 0) or 0),
+            "user_id": _entity_user_id(e),
         })
     return out
 
@@ -893,8 +963,12 @@ def _buttons_obj(message):
 
 
 def _message_obj(message):
-    text = getattr(message, "message", None) or ""
+    raw_text = _raw_text(message)
+    text = raw_text
     if not text:
+        # Service message: the synthesized text is not what any
+        # entities index into, so entities must not ride along
+        # (see the "entities" field below).
         text = _service_text(message)
     sender_id = 0
     try:
@@ -938,7 +1012,8 @@ def _message_obj(message):
         "reply_to_sender": "",
         "forward_from": forward_from,
         "views": int(getattr(message, "views", 0) or 0),
-        "entities": _entities_obj(message, text),
+        "entities": _entities_obj(message, raw_text)
+        if raw_text else [],
         "media": _media_obj(message),
         "reactions": _reactions_obj(message),
         "buttons": buttons,
@@ -946,13 +1021,57 @@ def _message_obj(message):
     }
 
 
+def _dialog_field(dialog, name, default=None):
+    """Dialog attribute, falling back to the raw TL dialog
+    (dialog.dialog) Telethon wraps: pinned / folder_id /
+    notify_settings / unread_mentions_count live there, while
+    the custom Dialog only surfaces some of them."""
+    value = getattr(dialog, name, None)
+    if value is None:
+        value = getattr(getattr(dialog, "dialog", None), name, None)
+    return default if value is None else value
+
+
+def _dialog_muted(dialog):
+    settings = _dialog_field(dialog, "notify_settings")
+    mute_until = getattr(settings, "mute_until", None)
+    if mute_until is None:
+        return False
+    # int epoch (2147483647 = forever) or datetime, by layer.
+    return _epoch(mute_until) > int(time.time())
+
+
+def _entity_online(entity):
+    status = getattr(entity, "status", None)
+    if _cls(status) != "UserStatusOnline":
+        return False
+    expires = getattr(status, "expires", None)
+    return expires is None or _epoch(expires) > int(time.time())
+
+
+def _dialog_draft(dialog):
+    """Server draft text. Telethon's custom Draft exposes
+    .text; the raw TL DraftMessage carries .message."""
+    draft = getattr(dialog, "draft", None)
+    if draft is None:
+        draft = getattr(getattr(dialog, "dialog", None),
+                        "draft", None)
+    if draft is None:
+        return ""
+    for attr in ("text", "message"):
+        value = getattr(draft, attr, None)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
 def _dialog_obj(dialog):
     entity = getattr(dialog, "entity", None)
     last = getattr(dialog, "message", None)
-    last_text = ""
-    if last is not None:
-        last_text = (getattr(last, "message", None) or "") \
-            or _media_label(last)
+    last_raw = _raw_text(last) if last is not None else ""
+    last_text = last_raw or (
+        _media_label(last) if last is not None else "")
+    folder_id = _dialog_field(dialog, "folder_id", 0) or 0
     return {
         "id": int(getattr(dialog, "id", 0) or 0)
         or _marked_entity_id(entity),
@@ -962,6 +1081,33 @@ def _dialog_obj(dialog):
         "unread": int(getattr(dialog, "unread_count", 0) or 0),
         "kind": _entity_kind(entity),
         "username": getattr(entity, "username", None) or "",
+        "pinned": bool(_dialog_field(dialog, "pinned", False)),
+        "archived": bool(
+            getattr(dialog, "archived", False)
+            or int(folder_id) == 1),
+        "muted": _dialog_muted(dialog),
+        "verified": bool(getattr(entity, "verified", False)),
+        "online": _entity_online(entity),
+        "last_date": _epoch(getattr(last, "date", None))
+        if last is not None else 0,
+        "last_outgoing": bool(getattr(last, "out", False))
+        if last is not None else False,
+        # Entities only when the preview IS the raw text; a
+        # synthesized "[Photo]" label has no valid offsets.
+        # (This field missing entirely was why rich text never
+        # rendered in the chat list.)
+        "last_entities": _entities_obj(last, last_raw)
+        if last_raw else [],
+        "mention_unread": int(
+            _dialog_field(dialog, "unread_mentions_count", 0)
+            or 0),
+        "draft": _dialog_draft(dialog),
+        # Typing is a live update, not dialog state; Kotlin
+        # owns it locally. Always "" from here.
+        "typing": "",
+        "is_saved": bool(getattr(entity, "is_self", False)),
+        # Filled by _Client._dialogs from the folder filters.
+        "folder_ids": [],
     }
 
 
@@ -973,6 +1119,19 @@ def _entity_dialog_obj(entity):
         "unread": 0,
         "kind": _entity_kind(entity),
         "username": getattr(entity, "username", None) or "",
+        "pinned": False,
+        "archived": False,
+        "muted": False,
+        "verified": bool(getattr(entity, "verified", False)),
+        "online": _entity_online(entity),
+        "last_date": 0,
+        "last_outgoing": False,
+        "last_entities": [],
+        "mention_unread": 0,
+        "draft": "",
+        "typing": "",
+        "is_saved": bool(getattr(entity, "is_self", False)),
+        "folder_ids": [],
     }
 
 
@@ -1275,6 +1434,10 @@ class _Client:
         self._poll_gen = 0
         self.inflight = 0  # _call RPCs currently running
         self._name_cache = {}  # marked peer id -> display name
+        # marked peer id -> monotonic time of a failed lookup,
+        # so an unresolvable sender does not cost an RPC on
+        # every history load.
+        self._name_miss_cache = {}
         # Ghost mode: while True, mark_read is a no-op and no read
         # acknowledgement is ever sent. Survives start/stop; Kotlin
         # re-applies it via set_ghost_mode. Default off.
@@ -1309,6 +1472,12 @@ class _Client:
             device_model="G-net",
             system_version="Android",
             app_version="0.15.1",
+            # Never let Telethon format text: serializers emit
+            # raw text + entities and Kotlin renders them.
+            # (Default parse_mode would make message.text
+            # markdown; send paths pass formatting_entities
+            # explicitly, so None changes nothing there.)
+            parse_mode=None,
         )
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)
@@ -1464,19 +1633,64 @@ class _Client:
                     _snippet(obj["text"] or _media_label(message)),
                     obj["sender_name"], obj["sender_id"])
         await self._resolve_replies(messages, objs, wanted)
-        for peer_id, slots in list(wanted.items())[:30]:
-            name = self._name_cache.get(peer_id, "")
-            if not name:
-                try:
-                    entity = await self.client.get_entity(peer_id)
-                    name = _display_name(entity)
-                except Exception:
-                    name = ""
+        # Name resolution, batched: one get_entity([...]) for
+        # every unknown peer instead of one sequential RPC per
+        # peer (each RPC is a full relay round trip, so a group
+        # history with 20 unknown senders used to cost 20).
+        # Reply targets are likewise one get_messages(ids=[...])
+        # per chat in _resolve_replies, with positive and
+        # negative caching -- no per-message RPC remains.
+        now = time.monotonic()
+        unknown = []
+        for peer_id in list(wanted)[:30]:
+            if peer_id in self._name_cache:
+                continue
+            missed_at = self._name_miss_cache.get(peer_id, 0)
+            if missed_at and now - missed_at < 600:
+                continue
+            unknown.append(peer_id)
+        if unknown and self.client is not None:
+            resolved = {}
+            try:
+                entities = await self.client.get_entity(unknown)
+                if not isinstance(entities, (list, tuple)):
+                    entities = [entities]
+                for entity in entities:
+                    if entity is not None:
+                        resolved[_marked_entity_id(entity)] = \
+                            _display_name(entity)
+            except Exception:
+                resolved = {}
+            if not resolved and len(unknown) > 1:
+                # Batched lookup unsupported / failed wholesale:
+                # fall back to per-peer, still capped.
+                for peer_id in unknown:
+                    try:
+                        entity = await self.client.get_entity(
+                            peer_id)
+                        name = _display_name(entity)
+                    except Exception:
+                        name = ""
+                    if name:
+                        resolved[peer_id] = name
+            for peer_id in unknown:
+                name = resolved.get(peer_id, "")
                 if name:
                     self._name_cache[peer_id] = name
+                    self._name_miss_cache.pop(peer_id, None)
+                else:
+                    self._name_miss_cache[peer_id] = now
+        for peer_id, slots in wanted.items():
+            name = self._name_cache.get(peer_id, "")
             if name:
                 for obj, field in slots:
                     obj[field] = name
+        with_entities = sum(
+            1 for obj in objs if obj["entities"])
+        if with_entities:
+            self._log(
+                "serialize {} msgs, {} with entities".format(
+                    len(objs), with_entities))
         return objs
 
     async def _serialize_one(self, message):
@@ -1567,12 +1781,15 @@ class _Client:
         return {"ok": True, "ghost": self.ghost_mode,
                 "session": self._session()}
 
-    async def _mark_read(self, chat_id, max_id=0):
+    async def _mark_read(self, chat_id, max_id=0, force=False):
         # The ONLY read-acknowledgement path in this module.
         # _dialogs / _history / polling never ack (iter_dialogs and
         # get_messages don't mark read), so ghost mode only has to
-        # gate this one call.
-        if self.ghost_mode:
+        # gate this one call. force=True is the explicit
+        # user-tapped "mark as read" (Kotlin markChatRead): that
+        # tap is consent for this chat even in ghost mode.
+        # Automatic paths (open chat, new message) never force.
+        if self.ghost_mode and not force:
             return {"ok": True, "ghost": True,
                     "session": self._session()}
         await self.client.send_read_acknowledge(
@@ -1583,13 +1800,257 @@ class _Client:
     # -- dialogs / history ---------------------------------------------
     # Neither acks reads; see _mark_read.
     async def _dialogs(self, limit):
+        """Dialogs + folders + stories + archived, merged.
+
+        The main list is the only essential part; folders,
+        stories and archived are each best-effort (own
+        try/except, logged) so a failure there can never fail
+        the chat list. Each extra is one RPC over the relay.
+        limit is clamped: iter_dialogs pages at 100, so a
+        larger limit silently multiplies relay round trips."""
+        limit = max(1, min(int(limit or 100), 200))
         out = []
+        by_id = {}
         async for dialog in self.client.iter_dialogs(limit=limit):
             obj = _dialog_obj(dialog)
             if obj["id"] and obj["title"]:
                 self._name_cache[obj["id"]] = obj["title"]
-            out.append(obj)
-        return {"dialogs": out, "session": self._session()}
+            if obj["id"] and obj["id"] not in by_id:
+                by_id[obj["id"]] = obj
+                out.append(obj)
+        # Archived chats are a separate folder server-side and
+        # never appear in the main list.
+        try:
+            async for dialog in self.client.iter_dialogs(
+                    limit=limit, archived=True):
+                obj = _dialog_obj(dialog)
+                obj["archived"] = True
+                if not obj["id"]:
+                    continue
+                if obj["id"] in by_id:
+                    by_id[obj["id"]]["archived"] = True
+                else:
+                    by_id[obj["id"]] = obj
+                    out.append(obj)
+                    if obj["title"]:
+                        self._name_cache[obj["id"]] = obj["title"]
+        except Exception as e:
+            self._log("archived dialogs failed: {}".format(e))
+        # folders/stories keys are present only when their
+        # fetch succeeded (possibly empty), so Kotlin can tell
+        # "none" from "failed" and keep its cached copy on
+        # failure instead of wiping the tray/folder tabs.
+        result = {"dialogs": out, "session": self._session()}
+        try:
+            result["folders"] = await self._folders(out)
+        except Exception as e:
+            self._log("dialog folders failed: {}".format(e))
+        try:
+            result["stories"] = await self._stories()
+        except Exception as e:
+            self._log("stories failed: {}".format(e))
+        return result
+
+    async def _folders(self, dialogs):
+        """Real chat folders via messages.GetDialogFilters.
+        Fills each dialog obj's folder_ids in place (include +
+        pinned peers, minus exclude peers, plus the category
+        flags groups/broadcasts/bots/contacts/non_contacts
+        matched against kind) and returns [{id, title}].
+        The default "All chats" filter has no id/title and is
+        skipped; folder 1 is Archive, not a filter."""
+        functions = _tl["functions"]
+        result = await self.client(
+            functions.messages.GetDialogFiltersRequest())
+        # Newer layers wrap the list: dialogFilters.filters.
+        filters = getattr(result, "filters", None) or result or []
+        folders = []
+        for dialog_filter in filters:
+            if _cls(dialog_filter) == "DialogFilterDefault":
+                continue
+            folder_id = int(
+                getattr(dialog_filter, "id", 0) or 0)
+            if not folder_id:
+                continue
+            title = getattr(dialog_filter, "title", "")
+            if not isinstance(title, str):
+                # TextWithEntities in newer layers.
+                title = getattr(title, "text", "") or ""
+            folders.append({"id": folder_id, "title": title})
+            include = set()
+            for attr in ("include_peers", "pinned_peers"):
+                for peer in getattr(dialog_filter, attr, None) \
+                        or []:
+                    peer_id = _marked_peer_id(peer)
+                    if peer_id:
+                        include.add(peer_id)
+            exclude = set()
+            for peer in getattr(dialog_filter, "exclude_peers",
+                                None) or []:
+                peer_id = _marked_peer_id(peer)
+                if peer_id:
+                    exclude.add(peer_id)
+            for obj in dialogs:
+                if obj["id"] in exclude:
+                    continue
+                member = obj["id"] in include
+                if not member:
+                    kind = obj.get("kind", "")
+                    if kind == "group" and getattr(
+                            dialog_filter, "groups", False):
+                        member = True
+                    elif kind == "channel" and getattr(
+                            dialog_filter, "broadcasts", False):
+                        member = True
+                    elif kind == "bot" and getattr(
+                            dialog_filter, "bots", False):
+                        member = True
+                    elif kind == "user" and (
+                            getattr(dialog_filter, "contacts",
+                                    False)
+                            or getattr(dialog_filter,
+                                       "non_contacts", False)):
+                        # Contact-ness is not in the dialog obj;
+                        # including all users in a contacts-only
+                        # folder would be wrong, so only an
+                        # explicit include_peers entry counts.
+                        member = False
+                if member and folder_id not in obj["folder_ids"]:
+                    obj["folder_ids"].append(folder_id)
+        return folders
+
+    async def _stories(self):
+        """Story tray via stories.GetAllStories, best-effort.
+        Returns [{chat_id, title, unread}]; unread = any story
+        newer than the peer's max_read_id."""
+        functions = _tl["functions"]
+        result = await self.client(
+            functions.stories.GetAllStoriesRequest())
+        titles = {}
+        for entity in list(getattr(result, "users", None) or []) \
+                + list(getattr(result, "chats", None) or []):
+            entity_id = _marked_entity_id(entity)
+            if entity_id:
+                titles[entity_id] = _display_name(entity)
+        stories = []
+        for peer_stories in getattr(result, "peer_stories",
+                                    None) or []:
+            chat_id = _marked_peer_id(
+                getattr(peer_stories, "peer", None))
+            if not chat_id:
+                continue
+            max_read_id = int(
+                getattr(peer_stories, "max_read_id", 0) or 0)
+            items = getattr(peer_stories, "stories", None) or []
+            unread = any(
+                int(getattr(item, "id", 0) or 0) > max_read_id
+                for item in items)
+            title = titles.get(chat_id) \
+                or self._name_cache.get(chat_id, "")
+            if title:
+                self._name_cache[chat_id] = title
+            stories.append({
+                "chat_id": chat_id,
+                "title": title,
+                "unread": bool(unread),
+            })
+        return stories
+
+    # -- chat actions (pin / archive / mute / delete / clear) -------
+    async def _pin_chat(self, chat_id, pinned):
+        functions = _tl["functions"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        await self.client(functions.messages.ToggleDialogPinRequest(
+            peer=peer, pinned=bool(pinned)))
+        return {"ok": True, "session": self._session()}
+
+    async def _archive_chat(self, chat_id, archived):
+        functions = _tl["functions"]
+        types = _tl["types"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        await self.client(functions.folders.EditPeerFoldersRequest(
+            folder_peers=[types.InputFolderPeer(
+                peer=peer,
+                folder_id=1 if archived else 0)]))
+        return {"ok": True, "session": self._session()}
+
+    async def _mute_chat(self, chat_id, muted):
+        functions = _tl["functions"]
+        types = _tl["types"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        # Only mute_until is set, so show_previews/silent/sound
+        # keep their server values. 2147483647 = muted forever.
+        await self.client(
+            functions.account.UpdateNotifySettingsRequest(
+                peer=types.InputNotifyPeer(peer=peer),
+                settings=types.InputPeerNotifySettings(
+                    mute_until=2147483647 if muted else 0)))
+        return {"ok": True, "session": self._session()}
+
+    async def _delete_chat(self, chat_id):
+        # revoke=False: delete for me / leave the group, never
+        # delete for everyone.
+        await self.client.delete_dialog(
+            int(chat_id), revoke=False)
+        return {"ok": True, "session": self._session()}
+
+    async def _clear_history(self, chat_id):
+        functions = _tl["functions"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        try:
+            # just_clear keeps the dialog, empties the history.
+            await self.client(
+                functions.messages.DeleteHistoryRequest(
+                    peer=peer, max_id=0, just_clear=True,
+                    revoke=False))
+        except Exception:
+            # Megagroups/channels reject messages.deleteHistory;
+            # channels.deleteHistory is their equivalent (it
+            # clears for everyone in a megagroup -- that is the
+            # only server semantics there). Reraise if this
+            # also fails so Kotlin reverts.
+            await self.client(
+                functions.channels.DeleteHistoryRequest(
+                    channel=peer, max_id=0))
+        return {"ok": True, "session": self._session()}
+
+    async def _search_all(self, query):
+        """Global message search -> {hits: [{chat_id,
+        chat_title, message_id, text, date, entities}]}."""
+        query = (query or "").strip()
+        if not query:
+            return {"hits": [], "session": self._session()}
+        hits = []
+        async for message in self.client.iter_messages(
+                None, search=query, limit=50):
+            if message is None:
+                continue
+            chat_id = _chat_id_of(message)
+            raw_text = _raw_text(message)
+            text = raw_text or _media_label(message)
+            if not chat_id or not text:
+                continue
+            # message.chat is the cached entity from the search
+            # result bundle (no RPC); fall back to name cache.
+            title = ""
+            try:
+                title = _display_name(
+                    getattr(message, "chat", None))
+            except Exception:
+                title = ""
+            if not title:
+                title = self._name_cache.get(chat_id, "")
+            hits.append({
+                "chat_id": chat_id,
+                "chat_title": title,
+                "message_id": int(
+                    getattr(message, "id", 0) or 0),
+                "text": text,
+                "date": _epoch(getattr(message, "date", None)),
+                "entities": _entities_obj(message, raw_text)
+                if raw_text else [],
+            })
+        return {"hits": hits, "session": self._session()}
 
     async def _history(self, chat_id, limit, offset_id):
         limit = max(1, int(limit))
@@ -2620,9 +3081,40 @@ def edit_message(chat_id, msg_id, text):
         _client._edit_message(chat_id, msg_id, text or "")))
 
 
-def mark_read(chat_id, max_id=0):
+def mark_read(chat_id, max_id=0, force=False):
     return _wrap(lambda: _client._call(
-        _client._mark_read(chat_id, int(max_id or 0))))
+        _client._mark_read(chat_id, int(max_id or 0),
+                           bool(force))))
+
+
+def pin_chat(chat_id, pinned):
+    return _wrap(lambda: _client._call(
+        _client._pin_chat(chat_id, bool(pinned))))
+
+
+def archive_chat(chat_id, archived):
+    return _wrap(lambda: _client._call(
+        _client._archive_chat(chat_id, bool(archived))))
+
+
+def mute_chat(chat_id, muted):
+    return _wrap(lambda: _client._call(
+        _client._mute_chat(chat_id, bool(muted))))
+
+
+def delete_chat(chat_id):
+    return _wrap(lambda: _client._call(
+        _client._delete_chat(chat_id)))
+
+
+def clear_history(chat_id):
+    return _wrap(lambda: _client._call(
+        _client._clear_history(chat_id)))
+
+
+def search_all(query):
+    return _wrap(lambda: _client._call(
+        _client._search_all(query or "")))
 
 
 def set_ghost_mode(enabled):

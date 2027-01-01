@@ -2,6 +2,8 @@ package com.gnet.app.ui
 
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.activity.compose.BackHandler
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.media.AudioAttributes
@@ -39,7 +41,9 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.border
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -50,6 +54,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.Bookmark
+import androidx.compose.material.icons.outlined.Delete
+import androidx.compose.material.icons.outlined.DoneAll
+import androidx.compose.material.icons.outlined.History
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
+import androidx.compose.material.icons.outlined.MarkChatRead
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.NotificationsOff
+import androidx.compose.material.icons.outlined.PersonAdd
+import androidx.compose.material.icons.outlined.PushPin
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Unarchive
+import androidx.compose.material.icons.outlined.ViewAgenda
+import androidx.compose.material.icons.outlined.ViewHeadline
 import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AttachFile
@@ -82,6 +103,11 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -105,6 +131,8 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.produceState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -113,6 +141,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -148,6 +177,8 @@ import com.gnet.app.telegram.TelegramCredentials
 import com.gnet.app.telegram.TelegramManager
 import com.gnet.app.telegram.TgAuth
 import com.gnet.app.telegram.TgChat
+import com.gnet.app.telegram.TgEntity
+import com.gnet.app.telegram.TgSearchHit
 import com.gnet.app.telegram.TgMedia
 import com.gnet.app.telegram.TgMessage
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -158,7 +189,10 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.random.Random
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.util.Calendar
 
 @Composable
 fun TelegramScreen(vm: GNetViewModel) {
@@ -409,10 +443,10 @@ fun TelegramScreen(vm: GNetViewModel) {
     Column(Modifier.fillMaxSize()) {
     Box(Modifier.weight(1f)) {
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        Modifier.fillMaxSize().padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
+        Box(Modifier.padding(horizontal = 20.dp)) {
         UtilityPageHeader(
             "Telegram",
             if (settings.useGnetFor("telegram")) {
@@ -441,6 +475,7 @@ fun TelegramScreen(vm: GNetViewModel) {
                 }
             }
         }
+        }
         // Multi-account: switch/add/remove; each account keeps its
         // own session + api pair, encrypted.
         var tgAccounts by remember {
@@ -450,6 +485,42 @@ fun TelegramScreen(vm: GNetViewModel) {
         var showAddAccount by remember { mutableStateOf(false) }
         var editMenu by remember { mutableStateOf(false) }
         var showRename by remember { mutableStateOf(false) }
+        val chatsReady = auth == TgAuth.READY || chats.isNotEmpty()
+        var accountExpanded by rememberSaveable {
+            mutableStateOf(false)
+        }
+        if (chatsReady) {
+            Row(
+                Modifier.fillMaxWidth()
+                    .padding(horizontal = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = {
+                        accountExpanded = !accountExpanded
+                    },
+                ) {
+                    Text(
+                        "Account" + if (ghostMode) {
+                            " · ghost mode"
+                        } else "",
+                    )
+                    Icon(
+                        if (accountExpanded) {
+                            Icons.Outlined.KeyboardArrowUp
+                        } else {
+                            Icons.Outlined.KeyboardArrowDown
+                        },
+                        if (accountExpanded) {
+                            "Hide account"
+                        } else "Show account",
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+        }
+        if (!chatsReady || accountExpanded) {
+        Box(Modifier.padding(horizontal = 20.dp)) {
         RelayCard {
           Column(
             Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
@@ -682,6 +753,8 @@ fun TelegramScreen(vm: GNetViewModel) {
             }
           }
         }
+        }
+        }
         if (showAddAccount) {
             var newName by remember { mutableStateOf("") }
             var newSession by remember { mutableStateOf("") }
@@ -742,150 +815,21 @@ fun TelegramScreen(vm: GNetViewModel) {
             )
         }
         if (status.isNotBlank() && auth != TgAuth.READY) {
-            SmallChip(status)
+            Box(Modifier.padding(horizontal = 20.dp)) {
+                SmallChip(status)
+            }
         }
-        if (auth == TgAuth.READY || chats.isNotEmpty()) {
+        if (chatsReady) {
             // Cached chats render instantly on reopen while the
             // client reconnects/refreshes in the background.
-            // Refresh is the header icon; Export/Log out are in
-            // the account box above.
-            var showJoin by remember { mutableStateOf(false) }
-            OutlinedButton(
-                onClick = { showJoin = true },
-                shape = PillShape,
-                modifier = Modifier.fillMaxWidth().height(44.dp),
-            ) { Text("Join or start bot") }
-            if (showJoin) {
-                var target by remember { mutableStateOf("") }
-                var param by remember { mutableStateOf("") }
-                AlertDialog(
-                    onDismissRequest = { showJoin = false },
-                    title = { Text("Join or start bot") },
-                    text = {
-                        Column(
-                            verticalArrangement =
-                                Arrangement.spacedBy(10.dp),
-                        ) {
-                            OutlinedTextField(
-                                target, { target = it },
-                                label = {
-                                    Text(
-                                        "Link, @username or id",
-                                    )
-                                },
-                                placeholder = {
-                                    Text("t.me/... or @name")
-                                },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                            OutlinedTextField(
-                                param, { param = it },
-                                label = {
-                                    Text(
-                                        "Bot start parameter " +
-                                            "(optional)",
-                                    )
-                                },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                            )
-                        }
-                    },
-                    confirmButton = {
-                        Row(
-                            horizontalArrangement =
-                                Arrangement.spacedBy(4.dp),
-                        ) {
-                            TextButton(
-                                onClick = {
-                                    showJoin = false
-                                    TelegramManager.join(target)
-                                },
-                                enabled = target.isNotBlank(),
-                            ) { Text("Join") }
-                            TextButton(
-                                onClick = {
-                                    showJoin = false
-                                    TelegramManager.startBot(
-                                        target, param,
-                                    )
-                                },
-                                enabled = target.isNotBlank(),
-                            ) { Text("Start bot") }
-                        }
-                    },
-                    dismissButton = {
-                        TextButton(
-                            onClick = { showJoin = false },
-                        ) { Text("Cancel") }
-                    },
-                )
-            }
-            if (chats.isEmpty()) {
-                Text(
-                    "No chats loaded yet.",
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            chats.forEach { chat ->
-                RelayCard {
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clickable {
-                                TelegramManager.openChat(chat.id)
-                            }
-                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        // Whole row (avatar, title, preview,
-                        // tags) opens the chat. The profile is
-                        // reached from the chat header only;
-                        // no nested clickables here, they steal
-                        // the row tap.
-                        ChatAvatar(chat.title, chat.kind)
-                        Column(Modifier.weight(1f)) {
-                            Row(
-                                verticalAlignment =
-                                    Alignment.CenterVertically,
-                                horizontalArrangement =
-                                    Arrangement.spacedBy(6.dp),
-                            ) {
-                                Text(
-                                    chat.title,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                // Row order: name, tags on the
-                                // right, unread count last.
-                                if (chat.kind.isNotBlank()) {
-                                    SmallChip(chat.kind)
-                                }
-                                if (chat.unread > 0) {
-                                    SmallChip("${chat.unread}")
-                                }
-                            }
-                            if (chat.lastMessage.isNotEmpty()) {
-                                Text(
-                                    chat.lastMessage,
-                                    style = MaterialTheme.typography
-                                        .bodySmall,
-                                    color = MaterialTheme.colorScheme
-                                        .onSurfaceVariant,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier
-                                        .fillMaxWidth(),
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            TelegramChatList(chats, Modifier.weight(1f))
         } else {
+            Column(
+                Modifier.weight(1f)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
             RelayCard {
                 Column(
                     Modifier.padding(18.dp),
@@ -1145,12 +1089,1142 @@ fun TelegramScreen(vm: GNetViewModel) {
                     }
                 }
             }
+            Spacer(Modifier.height(16.dp))
+            }
         }
-        Spacer(Modifier.height(16.dp))
     }
     }
     TgMiniPlayerBar()
     }
+}
+
+// ── Chat list (Telegram-style) ───────────────────────────────────
+//
+// Folder tabs, stories row, archived page, pinned/saved first,
+// swipe + long-press actions, search over chats and messages.
+// The list is a LazyColumn with stable keys/content types and
+// all filtering/sorting is remembered off the composition path:
+// the old layout composed every chat card eagerly inside a
+// verticalScroll column, which was the main list jank.
+
+private data class TgListTab(
+    val key: String,
+    val title: String,
+    val unread: Int,
+)
+
+@Composable
+private fun TelegramChatList(
+    chats: List<TgChat>,
+    modifier: Modifier = Modifier,
+) {
+    val folders by TelegramManager.folders.collectAsState()
+    val stories by TelegramManager.stories.collectAsState()
+    val searchHits by TelegramManager.searchHits.collectAsState()
+    val searching by TelegramManager.searching.collectAsState()
+
+    var selectedTab by rememberSaveable { mutableStateOf("all") }
+    var archivedOpen by rememberSaveable { mutableStateOf(false) }
+    var searchOpen by rememberSaveable { mutableStateOf(false) }
+    var query by rememberSaveable { mutableStateOf("") }
+    // Density: two-line preview (Telegram default) or one-line.
+    var twoLine by rememberSaveable { mutableStateOf(true) }
+    var menuChatId by remember { mutableStateOf<Long?>(null) }
+    // (chatId, "clear" | "delete") awaiting confirmation.
+    var confirm by remember {
+        mutableStateOf<Pair<Long, String>?>(null)
+    }
+    var showJoin by remember { mutableStateOf(false) }
+
+    // Back steps one level: search/archived -> chat list. (This
+    // handler is innermost while open, so it wins over App.kt's
+    // stack handler; it is disabled the moment neither is open.)
+    BackHandler(enabled = archivedOpen || searchOpen) {
+        if (searchOpen) {
+            searchOpen = false
+            query = ""
+            TelegramManager.clearSearch()
+        } else {
+            archivedOpen = false
+        }
+    }
+
+    LaunchedEffect(searchOpen, query) {
+        if (!searchOpen) return@LaunchedEffect
+        if (query.isBlank()) {
+            TelegramManager.clearSearch()
+            return@LaunchedEffect
+        }
+        delay(350)
+        TelegramManager.searchAll(query.trim())
+    }
+
+    val tabs = remember(chats, folders) {
+        val active = chats.filter { !it.archived }
+        fun unreadOf(list: List<TgChat>) = list.sumOf { it.unread }
+        val result = mutableListOf(
+            TgListTab("all", "All", unreadOf(active)),
+        )
+        if (folders.isNotEmpty()) {
+            folders.forEach { folder ->
+                val inFolder = active.filter {
+                    folder.id in it.folderIds
+                }
+                result += TgListTab(
+                    "folder:${folder.id}", folder.title,
+                    unreadOf(inFolder),
+                )
+            }
+        } else {
+            val auto = listOf(
+                Triple("personal", "Personal") { c: TgChat ->
+                    c.kind == "user" || c.isSaved
+                },
+                Triple("groups", "Groups") { c: TgChat ->
+                    c.kind == "group"
+                },
+                Triple("channels", "Channels") { c: TgChat ->
+                    c.kind == "channel"
+                },
+                Triple("bots", "Bots") { c: TgChat ->
+                    c.kind == "bot"
+                },
+                Triple("unread", "Unread") { c: TgChat ->
+                    c.unread > 0 || c.mentionUnread > 0
+                },
+            )
+            auto.forEach { (key, title, match) ->
+                val inTab = active.filter(match)
+                if (inTab.isNotEmpty()) {
+                    result += TgListTab(
+                        key, title, unreadOf(inTab),
+                    )
+                }
+            }
+        }
+        result
+    }
+    val effectiveTab = if (tabs.any { it.key == selectedTab }) {
+        selectedTab
+    } else {
+        "all"
+    }
+    val archivedCount = remember(chats) {
+        chats.count { it.archived }
+    }
+    val archivedUnread = remember(chats) {
+        chats.filter { it.archived }.sumOf { it.unread }
+    }
+    val chatsById = remember(chats) { chats.associateBy { it.id } }
+
+    // Filter + order once per input change, never per frame:
+    // Saved Messages first, then pinned in the manager's pinned
+    // order, then the rest newest-first (stable, so a manager
+    // order with no dates is preserved).
+    val visible = remember(
+        chats, effectiveTab, archivedOpen, searchOpen, query,
+    ) {
+        var list = chats.filter { it.archived == archivedOpen }
+        if (!archivedOpen) {
+            list = when {
+                effectiveTab == "all" -> list
+                effectiveTab.startsWith("folder:") -> {
+                    val folderId = effectiveTab
+                        .removePrefix("folder:").toIntOrNull()
+                    list.filter { folderId in it.folderIds }
+                }
+                effectiveTab == "personal" -> list.filter {
+                    it.kind == "user" || it.isSaved
+                }
+                effectiveTab == "groups" ->
+                    list.filter { it.kind == "group" }
+                effectiveTab == "channels" ->
+                    list.filter { it.kind == "channel" }
+                effectiveTab == "bots" ->
+                    list.filter { it.kind == "bot" }
+                effectiveTab == "unread" -> list.filter {
+                    it.unread > 0 || it.mentionUnread > 0
+                }
+                else -> list
+            }
+        }
+        if (searchOpen && query.isNotBlank()) {
+            val q = query.trim()
+            list = list.filter {
+                it.title.contains(q, ignoreCase = true) ||
+                    it.username.contains(q, ignoreCase = true) ||
+                    it.lastMessage.contains(q, ignoreCase = true)
+            }
+        }
+        val saved = list.filter { it.isSaved }
+        val pinned = list.filter { !it.isSaved && it.pinned }
+        val rest = list.filter { !it.isSaved && !it.pinned }
+            .sortedByDescending { it.lastDate }
+        saved + pinned + rest
+    }
+
+    val onOpenChat = remember<(Long) -> Unit> {
+        { id -> TelegramManager.openChat(id) }
+    }
+    val onLongPressChat = remember<(Long) -> Unit> {
+        { id -> menuChatId = id }
+    }
+
+    if (showJoin) {
+        var target by remember { mutableStateOf("") }
+        var param by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showJoin = false },
+            title = { Text("Join or start bot") },
+            text = {
+                Column(
+                    verticalArrangement =
+                        Arrangement.spacedBy(10.dp),
+                ) {
+                    OutlinedTextField(
+                        target, { target = it },
+                        label = { Text("Link, @username or id") },
+                        placeholder = { Text("t.me/... or @name") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        param, { param = it },
+                        label = {
+                            Text(
+                                "Bot start parameter (optional)",
+                            )
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            },
+            confirmButton = {
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(4.dp),
+                ) {
+                    TextButton(
+                        onClick = {
+                            showJoin = false
+                            TelegramManager.join(target)
+                        },
+                        enabled = target.isNotBlank(),
+                    ) { Text("Join") }
+                    TextButton(
+                        onClick = {
+                            showJoin = false
+                            TelegramManager.startBot(target, param)
+                        },
+                        enabled = target.isNotBlank(),
+                    ) { Text("Start bot") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showJoin = false }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    menuChatId?.let { id ->
+        chatsById[id]?.let { chat ->
+            AlertDialog(
+                onDismissRequest = { menuChatId = null },
+                title = {
+                    Text(
+                        chat.title, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                },
+                text = {
+                    Column {
+                        MenuRow(
+                            if (chat.pinned) {
+                                "Unpin"
+                            } else "Pin",
+                            Icons.Outlined.PushPin,
+                        ) {
+                            menuChatId = null
+                            TelegramManager.pinChat(
+                                id, !chat.pinned,
+                            )
+                        }
+                        MenuRow(
+                            if (chat.archived) {
+                                "Unarchive"
+                            } else "Archive",
+                            if (chat.archived) {
+                                Icons.Outlined.Unarchive
+                            } else Icons.Outlined.Archive,
+                        ) {
+                            menuChatId = null
+                            TelegramManager.archiveChat(
+                                id, !chat.archived,
+                            )
+                        }
+                        MenuRow(
+                            if (chat.muted) {
+                                "Unmute"
+                            } else "Mute",
+                            if (chat.muted) {
+                                Icons.Outlined.Notifications
+                            } else {
+                                Icons.Outlined.NotificationsOff
+                            },
+                        ) {
+                            menuChatId = null
+                            TelegramManager.muteChat(
+                                id, !chat.muted,
+                            )
+                        }
+                        if (chat.unread > 0 ||
+                            chat.mentionUnread > 0
+                        ) {
+                            MenuRow(
+                                "Mark as read",
+                                Icons.Outlined.MarkChatRead,
+                            ) {
+                                menuChatId = null
+                                TelegramManager.markChatRead(id)
+                            }
+                        }
+                        MenuRow(
+                            "Clear history",
+                            Icons.Outlined.History,
+                        ) {
+                            menuChatId = null
+                            confirm = id to "clear"
+                        }
+                        MenuRow(
+                            "Delete chat",
+                            Icons.Outlined.Delete,
+                            destructive = true,
+                        ) {
+                            menuChatId = null
+                            confirm = id to "delete"
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = { menuChatId = null },
+                    ) { Text("Close") }
+                },
+            )
+        }
+    }
+    confirm?.let { (id, action) ->
+        val title = chatsById[id]?.title ?: "this chat"
+        AlertDialog(
+            onDismissRequest = { confirm = null },
+            title = {
+                Text(
+                    if (action == "delete") {
+                        "Delete chat?"
+                    } else "Clear history?",
+                )
+            },
+            text = {
+                Text(
+                    if (action == "delete") {
+                        "Delete \"$title\" and its history?"
+                    } else {
+                        "Clear all messages in \"$title\"?"
+                    },
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirm = null
+                    if (action == "delete") {
+                        TelegramManager.deleteChat(id)
+                    } else {
+                        TelegramManager.clearHistory(id)
+                    }
+                }) {
+                    Text(
+                        if (action == "delete") {
+                            "Delete"
+                        } else "Clear",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirm = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
+    }
+
+    Column(modifier) {
+        // Toolbar: search field toggles in place of the icons.
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            when {
+                archivedOpen -> {
+                    IconButton(
+                        onClick = { archivedOpen = false },
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined
+                                .ArrowBack,
+                            "Back to chats",
+                        )
+                    }
+                    Text(
+                        "Archived chats",
+                        style = MaterialTheme.typography
+                            .titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                searchOpen -> {
+                    IconButton(onClick = {
+                        searchOpen = false
+                        query = ""
+                        TelegramManager.clearSearch()
+                    }) {
+                        Icon(
+                            Icons.AutoMirrored.Outlined
+                                .ArrowBack,
+                            "Close search",
+                        )
+                    }
+                    OutlinedTextField(
+                        query, { query = it },
+                        placeholder = { Text("Search") },
+                        singleLine = true,
+                        trailingIcon = if (query.isNotEmpty()) {
+                            {
+                                IconButton(
+                                    onClick = { query = "" },
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.Close,
+                                        "Clear search",
+                                    )
+                                }
+                            }
+                        } else null,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                else -> {
+                    Spacer(Modifier.weight(1f))
+                    IconButton(onClick = { showJoin = true }) {
+                        Icon(
+                            Icons.Outlined.PersonAdd,
+                            "Join or start bot",
+                        )
+                    }
+                    IconButton(
+                        onClick = { twoLine = !twoLine },
+                    ) {
+                        Icon(
+                            if (twoLine) {
+                                Icons.Outlined.ViewHeadline
+                            } else Icons.Outlined.ViewAgenda,
+                            if (twoLine) {
+                                "One-line preview"
+                            } else "Two-line preview",
+                        )
+                    }
+                    IconButton(
+                        onClick = { searchOpen = true },
+                    ) {
+                        Icon(Icons.Outlined.Search, "Search")
+                    }
+                }
+            }
+        }
+
+        if (!archivedOpen && !searchOpen &&
+            stories.isNotEmpty()
+        ) {
+            LazyRow(
+                contentPadding = PaddingValues(
+                    horizontal = 16.dp, vertical = 6.dp,
+                ),
+                horizontalArrangement =
+                    Arrangement.spacedBy(14.dp),
+            ) {
+                items(
+                    stories,
+                    key = { it.chatId },
+                    contentType = { "story" },
+                ) { story ->
+                    val chat = chatsById[story.chatId]
+                    Column(
+                        Modifier.width(64.dp).clickable {
+                            onOpenChat(story.chatId)
+                        },
+                        horizontalAlignment =
+                            Alignment.CenterHorizontally,
+                        verticalArrangement =
+                            Arrangement.spacedBy(4.dp),
+                    ) {
+                        Box(
+                            Modifier.clip(CircleShape)
+                                .border(
+                                    width = 2.dp,
+                                    color = if (story.unread) {
+                                        MaterialTheme.colorScheme
+                                            .primary
+                                    } else {
+                                        MaterialTheme.colorScheme
+                                            .outlineVariant
+                                    },
+                                    shape = CircleShape,
+                                )
+                                .padding(3.dp),
+                        ) {
+                            ChatAvatar(
+                                chat?.title ?: story.title,
+                                chat?.kind ?: "user",
+                                size = 52.dp,
+                                saved = chat?.isSaved == true,
+                            )
+                        }
+                        Text(
+                            story.title,
+                            style = MaterialTheme.typography
+                                .labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!archivedOpen && !searchOpen && tabs.size > 1) {
+            LazyRow(
+                contentPadding = PaddingValues(
+                    horizontal = 16.dp, vertical = 4.dp,
+                ),
+                horizontalArrangement =
+                    Arrangement.spacedBy(8.dp),
+            ) {
+                items(
+                    tabs,
+                    key = { it.key },
+                    contentType = { "folder" },
+                ) { tab ->
+                    val selected = tab.key == effectiveTab
+                    Surface(
+                        shape = PillShape,
+                        color = if (selected) {
+                            MaterialTheme.colorScheme
+                                .primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme
+                                .surfaceVariant.copy(alpha = 0.6f)
+                        },
+                        modifier = Modifier.clickable {
+                            selectedTab = tab.key
+                        },
+                    ) {
+                        Row(
+                            Modifier.padding(
+                                horizontal = 12.dp,
+                                vertical = 6.dp,
+                            ),
+                            verticalAlignment =
+                                Alignment.CenterVertically,
+                            horizontalArrangement =
+                                Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                tab.title,
+                                style = MaterialTheme.typography
+                                    .labelLarge,
+                                fontWeight = if (selected) {
+                                    FontWeight.SemiBold
+                                } else FontWeight.Normal,
+                                maxLines = 1,
+                            )
+                            if (tab.unread > 0) {
+                                CountBadge(
+                                    tab.unread, muted = false,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        LazyColumn(
+            Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(bottom = 12.dp),
+        ) {
+            if (!archivedOpen && !searchOpen &&
+                effectiveTab == "all" && archivedCount > 0
+            ) {
+                item(key = "archived", contentType = "archived") {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable { archivedOpen = true }
+                            .padding(
+                                horizontal = 16.dp,
+                                vertical = 10.dp,
+                            ),
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                        horizontalArrangement =
+                            Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            Modifier.size(52.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    MaterialTheme.colorScheme
+                                        .surfaceVariant,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Outlined.Archive,
+                                null,
+                                modifier = Modifier.size(26.dp),
+                                tint = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                "Archived chats",
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                            Text(
+                                "$archivedCount chats",
+                                style = MaterialTheme.typography
+                                    .bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        if (archivedUnread > 0) {
+                            CountBadge(
+                                archivedUnread, muted = true,
+                            )
+                        }
+                    }
+                    HorizontalDivider(
+                        Modifier.padding(start = 80.dp),
+                        color = MaterialTheme.colorScheme
+                            .outlineVariant.copy(alpha = 0.5f),
+                    )
+                }
+            }
+            if (searchOpen && query.isNotBlank()) {
+                item(key = "hdr-chats", contentType = "header") {
+                    SectionLabel(
+                        "Chats",
+                        Modifier.padding(horizontal = 16.dp),
+                    )
+                }
+            }
+            items(
+                visible,
+                key = { it.id },
+                contentType = { "chat" },
+            ) { chat ->
+                SwipeChatRow(
+                    chat = chat,
+                    twoLine = twoLine,
+                    onClick = onOpenChat,
+                    onLongClick = onLongPressChat,
+                )
+            }
+            if (visible.isEmpty() &&
+                !(searchOpen && query.isNotBlank())
+            ) {
+                item(key = "empty", contentType = "empty") {
+                    Text(
+                        if (archivedOpen) {
+                            "No archived chats."
+                        } else "No chats here.",
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                        modifier = Modifier.padding(20.dp),
+                    )
+                }
+            }
+            if (searchOpen && query.isNotBlank()) {
+                item(key = "hdr-msgs", contentType = "header") {
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                    ) {
+                        SectionLabel(
+                            "Messages",
+                            Modifier.weight(1f),
+                        )
+                        if (searching) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        }
+                    }
+                }
+                if (!searching && searchHits.isEmpty() &&
+                    visible.isEmpty()
+                ) {
+                    item(key = "no-results", contentType = "empty") {
+                        Text(
+                            "No results for \"$query\".",
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(20.dp),
+                        )
+                    }
+                }
+                items(
+                    searchHits,
+                    key = { "${it.chatId}:${it.messageId}" },
+                    contentType = { "hit" },
+                ) { hit ->
+                    SearchHitRow(
+                        hit = hit,
+                        kind = chatsById[hit.chatId]?.kind
+                            ?: "user",
+                        onClick = onOpenChat,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MenuRow(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    destructive: Boolean = false,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onClick() }
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Icon(
+            icon, null,
+            modifier = Modifier.size(20.dp),
+            tint = if (destructive) {
+                MaterialTheme.colorScheme.error
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+        )
+        Text(
+            label,
+            style = MaterialTheme.typography.bodyLarge,
+            color = if (destructive) {
+                MaterialTheme.colorScheme.error
+            } else MaterialTheme.colorScheme.onSurface,
+        )
+    }
+}
+
+@Composable
+private fun CountBadge(count: Int, muted: Boolean) {
+    Surface(
+        shape = PillShape,
+        color = if (muted) {
+            MaterialTheme.colorScheme.onSurfaceVariant
+                .copy(alpha = 0.55f)
+        } else MaterialTheme.colorScheme.primary,
+    ) {
+        Text(
+            if (count > 999) "999+" else "$count",
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.onPrimary,
+            modifier = Modifier.padding(
+                horizontal = 6.dp, vertical = 1.dp,
+            ),
+        )
+    }
+}
+
+/**
+ * Swipe right archives/unarchives, swipe left mutes/unmutes
+ * (Telegram's two main swipe actions); the row snaps back and
+ * the list reorders from the manager's next chats emission.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SwipeChatRow(
+    chat: TgChat,
+    twoLine: Boolean,
+    onClick: (Long) -> Unit,
+    onLongClick: (Long) -> Unit,
+) {
+    val state = rememberSwipeToDismissBoxState(
+        confirmValueChange = { value ->
+            when (value) {
+                SwipeToDismissBoxValue.StartToEnd ->
+                    TelegramManager.archiveChat(
+                        chat.id, !chat.archived,
+                    )
+                SwipeToDismissBoxValue.EndToStart ->
+                    TelegramManager.muteChat(
+                        chat.id, !chat.muted,
+                    )
+                SwipeToDismissBoxValue.Settled -> Unit
+            }
+            false
+        },
+        positionalThreshold = { it * 0.4f },
+    )
+    SwipeToDismissBox(
+        state = state,
+        backgroundContent = {
+            val direction = state.dismissDirection
+            val archiveSide =
+                direction == SwipeToDismissBoxValue.StartToEnd
+            Box(
+                Modifier.fillMaxSize().background(
+                    if (archiveSide) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme
+                            .onSurfaceVariant
+                    },
+                ).padding(horizontal = 20.dp),
+                contentAlignment = if (archiveSide) {
+                    Alignment.CenterStart
+                } else Alignment.CenterEnd,
+            ) {
+                Column(
+                    horizontalAlignment =
+                        Alignment.CenterHorizontally,
+                ) {
+                    Icon(
+                        if (archiveSide) {
+                            if (chat.archived) {
+                                Icons.Outlined.Unarchive
+                            } else Icons.Outlined.Archive
+                        } else if (chat.muted) {
+                            Icons.Outlined.Notifications
+                        } else {
+                            Icons.Outlined.NotificationsOff
+                        },
+                        null,
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(22.dp),
+                    )
+                    Text(
+                        when {
+                            archiveSide && chat.archived ->
+                                "Unarchive"
+                            archiveSide -> "Archive"
+                            chat.muted -> "Unmute"
+                            else -> "Mute"
+                        },
+                        style = MaterialTheme.typography
+                            .labelSmall,
+                        color = MaterialTheme.colorScheme
+                            .onPrimary,
+                    )
+                }
+            }
+        },
+    ) {
+        Column(
+            Modifier.background(
+                MaterialTheme.colorScheme.background,
+            ),
+        ) {
+            ChatListRow(chat, twoLine, onClick, onLongClick)
+            HorizontalDivider(
+                Modifier.padding(start = 80.dp),
+                color = MaterialTheme.colorScheme
+                    .outlineVariant.copy(alpha = 0.5f),
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun ChatListRow(
+    chat: TgChat,
+    twoLine: Boolean,
+    onClick: (Long) -> Unit,
+    onLongClick: (Long) -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    // Preview: typing > draft > rich last message. Built once
+    // per (text, entities, draft, typing) change, not per frame.
+    val preview = remember(
+        chat.lastMessage, chat.lastEntities, chat.draft,
+        chat.typing, scheme.primary, scheme.error,
+    ) {
+        when {
+            chat.typing.isNotBlank() -> buildAnnotatedString {
+                pushStyle(
+                    SpanStyle(
+                        color = scheme.primary,
+                        fontStyle = FontStyle.Italic,
+                    ),
+                )
+                append(chat.typing)
+                pop()
+            }
+            chat.draft.isNotBlank() -> buildAnnotatedString {
+                pushStyle(SpanStyle(color = scheme.error))
+                append("Draft: ")
+                pop()
+                append(chat.draft)
+            }
+            else -> tgAnnotated(
+                chat.lastMessage, chat.lastEntities,
+                linkColor = scheme.primary,
+                quoteBackground = scheme.surfaceVariant,
+                spoilerBackground = scheme.onSurfaceVariant,
+                spoilerRevealed = false,
+                annotate = false,
+            )
+        }
+    }
+    val timeText = remember(chat.lastDate) {
+        formatChatListTime(chat.lastDate)
+    }
+    Row(
+        Modifier.fillMaxWidth()
+            .combinedClickable(
+                onClick = { onClick(chat.id) },
+                onLongClick = { onLongClick(chat.id) },
+            )
+            .padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ChatAvatar(
+            chat.title, chat.kind, size = 52.dp,
+            saved = chat.isSaved, online = chat.online,
+            showTypeDot = true,
+        )
+        Column(
+            Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    if (chat.isSaved) {
+                        "Saved Messages"
+                    } else chat.title,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (chat.verified) {
+                    Icon(
+                        Icons.Outlined.Verified, "Verified",
+                        modifier = Modifier.size(16.dp),
+                        tint = scheme.primary,
+                    )
+                }
+                if (chat.muted) {
+                    Icon(
+                        Icons.Outlined.NotificationsOff,
+                        "Muted",
+                        modifier = Modifier.size(15.dp),
+                        tint = scheme.onSurfaceVariant,
+                    )
+                }
+                if (chat.kind == "bot" && !chat.isSaved) {
+                    SmallChip("bot")
+                }
+                if (chat.lastOutgoing &&
+                    chat.draft.isBlank() &&
+                    chat.typing.isBlank()
+                ) {
+                    Icon(
+                        Icons.Outlined.DoneAll, "Sent",
+                        modifier = Modifier.size(15.dp),
+                        tint = if (chat.unread > 0) {
+                            scheme.onSurfaceVariant
+                        } else scheme.primary,
+                    )
+                }
+                if (timeText.isNotEmpty()) {
+                    Text(
+                        timeText,
+                        style = MaterialTheme.typography
+                            .labelSmall,
+                        color = if (chat.unread > 0 &&
+                            !chat.muted
+                        ) {
+                            scheme.primary
+                        } else scheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                }
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = if (twoLine) 2 else 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (chat.mentionUnread > 0) {
+                    Surface(
+                        shape = CircleShape,
+                        color = scheme.primary,
+                    ) {
+                        Text(
+                            "@",
+                            style = MaterialTheme.typography
+                                .labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = scheme.onPrimary,
+                            modifier = Modifier.padding(
+                                horizontal = 5.dp, vertical = 1.dp,
+                            ),
+                        )
+                    }
+                }
+                if (chat.unread > 0) {
+                    CountBadge(chat.unread, muted = chat.muted)
+                }
+                if (chat.pinned) {
+                    Icon(
+                        Icons.Outlined.PushPin, "Pinned",
+                        modifier = Modifier.size(14.dp),
+                        tint = scheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SearchHitRow(
+    hit: TgSearchHit,
+    kind: String,
+    onClick: (Long) -> Unit,
+) {
+    val scheme = MaterialTheme.colorScheme
+    val text = remember(
+        hit.text, hit.entities, scheme.primary,
+    ) {
+        tgAnnotated(
+            hit.text, hit.entities,
+            linkColor = scheme.primary,
+            quoteBackground = scheme.surfaceVariant,
+            spoilerBackground = scheme.onSurfaceVariant,
+            spoilerRevealed = false,
+            annotate = false,
+        )
+    }
+    val timeText = remember(hit.date) {
+        formatChatListTime(hit.date)
+    }
+    Column {
+        Row(
+            Modifier.fillMaxWidth()
+                .clickable { onClick(hit.chatId) }
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            ChatAvatar(hit.chatTitle, kind, size = 44.dp)
+            Column(
+                Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Row(
+                    verticalAlignment =
+                        Alignment.CenterVertically,
+                    horizontalArrangement =
+                        Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        hit.chatTitle,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (timeText.isNotEmpty()) {
+                        Text(
+                            timeText,
+                            style = MaterialTheme.typography
+                                .labelSmall,
+                            color = scheme.onSurfaceVariant,
+                            maxLines = 1,
+                        )
+                    }
+                }
+                Text(
+                    text,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        HorizontalDivider(
+            Modifier.padding(start = 72.dp),
+            color = scheme.outlineVariant.copy(alpha = 0.5f),
+        )
+    }
+}
+
+/** Telegram list time: today HH:mm, this week the weekday,
+ *  older dd.MM.yy. */
+private fun formatChatListTime(epochSec: Int): String {
+    if (epochSec <= 0) return ""
+    val then = Calendar.getInstance().apply {
+        timeInMillis = epochSec.toLong() * 1000L
+    }
+    val now = Calendar.getInstance()
+    val sameDay = then.get(Calendar.YEAR) ==
+        now.get(Calendar.YEAR) &&
+        then.get(Calendar.DAY_OF_YEAR) ==
+            now.get(Calendar.DAY_OF_YEAR)
+    val pattern = when {
+        sameDay -> "HH:mm"
+        now.timeInMillis - then.timeInMillis <
+            7L * 24 * 60 * 60 * 1000 -> "EEE"
+        then.get(Calendar.YEAR) == now.get(Calendar.YEAR) ->
+            "dd.MM"
+        else -> "dd.MM.yy"
+    }
+    return SimpleDateFormat(pattern, Locale.US).format(then.time)
 }
 
 // ── Chat view ────────────────────────────────────────────────────
@@ -1184,14 +2258,24 @@ private fun canonicalReaction(emoji: String): String =
 private fun TelegramChatView(chat: TgChat) {
     val context = LocalContext.current
     val messages by TelegramManager.messages.collectAsState()
-    val chats by TelegramManager.chats.collectAsState()
     val hasMore by TelegramManager.hasMore.collectAsState()
     val loadingOlder by TelegramManager.loadingOlder.collectAsState()
     val loadingHistory by TelegramManager.loadingHistory
         .collectAsState()
     val botCommands by TelegramManager.botCommands.collectAsState()
     val uploading by TelegramManager.uploading.collectAsState()
-    var draft by remember(chat.id) { mutableStateOf("") }
+    var draft by remember(chat.id) {
+        mutableStateOf(chat.draft)
+    }
+    var lastSavedDraft by remember(chat.id) {
+        mutableStateOf(chat.draft)
+    }
+    LaunchedEffect(chat.id, draft) {
+        if (draft == lastSavedDraft) return@LaunchedEffect
+        delay(300)
+        lastSavedDraft = draft
+        TelegramManager.setLocalDraft(chat.id, draft)
+    }
     var replyTo by remember(chat.id) {
         mutableStateOf<TgMessage?>(null)
     }
@@ -1275,9 +2359,14 @@ private fun TelegramChatView(chat: TgChat) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.padding(vertical = 8.dp),
         ) {
-            ChatAvatar(chat.title, chat.kind) {
-                TelegramManager.openProfile(chat.id)
-            }
+            ChatAvatar(
+                chat.title, chat.kind,
+                onClick = {
+                    TelegramManager.openProfile(chat.id)
+                },
+                saved = chat.isSaved, online = chat.online,
+                showTypeDot = true,
+            )
             Column(
                 Modifier.weight(1f).clickable {
                     TelegramManager.openProfile(chat.id)
@@ -1291,7 +2380,10 @@ private fun TelegramChatView(chat: TgChat) {
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                val typing = chat.typing
                 val sub = when {
+                    typing.isNotBlank() -> typing
+                    chat.online -> "online"
                     chat.username.isNotBlank() ->
                         "@" + chat.username.removePrefix("@")
                     chat.kind.isNotBlank() -> chat.kind
@@ -1301,8 +2393,14 @@ private fun TelegramChatView(chat: TgChat) {
                     Text(
                         sub,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
+                        color = if (typing.isNotBlank() ||
+                            chat.online
+                        ) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme
+                                .onSurfaceVariant
+                        },
                         maxLines = 1,
                     )
                 }
@@ -1335,6 +2433,18 @@ private fun TelegramChatView(chat: TgChat) {
         val reversedMessages = remember(messages) {
             messages.asReversed()
         }
+        // Stable lambdas: fresh closures here made every
+        // visible bubble recompose on any ChatView recomposition
+        // (each composer keystroke, each poll emission).
+        val onReplyMessage = remember(chat.id) {
+            { msg: TgMessage, quoteText: String ->
+                replyTo = msg
+                quote = quoteText
+            }
+        }
+        val onDraftText = remember(chat.id) {
+            { text: String -> draft = text }
+        }
         Box(Modifier.weight(1f)) {
             LazyColumn(
                 state = listState,
@@ -1346,15 +2456,14 @@ private fun TelegramChatView(chat: TgChat) {
                 items(
                     reversedMessages,
                     key = { it.id },
+                    contentType = {
+                        it.media?.kind ?: "text"
+                    },
                 ) { message ->
                     MessageBubble(
                         message = message,
-                        chats = chats,
-                        onReply = { msg, quoteText ->
-                            replyTo = msg
-                            quote = quoteText
-                        },
-                        onDraft = { draft = it },
+                        onReply = onReplyMessage,
+                        onDraft = onDraftText,
                     )
                 }
                 if (loadingOlder || loadingHistory) {
@@ -1527,6 +2636,8 @@ private fun TelegramChatView(chat: TgChat) {
                         quoteText = quote,
                     )
                     draft = ""
+                    lastSavedDraft = ""
+                    TelegramManager.setLocalDraft(chat.id, "")
                     replyTo = null
                     quote = ""
                 }
@@ -1543,38 +2654,143 @@ private fun ChatAvatar(
     kind: String,
     size: androidx.compose.ui.unit.Dp = 40.dp,
     onClick: (() -> Unit)? = null,
+    saved: Boolean = false,
+    online: Boolean = false,
+    showTypeDot: Boolean = false,
 ) {
-    val icon = when (kind) {
-        "bot" -> Icons.Outlined.SmartToy
-        "channel" -> Icons.Outlined.Campaign
-        "group" -> Icons.Outlined.Group
+    val icon = when {
+        saved -> Icons.Outlined.Bookmark
+        kind == "bot" -> Icons.Outlined.SmartToy
+        kind == "channel" -> Icons.Outlined.Campaign
+        kind == "group" -> Icons.Outlined.Group
         else -> null
     }
-    Box(
-        Modifier.size(size).clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceVariant)
-            .then(
-                if (onClick != null) {
-                    Modifier.clickable { onClick() }
-                } else Modifier,
-            ),
-        contentAlignment = Alignment.Center,
-    ) {
-        if (icon != null) {
-            Icon(
-                icon, null,
-                modifier = Modifier.size(size * 0.52f),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+    Box(Modifier.size(size)) {
+        Box(
+            Modifier.fillMaxSize().clip(CircleShape)
+                .background(
+                    if (saved) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.surfaceVariant
+                    },
+                )
+                .then(
+                    if (onClick != null) {
+                        Modifier.clickable { onClick() }
+                    } else Modifier,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (icon != null) {
+                Icon(
+                    icon, null,
+                    modifier = Modifier.size(size * 0.52f),
+                    tint = if (saved) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme
+                            .onSurfaceVariant
+                    },
+                )
+            } else {
+                Text(
+                    title.trim().firstOrNull()?.uppercase()
+                        ?: "?",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme
+                        .onSurfaceVariant,
+                )
+            }
+        }
+        if (showTypeDot && !saved) {
+            // Kind dot, bottom-end: blue user, green group,
+            // orange channel, purple bot.
+            val dotColor = when (kind) {
+                "group" -> Color(0xFF2EAB66)
+                "channel" -> Color(0xFFE8912D)
+                "bot" -> Color(0xFF8E5BD6)
+                else -> Color(0xFF3E8BDE)
+            }
+            Box(
+                Modifier.align(Alignment.BottomEnd)
+                    .size(size * 0.30f)
+                    .clip(CircleShape)
+                    .background(
+                        MaterialTheme.colorScheme.background,
+                    )
+                    .padding(2.dp)
+                    .clip(CircleShape)
+                    .background(dotColor),
             )
-        } else {
-            Text(
-                title.trim().firstOrNull()?.uppercase() ?: "?",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+        }
+        if (online && !saved) {
+            Box(
+                Modifier.align(Alignment.TopEnd)
+                    .size(size * 0.30f)
+                    .clip(CircleShape)
+                    .background(
+                        MaterialTheme.colorScheme.background,
+                    )
+                    .padding(2.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF2EAB66)),
             )
         }
     }
+}
+
+// --- Bitmap decode cache ---------------------------------------
+// Photos/avatars used to BitmapFactory.decodeFile at full size
+// on the main thread inside remember{}: a multi-MP photo froze
+// the frame it scrolled into view and held the full bitmap.
+// Now: bounds-first downsample to the display size, decode on
+// IO, keep a small LRU so scrolling back is free.
+private val tgBitmapCache =
+    LruCache<String, ImageBitmap>(48)
+
+@Composable
+private fun rememberDownsampledBitmap(
+    path: String?,
+    maxPx: Int,
+): ImageBitmap? {
+    val cached = path?.let { tgBitmapCache.get("$it@$maxPx") }
+    val state by produceState(cached, path, maxPx) {
+        if (path == null) {
+            value = null
+            return@produceState
+        }
+        val key = "$path@$maxPx"
+        tgBitmapCache.get(key)?.let {
+            value = it
+            return@produceState
+        }
+        value = withContext(Dispatchers.IO) {
+            runCatching {
+                val bounds = BitmapFactory.Options().apply {
+                    inJustDecodeBounds = true
+                }
+                BitmapFactory.decodeFile(path, bounds)
+                var sample = 1
+                while (
+                    bounds.outWidth / (sample * 2) >= maxPx &&
+                    bounds.outHeight / (sample * 2) >= maxPx
+                ) {
+                    sample *= 2
+                }
+                BitmapFactory.decodeFile(
+                    path,
+                    BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                    },
+                )?.asImageBitmap()?.also {
+                    tgBitmapCache.put(key, it)
+                }
+            }.getOrNull()
+        }
+    }
+    return state
 }
 
 /**
@@ -1658,7 +2874,6 @@ private fun rememberBubblePalette(outgoing: Boolean): BubblePalette {
 @Composable
 private fun MessageBubble(
     message: TgMessage,
-    chats: List<TgChat>,
     onReply: (TgMessage, String) -> Unit,
     onDraft: (String) -> Unit,
 ) {
@@ -1702,7 +2917,11 @@ private fun MessageBubble(
                         verticalArrangement =
                             Arrangement.spacedBy(2.dp),
                     ) {
-                        gridItems(TelegramReactions) { emoji ->
+                        gridItems(
+                            TelegramReactions,
+                            key = { it },
+                            contentType = { "reaction" },
+                        ) { emoji ->
                             val chosen = chosenReaction ==
                                 canonicalReaction(emoji)
                             Box(
@@ -1868,6 +3087,9 @@ private fun MessageBubble(
         )
     }
     if (showForward) {
+        // Collected only while the dialog is open, so chat-list
+        // poll emissions never recompose bubbles.
+        val chats by TelegramManager.chats.collectAsState()
         val fromChatId = TelegramManager.openChatId.value ?: 0L
         var hideSender by remember(message.id) {
             mutableStateOf(false)
@@ -1921,34 +3143,47 @@ private fun MessageBubble(
                                 .onSurfaceVariant,
                         )
                     }
-                    chats.forEach { target ->
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .clickable {
-                                    showForward = false
-                                    TelegramManager
-                                        .forwardMessages(
-                                            fromChatId, target.id,
-                                            listOf(message.id),
-                                            hideSender = hideSender,
-                                            noCaption = noCaption,
-                                        )
-                                }
-                                .padding(vertical = 10.dp),
-                            verticalAlignment =
-                                Alignment.CenterVertically,
-                            horizontalArrangement =
-                                Arrangement.spacedBy(10.dp),
-                        ) {
-                            ChatAvatar(
-                                target.title, target.kind,
-                                size = 32.dp,
-                            )
-                            Text(
-                                target.title,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
+                    LazyColumn(
+                        Modifier.heightIn(max = 320.dp),
+                    ) {
+                        items(
+                            chats,
+                            key = { it.id },
+                            contentType = { "forward" },
+                        ) { target ->
+                            Row(
+                                Modifier.fillMaxWidth()
+                                    .clickable {
+                                        showForward = false
+                                        TelegramManager
+                                            .forwardMessages(
+                                                fromChatId,
+                                                target.id,
+                                                listOf(message.id),
+                                                hideSender =
+                                                    hideSender,
+                                                noCaption =
+                                                    noCaption,
+                                            )
+                                    }
+                                    .padding(vertical = 10.dp),
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(10.dp),
+                            ) {
+                                ChatAvatar(
+                                    target.title, target.kind,
+                                    size = 32.dp,
+                                    saved = target.isSaved,
+                                )
+                                Text(
+                                    target.title,
+                                    maxLines = 1,
+                                    overflow =
+                                        TextOverflow.Ellipsis,
+                                )
+                            }
                         }
                     }
                 }
@@ -2297,12 +3532,9 @@ private fun MediaContent(
                         .heightIn(max = 320.dp),
                 )
                 else -> {
-                    val bitmap = remember(localPath) {
-                        runCatching {
-                            BitmapFactory.decodeFile(localPath)
-                                ?.asImageBitmap()
-                        }.getOrNull()
-                    }
+                    val bitmap = rememberDownsampledBitmap(
+                        localPath, maxPx = 1080,
+                    )
                     if (bitmap != null) {
                         val ratio = if (bitmap.height > 0) {
                             bitmap.width.toFloat() /
@@ -2320,11 +3552,28 @@ private fun MediaContent(
                             contentScale = ContentScale.Fit,
                         )
                     } else {
-                        Text(
-                            "Preview unavailable",
-                            color = palette.muted,
-                            modifier = Modifier.padding(16.dp),
-                        )
+                        // Decoding (IO, downsampled): hold the
+                        // media's aspect so the bubble does not
+                        // jump when the bitmap lands.
+                        val ratio = if (
+                            media.width > 0 && media.height > 0
+                        ) {
+                            media.width.toFloat() /
+                                media.height.toFloat()
+                        } else 1.33f
+                        Box(
+                            Modifier.fillMaxWidth()
+                                .aspectRatio(
+                                    ratio.coerceIn(0.45f, 2.2f),
+                                )
+                                .heightIn(max = 360.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        }
                     }
                 }
             }
@@ -2881,12 +4130,9 @@ private fun MediaViewer(viewer: TelegramManager.Viewer) {
                 isGifVideo -> LoopingVideo(viewer.path, zoomed)
                 isGif -> AnimatedGif(viewer.path, zoomed)
                 else -> {
-                    val bitmap = remember(viewer.path) {
-                        runCatching {
-                            BitmapFactory.decodeFile(viewer.path)
-                                ?.asImageBitmap()
-                        }.getOrNull()
-                    }
+                    val bitmap = rememberDownsampledBitmap(
+                        viewer.path, maxPx = 2048,
+                    )
                     if (bitmap != null) {
                         Image(
                             bitmap = bitmap,
@@ -2904,6 +4150,128 @@ private fun MediaViewer(viewer: TelegramManager.Viewer) {
                     }
                 }
             }
+        }
+    }
+}
+
+/**
+ * The one rich-text builder, shared by message bubbles (text or
+ * media caption — same field), chat-list previews and search
+ * hits. Entity offsets are UTF-16 code units, matching Kotlin
+ * string indices; out-of-range spans (e.g. a truncated list
+ * preview) are coerced, never crash. [annotate] adds the tap
+ * annotations (url/mention/code/spoiler) bubbles resolve;
+ * previews render styles only. Spoilers stay hidden unless
+ * [spoilerRevealed].
+ */
+private fun tgAnnotated(
+    text: String,
+    entities: List<TgEntity>,
+    linkColor: Color,
+    quoteBackground: Color,
+    spoilerBackground: Color,
+    spoilerRevealed: Boolean,
+    annotate: Boolean,
+): AnnotatedString = buildAnnotatedString {
+    append(text)
+    entities.forEach { entity ->
+        val start = entity.offset.coerceIn(0, text.length)
+        val end = (entity.offset + entity.length)
+            .coerceIn(start, text.length)
+        if (end <= start) return@forEach
+        when (entity.type) {
+            "bold" -> addStyle(
+                SpanStyle(fontWeight = FontWeight.Bold),
+                start, end,
+            )
+            "italic" -> addStyle(
+                SpanStyle(fontStyle = FontStyle.Italic),
+                start, end,
+            )
+            "underline" -> addStyle(
+                SpanStyle(
+                    textDecoration = TextDecoration.Underline,
+                ),
+                start, end,
+            )
+            "strikethrough", "strike" -> addStyle(
+                SpanStyle(
+                    textDecoration = TextDecoration.LineThrough,
+                ),
+                start, end,
+            )
+            "code", "pre" -> {
+                addStyle(
+                    SpanStyle(fontFamily = FontFamily.Monospace),
+                    start, end,
+                )
+                if (annotate) {
+                    addStringAnnotation(
+                        "code", text.substring(start, end),
+                        start, end,
+                    )
+                }
+            }
+            "blockquote", "quote", "expandable_blockquote" ->
+                addStyle(
+                    SpanStyle(background = quoteBackground),
+                    start, end,
+                )
+            "spoiler" -> {
+                if (!spoilerRevealed) {
+                    addStyle(
+                        SpanStyle(
+                            background = spoilerBackground,
+                            color = spoilerBackground,
+                        ),
+                        start, end,
+                    )
+                }
+                if (annotate) {
+                    addStringAnnotation(
+                        "spoiler", "", start, end,
+                    )
+                }
+            }
+            "text_url", "url", "email", "phone" -> {
+                addStyle(
+                    SpanStyle(
+                        color = linkColor,
+                        textDecoration = TextDecoration.Underline,
+                    ),
+                    start, end,
+                )
+                if (annotate) {
+                    addStringAnnotation(
+                        "url",
+                        entity.url.ifBlank {
+                            text.substring(start, end)
+                        },
+                        start, end,
+                    )
+                }
+            }
+            "mention", "mention_name", "text_mention" -> {
+                addStyle(
+                    SpanStyle(color = linkColor), start, end,
+                )
+                if (annotate) {
+                    addStringAnnotation(
+                        "mention",
+                        if (entity.userId != 0L) {
+                            entity.userId.toString()
+                        } else {
+                            text.substring(start, end)
+                        },
+                        start, end,
+                    )
+                }
+            }
+            "hashtag", "cashtag", "bot_command" -> addStyle(
+                SpanStyle(color = linkColor), start, end,
+            )
+            // custom_emoji / bank_card / unknown: plain text.
+            else -> Unit
         }
     }
 }
@@ -2936,121 +4304,25 @@ private fun FormattedText(
     val linkColor = palette.link
     val quoteBg = palette.quoteBackground
     val spoilerBg = palette.muted
-    // No entities arrived (e.g. an echo of our own formatted
-    // send): render the composer markers ourselves instead of
-    // showing them raw. Its link/code spans carry the same
-    // annotations, so they get the same tap behaviour.
-    val parsed = if (message.entities.isEmpty()) {
-        remember(message.id, message.text, linkColor) {
-            parseMarkdownMarkers(message.text, linkColor)
-        }
-    } else null
-    val annotated = parsed ?: remember(
+    val annotated = remember(
         message.id, message.text, message.entities,
         spoilerRevealed, linkColor, quoteBg, spoilerBg,
     ) {
-        buildAnnotatedString {
-            append(message.text)
-            message.entities.forEach { entity ->
-                val start = entity.offset
-                    .coerceIn(0, message.text.length)
-                val end = (entity.offset + entity.length)
-                    .coerceIn(start, message.text.length)
-                if (end <= start) return@forEach
-                when (entity.type) {
-                    "bold" -> addStyle(
-                        SpanStyle(fontWeight = FontWeight.Bold),
-                        start, end,
-                    )
-                    "italic" -> addStyle(
-                        SpanStyle(fontStyle = FontStyle.Italic),
-                        start, end,
-                    )
-                    "underline" -> addStyle(
-                        SpanStyle(
-                            textDecoration =
-                                TextDecoration.Underline,
-                        ),
-                        start, end,
-                    )
-                    "strikethrough", "strike", "strikethroughentity" -> addStyle(
-                        SpanStyle(
-                            textDecoration =
-                                TextDecoration.LineThrough,
-                        ),
-                        start, end,
-                    )
-                    "code", "pre" -> {
-                        addStyle(
-                            SpanStyle(
-                                fontFamily = FontFamily.Monospace,
-                            ),
-                            start, end,
-                        )
-                        // Tap copies exactly this span.
-                        addStringAnnotation(
-                            "code",
-                            message.text.substring(start, end),
-                            start, end,
-                        )
-                    }
-                    "blockquote", "quote" -> addStyle(
-                        SpanStyle(background = quoteBg),
-                        start, end,
-                    )
-                    "spoiler" -> {
-                        if (!spoilerRevealed) {
-                            addStyle(
-                                SpanStyle(
-                                    background = spoilerBg,
-                                    color = spoilerBg,
-                                ),
-                                start, end,
-                            )
-                        }
-                        addStringAnnotation(
-                            "spoiler", "", start, end,
-                        )
-                    }
-                    "text_url", "url", "email", "phone",
-                    "texturl", "emailentity" -> {
-                        addStyle(
-                            SpanStyle(
-                                color = linkColor,
-                                textDecoration =
-                                    TextDecoration.Underline,
-                            ),
-                            start, end,
-                        )
-                        val target = entity.url.ifBlank {
-                            message.text.substring(start, end)
-                        }
-                        addStringAnnotation(
-                            "url", target, start, end,
-                        )
-                    }
-                    "mention", "mention_name", "text_mention",
-                    "mentionname", "textmention" -> {
-                        addStyle(
-                            SpanStyle(color = linkColor),
-                            start, end,
-                        )
-                        addStringAnnotation(
-                            "mention",
-                            if (entity.userId != 0L) {
-                                entity.userId.toString()
-                            } else {
-                                message.text.substring(start, end)
-                            },
-                            start, end,
-                        )
-                    }
-                    "hashtag", "cashtag", "bot_command" -> addStyle(
-                        SpanStyle(color = linkColor),
-                        start, end,
-                    )
-                }
-            }
+        if (message.entities.isNotEmpty()) {
+            tgAnnotated(
+                message.text, message.entities,
+                linkColor = linkColor,
+                quoteBackground = quoteBg,
+                spoilerBackground = spoilerBg,
+                spoilerRevealed = spoilerRevealed,
+                annotate = true,
+            )
+        } else {
+            // No entities arrived (e.g. an echo of our own
+            // formatted send): render composer markers instead
+            // of showing them raw.
+            parseMarkdownMarkers(message.text, linkColor)
+                ?: AnnotatedString(message.text)
         }
     }
     val direction = remember(message.text) {
@@ -3342,14 +4614,9 @@ private fun TelegramProfileView() {
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                 ) {
                     val avatarPath = current.avatarPath
-                    val bitmap = remember(avatarPath) {
-                        avatarPath?.let { path ->
-                            runCatching {
-                                BitmapFactory.decodeFile(path)
-                                    ?.asImageBitmap()
-                            }.getOrNull()
-                        }
-                    }
+                    val bitmap = rememberDownsampledBitmap(
+                        avatarPath, maxPx = 256,
+                    )
                     if (bitmap != null) {
                         Image(
                             bitmap = bitmap,

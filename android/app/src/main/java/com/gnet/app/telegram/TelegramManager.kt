@@ -52,6 +52,51 @@ data class TgChat(
     /** user | bot | channel | group ("" from older cache). */
     val kind: String = "",
     val username: String = "",
+    val pinned: Boolean = false,
+    val archived: Boolean = false,
+    val muted: Boolean = false,
+    val verified: Boolean = false,
+    val online: Boolean = false,
+    /** Epoch seconds of the last message (0 = none/unknown). */
+    val lastDate: Int = 0,
+    val lastOutgoing: Boolean = false,
+    /** Formatting for [lastMessage] when it is the raw text. */
+    val lastEntities: List<TgEntity> = emptyList(),
+    val mentionUnread: Int = 0,
+    /** Unsent composer text: server draft, overridden locally
+     *  by [TelegramManager.setLocalDraft] (cache-persisted). */
+    val draft: String = "",
+    /** Live typing label; local only, never from Python/cache
+     *  dialogs payloads beyond "". */
+    val typing: String = "",
+    /** Saved Messages (own account). */
+    val isSaved: Boolean = false,
+    /** Folder (dialog filter) ids this chat belongs to. */
+    val folderIds: List<Int> = emptyList(),
+)
+
+/** A real Telegram chat folder (dialog filter). Archive is
+ *  not a folder here: it is [TgChat.archived]. */
+data class TgFolder(
+    val id: Int,
+    val title: String,
+)
+
+/** One entry in the stories tray. */
+data class TgStory(
+    val chatId: Long,
+    val title: String,
+    val unread: Boolean,
+)
+
+/** One global-search message hit. */
+data class TgSearchHit(
+    val chatId: Long,
+    val chatTitle: String,
+    val messageId: Long,
+    val text: String,
+    val date: Int,
+    val entities: List<TgEntity> = emptyList(),
 )
 
 data class TgMedia(
@@ -206,6 +251,36 @@ private fun JSONObject.flexInt(key: String): Int {
     }
 }
 
+/** Entity list under [key] (message "entities", dialog
+ *  "last_entities", search hit "entities": one shape). */
+private fun JSONObject.toEntities(key: String): List<TgEntity> =
+    optJSONArray(key)?.let { arr ->
+        List(arr.length()) { i ->
+            val e = arr.getJSONObject(i)
+            TgEntity(
+                type = e.optString("type").lowercase()
+                    .removePrefix("messageentity"),
+                offset = e.optInt("offset"),
+                length = e.optInt("length"),
+                url = e.optString("url"),
+                userId = e.optLong("user_id"),
+            )
+        }
+    } ?: emptyList()
+
+private fun List<TgEntity>.toJsonArray(): JSONArray =
+    JSONArray().apply {
+        forEach { e ->
+            put(JSONObject().apply {
+                put("type", e.type)
+                put("offset", e.offset)
+                put("length", e.length)
+                put("url", e.url)
+                put("user_id", e.userId)
+            })
+        }
+    }
+
 private fun JSONObject.toChat(): TgChat = TgChat(
     id = optLong("id"),
     title = optString("title", "Chat"),
@@ -213,6 +288,21 @@ private fun JSONObject.toChat(): TgChat = TgChat(
     unread = optInt("unread"),
     kind = optString("kind"),
     username = optString("username"),
+    pinned = optBoolean("pinned"),
+    archived = optBoolean("archived"),
+    muted = optBoolean("muted"),
+    verified = optBoolean("verified"),
+    online = optBoolean("online"),
+    lastDate = optInt("last_date"),
+    lastOutgoing = optBoolean("last_outgoing"),
+    lastEntities = toEntities("last_entities"),
+    mentionUnread = optInt("mention_unread"),
+    draft = optString("draft"),
+    typing = optString("typing"),
+    isSaved = optBoolean("is_saved"),
+    folderIds = optJSONArray("folder_ids")?.let { arr ->
+        List(arr.length()) { arr.optInt(it) }
+    } ?: emptyList(),
 )
 
 private fun TgChat.toJson(): JSONObject = JSONObject().apply {
@@ -222,6 +312,21 @@ private fun TgChat.toJson(): JSONObject = JSONObject().apply {
     put("unread", unread)
     put("kind", kind)
     put("username", username)
+    put("pinned", pinned)
+    put("archived", archived)
+    put("muted", muted)
+    put("verified", verified)
+    put("online", online)
+    put("last_date", lastDate)
+    put("last_outgoing", lastOutgoing)
+    put("last_entities", lastEntities.toJsonArray())
+    put("mention_unread", mentionUnread)
+    put("draft", draft)
+    put("typing", typing)
+    put("is_saved", isSaved)
+    put("folder_ids", JSONArray().apply {
+        folderIds.forEach { put(it) }
+    })
 }
 
 private fun JSONObject.toMessage(): TgMessage {
@@ -238,19 +343,7 @@ private fun JSONObject.toMessage(): TgMessage {
         replyToSender = optString("reply_to_sender"),
         forwardFrom = optString("forward_from"),
         views = optInt("views"),
-        entities = optJSONArray("entities")?.let { arr ->
-            List(arr.length()) { i ->
-                val e = arr.getJSONObject(i)
-                TgEntity(
-                    type = e.optString("type").lowercase()
-                        .removePrefix("messageentity"),
-                    offset = e.optInt("offset"),
-                    length = e.optInt("length"),
-                    url = e.optString("url"),
-                    userId = e.optLong("user_id"),
-                )
-            }
-        } ?: emptyList(),
+        entities = toEntities("entities"),
         media = mediaObj?.let { m ->
             TgMedia(
                 kind = m.optString("kind", "file"),
@@ -315,17 +408,7 @@ private fun TgMessage.toJson(): JSONObject = JSONObject().apply {
     put("reply_to_sender", replyToSender)
     put("forward_from", forwardFrom)
     put("views", views)
-    put("entities", JSONArray().apply {
-        entities.forEach { e ->
-            put(JSONObject().apply {
-                put("type", e.type)
-                put("offset", e.offset)
-                put("length", e.length)
-                put("url", e.url)
-                put("user_id", e.userId)
-            })
-        }
-    })
+    put("entities", entities.toJsonArray())
     media?.let { m ->
         put("media", JSONObject().apply {
             put("kind", m.kind)
@@ -652,6 +735,24 @@ object TelegramManager {
     val status: StateFlow<String> = _status
     private val _chats = MutableStateFlow<List<TgChat>>(emptyList())
     val chats: StateFlow<List<TgChat>> = _chats
+    /** Real chat folders from the last dialogs fetch (cached
+     *  in dialogs.json beside the chats). */
+    private val _folders =
+        MutableStateFlow<List<TgFolder>>(emptyList())
+    val folders: StateFlow<List<TgFolder>> = _folders
+    /** Stories tray from the last dialogs fetch (cached). */
+    private val _stories =
+        MutableStateFlow<List<TgStory>>(emptyList())
+    val stories: StateFlow<List<TgStory>> = _stories
+    /** Global search results; see [searchAll]/[clearSearch]. */
+    private val _searchHits =
+        MutableStateFlow<List<TgSearchHit>>(emptyList())
+    val searchHits: StateFlow<List<TgSearchHit>> = _searchHits
+    private val _searching = MutableStateFlow(false)
+    val searching: StateFlow<Boolean> = _searching
+    // Bumped per search/clear so a slow earlier query cannot
+    // overwrite a newer one's hits (or a clear).
+    private var searchGeneration = 0
     private val _messages = MutableStateFlow<List<TgMessage>>(emptyList())
     val messages: StateFlow<List<TgMessage>> = _messages
     private val _openChatId = MutableStateFlow<Long?>(null)
@@ -1141,10 +1242,28 @@ object TelegramManager {
         runCatching {
             val file = File(cacheDir(context), "dialogs.json")
             if (!file.isFile) return
-            val arr = JSONObject(file.readText())
-                .optJSONArray("dialogs") ?: return
+            val root = JSONObject(file.readText())
+            val arr = root.optJSONArray("dialogs") ?: return
             _chats.value = List(arr.length()) {
                 arr.getJSONObject(it).toChat()
+            }
+            // Folders/stories ride in the same cache file;
+            // absent in older caches -> empty, refetched live.
+            root.optJSONArray("folders")?.let { folders ->
+                _folders.value = List(folders.length()) { i ->
+                    val f = folders.getJSONObject(i)
+                    TgFolder(f.optInt("id"), f.optString("title"))
+                }
+            }
+            root.optJSONArray("stories")?.let { stories ->
+                _stories.value = List(stories.length()) { i ->
+                    val s = stories.getJSONObject(i)
+                    TgStory(
+                        chatId = s.optLong("chat_id"),
+                        title = s.optString("title"),
+                        unread = s.optBoolean("unread"),
+                    )
+                }
             }
         }.onFailure {
             LogStore.log("telegram", "dialogs cache read: ${it.message}")
@@ -1156,8 +1275,27 @@ object TelegramManager {
         runCatching {
             val arr = JSONArray()
             _chats.value.forEach { arr.put(it.toJson()) }
+            val folders = JSONArray()
+            _folders.value.forEach { f ->
+                folders.put(JSONObject().apply {
+                    put("id", f.id)
+                    put("title", f.title)
+                })
+            }
+            val stories = JSONArray()
+            _stories.value.forEach { s ->
+                stories.put(JSONObject().apply {
+                    put("chat_id", s.chatId)
+                    put("title", s.title)
+                    put("unread", s.unread)
+                })
+            }
             File(cacheDir(context), "dialogs.json").writeText(
-                JSONObject().put("dialogs", arr).toString(),
+                JSONObject()
+                    .put("dialogs", arr)
+                    .put("folders", folders)
+                    .put("stories", stories)
+                    .toString(),
             )
         }.onFailure {
             LogStore.log("telegram", "dialogs cache write: ${it.message}")
@@ -1227,6 +1365,11 @@ object TelegramManager {
 
     private fun clearChatState() {
         _chats.value = emptyList()
+        _folders.value = emptyList()
+        _stories.value = emptyList()
+        _searchHits.value = emptyList()
+        _searching.value = false
+        searchGeneration += 1
         _messages.value = emptyList()
         _openChatId.value = null
         _profileOpen.value = false
@@ -1532,9 +1675,15 @@ object TelegramManager {
      *  badge. No-op in ghost mode. */
     fun markRead(chatId: Long) {
         if (_ghostMode.value) return
-        if (_chats.value.any { it.id == chatId && it.unread > 0 }) {
+        if (_chats.value.any {
+                it.id == chatId &&
+                    (it.unread > 0 || it.mentionUnread > 0)
+            }
+        ) {
             _chats.value = _chats.value.map {
-                if (it.id == chatId) it.copy(unread = 0) else it
+                if (it.id == chatId) {
+                    it.copy(unread = 0, mentionUnread = 0)
+                } else it
             }
             saveDialogsCache()
         }
@@ -1552,6 +1701,342 @@ object TelegramManager {
             }.onFailure {
                 LogStore.log("telegram", "mark_read: ${it.message}")
             }
+        }
+    }
+
+    // ── Chat actions ─────────────────────────────────────────────
+    // pin/archive/mute/delete/clear/mark-read: optimistic local
+    // update + dialogs-cache persist immediately, Python call in
+    // the background, field-level revert + log + notice on
+    // failure (including "client not started": nothing is kept
+    // that the server never confirmed, except local drafts).
+
+    private fun updateChat(id: Long, transform: (TgChat) -> TgChat) {
+        _chats.value = _chats.value.map {
+            if (it.id == id) transform(it) else it
+        }
+        saveDialogsCache()
+    }
+
+    private fun chatAction(
+        id: Long,
+        label: String,
+        apply: (TgChat) -> TgChat,
+        revert: (TgChat) -> TgChat,
+        pyName: String,
+        vararg pyArgs: Any,
+    ) {
+        if (_chats.value.none { it.id == id }) return
+        updateChat(id, apply)
+        val mod = module
+        val context = appContext
+        if (mod == null || context == null) {
+            updateChat(id, revert)
+            LogStore.log(
+                "telegram", "$label chat=$id: client not started",
+            )
+            _notice.value = "Telegram is not connected"
+            return
+        }
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr(pyName, *pyArgs).toString(),
+                )
+                resultError(result)?.let {
+                    throw IllegalStateException(it)
+                }
+                saveSession(context, result)
+            }.onFailure {
+                updateChat(id, revert)
+                LogStore.log(
+                    "telegram", "$label chat=$id: ${it.message}",
+                )
+                _notice.value = "$label failed: ${it.message}"
+            }
+        }
+    }
+
+    fun pinChat(id: Long, pinned: Boolean) {
+        val previous = _chats.value
+            .firstOrNull { it.id == id }?.pinned ?: return
+        chatAction(
+            id, "Pin",
+            apply = { it.copy(pinned = pinned) },
+            revert = { it.copy(pinned = previous) },
+            pyName = "pin_chat", id, pinned,
+        )
+    }
+
+    fun archiveChat(id: Long, archived: Boolean) {
+        val previous = _chats.value
+            .firstOrNull { it.id == id }?.archived ?: return
+        chatAction(
+            id, "Archive",
+            apply = { it.copy(archived = archived) },
+            revert = { it.copy(archived = previous) },
+            pyName = "archive_chat", id, archived,
+        )
+    }
+
+    fun muteChat(id: Long, muted: Boolean) {
+        val previous = _chats.value
+            .firstOrNull { it.id == id }?.muted ?: return
+        chatAction(
+            id, "Mute",
+            apply = { it.copy(muted = muted) },
+            revert = { it.copy(muted = previous) },
+            pyName = "mute_chat", id, muted,
+        )
+    }
+
+    /** Explicit user "mark as read": clears unread + mentions
+     *  locally and acks on the server even in ghost mode (the
+     *  tap is consent for this chat; automatic marking in
+     *  [markRead] still respects ghost mode). */
+    fun markChatRead(id: Long) {
+        val previous = _chats.value
+            .firstOrNull { it.id == id } ?: return
+        chatAction(
+            id, "Mark read",
+            apply = { it.copy(unread = 0, mentionUnread = 0) },
+            revert = {
+                it.copy(
+                    unread = previous.unread,
+                    mentionUnread = previous.mentionUnread,
+                )
+            },
+            pyName = "mark_read", id, 0L, true,
+        )
+    }
+
+    /** Delete the chat for me / leave the group (never for
+     *  everyone). Optimistically removes the row (and closes
+     *  it if open); restores it at its old index on failure. */
+    fun deleteChat(id: Long) {
+        val index = _chats.value.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val previous = _chats.value[index]
+        val wasOpen = _openChatId.value == id
+        val previousMessages = _messages.value
+        _chats.value = _chats.value.filterNot { it.id == id }
+        if (wasOpen) {
+            _openChatId.value = null
+            _profileOpen.value = false
+            profileChatId = null
+            _messages.value = emptyList()
+            _hasMore.value = false
+            persistLastPage("dialogs")
+        }
+        saveDialogsCache()
+        fun revert() {
+            if (_chats.value.none { it.id == id }) {
+                val restored = _chats.value.toMutableList()
+                restored.add(
+                    index.coerceAtMost(restored.size), previous,
+                )
+                _chats.value = restored
+            }
+            if (wasOpen && _openChatId.value == null) {
+                _openChatId.value = id
+                _messages.value = previousMessages
+                persistLastPage("chat")
+            }
+            saveDialogsCache()
+        }
+        val mod = module
+        val context = appContext
+        if (mod == null || context == null) {
+            revert()
+            LogStore.log(
+                "telegram", "delete chat=$id: client not started",
+            )
+            _notice.value = "Telegram is not connected"
+            return
+        }
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr("delete_chat", id).toString(),
+                )
+                resultError(result)?.let {
+                    throw IllegalStateException(it)
+                }
+                saveSession(context, result)
+                // Confirmed: drop the cached history too.
+                runCatching {
+                    File(cacheDir(context), "messages_$id.json")
+                        .delete()
+                }
+            }.onFailure {
+                revert()
+                LogStore.log(
+                    "telegram", "delete chat=$id: ${it.message}",
+                )
+                _notice.value = "Delete failed: ${it.message}"
+            }
+        }
+    }
+
+    /** Empty the history, keep the chat. Optimistically clears
+     *  the preview/unread (and the open message list); restores
+     *  them on failure. */
+    fun clearHistory(id: Long) {
+        val previous = _chats.value
+            .firstOrNull { it.id == id } ?: return
+        val wasOpen = _openChatId.value == id
+        val previousMessages = _messages.value
+        updateChat(id) {
+            it.copy(
+                lastMessage = "",
+                lastEntities = emptyList(),
+                lastDate = 0,
+                lastOutgoing = false,
+                unread = 0,
+                mentionUnread = 0,
+            )
+        }
+        if (wasOpen) {
+            _messages.value = emptyList()
+            saveMessagesCache(id)
+        }
+        fun revert() {
+            updateChat(id) {
+                it.copy(
+                    lastMessage = previous.lastMessage,
+                    lastEntities = previous.lastEntities,
+                    lastDate = previous.lastDate,
+                    lastOutgoing = previous.lastOutgoing,
+                    unread = previous.unread,
+                    mentionUnread = previous.mentionUnread,
+                )
+            }
+            if (wasOpen && _openChatId.value == id &&
+                _messages.value.isEmpty()
+            ) {
+                _messages.value = previousMessages
+                saveMessagesCache(id)
+            }
+        }
+        val mod = module
+        val context = appContext
+        if (mod == null || context == null) {
+            revert()
+            LogStore.log(
+                "telegram",
+                "clear history chat=$id: client not started",
+            )
+            _notice.value = "Telegram is not connected"
+            return
+        }
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr("clear_history", id).toString(),
+                )
+                resultError(result)?.let {
+                    throw IllegalStateException(it)
+                }
+                saveSession(context, result)
+            }.onFailure {
+                revert()
+                LogStore.log(
+                    "telegram",
+                    "clear history chat=$id: ${it.message}",
+                )
+                _notice.value =
+                    "Clear history failed: ${it.message}"
+            }
+        }
+    }
+
+    /** Global message search. Blank query clears. A newer
+     *  search/clear supersedes an in-flight one. */
+    fun searchAll(query: String) {
+        val trimmed = query.trim()
+        if (trimmed.isBlank()) {
+            clearSearch()
+            return
+        }
+        val generation = ++searchGeneration
+        _searching.value = true
+        val mod = module
+        val context = appContext
+        if (mod == null || context == null) {
+            _searching.value = false
+            _searchHits.value = emptyList()
+            LogStore.log("telegram", "search: client not started")
+            _notice.value = "Telegram is not connected"
+            return
+        }
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr("search_all", trimmed).toString(),
+                )
+                resultError(result)?.let {
+                    throw IllegalStateException(it)
+                }
+                saveSession(context, result)
+                val arr = result.optJSONArray("hits")
+                val hits = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val h = arr.getJSONObject(i)
+                            add(
+                                TgSearchHit(
+                                    chatId = h.optLong("chat_id"),
+                                    chatTitle =
+                                        h.optString("chat_title"),
+                                    messageId =
+                                        h.optLong("message_id"),
+                                    text = h.optString("text"),
+                                    date = h.optInt("date"),
+                                    entities =
+                                        h.toEntities("entities"),
+                                ),
+                            )
+                        }
+                    }
+                }
+                if (generation == searchGeneration) {
+                    _searchHits.value = hits
+                }
+            }.onFailure {
+                if (generation == searchGeneration) {
+                    _searchHits.value = emptyList()
+                }
+                LogStore.log("telegram", "search: ${it.message}")
+                _notice.value = "Search failed: ${it.message}"
+            }
+            if (generation == searchGeneration) {
+                _searching.value = false
+            }
+        }
+    }
+
+    fun clearSearch() {
+        searchGeneration += 1
+        _searchHits.value = emptyList()
+        _searching.value = false
+    }
+
+    private var draftSaveJob: Job? = null
+
+    /** Local-only draft: updates the chat row immediately and
+     *  persists it in the dialogs cache (debounced, so typing
+     *  is not a file write per keystroke). No network; a later
+     *  dialogs refresh keeps it while the server draft is
+     *  blank (see loadChats). */
+    fun setLocalDraft(id: Long, text: String) {
+        if (_chats.value.none { it.id == id }) return
+        _chats.value = _chats.value.map {
+            if (it.id == id) it.copy(draft = text) else it
+        }
+        draftSaveJob?.cancel()
+        draftSaveJob = scope.launch {
+            delay(300)
+            saveDialogsCache()
         }
     }
 
@@ -1858,9 +2343,47 @@ object TelegramManager {
                 resultError(result)?.let { throw IllegalStateException(it) }
                 saveSession(context, result)
                 val arr = result.optJSONArray("dialogs")
+                // Local-only state the server payload must not
+                // wipe: an unsynced local draft (setLocalDraft
+                // never hits the network) and live typing.
+                // A non-blank server draft wins (another device
+                // may have newer text).
+                val localById = _chats.value.associateBy { it.id }
                 val fetched = buildList {
                     if (arr != null) for (i in 0 until arr.length()) {
-                        add(arr.getJSONObject(i).toChat())
+                        var chat = arr.getJSONObject(i).toChat()
+                        val local = localById[chat.id]
+                        if (local != null) {
+                            if (chat.draft.isBlank() &&
+                                local.draft.isNotBlank()
+                            ) {
+                                chat = chat.copy(draft = local.draft)
+                            }
+                            if (local.typing.isNotBlank()) {
+                                chat = chat.copy(
+                                    typing = local.typing,
+                                )
+                            }
+                        }
+                        add(chat)
+                    }
+                }
+                result.optJSONArray("folders")?.let { folders ->
+                    _folders.value = List(folders.length()) { i ->
+                        val f = folders.getJSONObject(i)
+                        TgFolder(
+                            f.optInt("id"), f.optString("title"),
+                        )
+                    }
+                }
+                result.optJSONArray("stories")?.let { stories ->
+                    _stories.value = List(stories.length()) { i ->
+                        val s = stories.getJSONObject(i)
+                        TgStory(
+                            chatId = s.optLong("chat_id"),
+                            title = s.optString("title"),
+                            unread = s.optBoolean("unread"),
+                        )
                     }
                 }
                 // Keep the open chat listed even when the
@@ -2463,8 +2986,43 @@ object TelegramManager {
                     val existing = _chats.value
                         .firstOrNull { it.id == chatId }
                     if (existing != null) {
+                        val mentionsMe = !message.outgoing &&
+                            message.entities.any { entity ->
+                                (entity.type == "text_mention" &&
+                                    entity.userId != 0L &&
+                                    entity.userId == _me.value?.id) ||
+                                    (entity.type == "mention" &&
+                                        _me.value?.username
+                                            ?.isNotBlank() == true &&
+                                        message.text.contains(
+                                            "@" + _me.value?.username,
+                                            ignoreCase = true,
+                                        ))
+                            }
                         val updated = existing.copy(
                             lastMessage = previewOf(message),
+                            // Entities only index into the raw
+                            // text; a media-label preview has
+                            // none.
+                            lastEntities = if (
+                                message.text.isNotBlank()
+                            ) {
+                                message.entities
+                            } else emptyList(),
+                            lastDate = message.date,
+                            lastOutgoing = message.outgoing,
+                            mentionUnread = if (mentionsMe &&
+                                (!isOpen || _ghostMode.value)
+                            ) {
+                                existing.mentionUnread + 1
+                            } else existing.mentionUnread,
+                            // A message sent from anywhere
+                            // consumes the draft; any message
+                            // ends a typing indicator.
+                            draft = if (message.outgoing) {
+                                ""
+                            } else existing.draft,
+                            typing = "",
                             // Increment unless the chat is open
                             // and being read (ghost off). In
                             // ghost mode even the open chat's
