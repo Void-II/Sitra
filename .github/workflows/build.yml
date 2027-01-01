@@ -1,9 +1,11 @@
-name: Build G-net Android
+name: Build Sitra Android
 
-# Builds the G-net debug APK on every push that touches android/,
-# on manual dispatch, and attaches the APK to a GitHub Release on v* tags.
-# Repo layout assumed: this file at <repo>/.github/workflows/,
-# Android project in <repo>/android/ (gradlew committed).
+# Push/PR: debug APK artifact.
+# Manual dispatch with "signed_release" checked: signed release
+# APK (repo secrets KEYSTORE_BASE64 / KEYSTORE_PASSWORD /
+# KEY_ALIAS / KEY_PASSWORD) + GitHub Release with APK attached.
+# Unchecked dispatch: normal debug artifact.
+# v* tag: debug APK attached to a Release (legacy behaviour).
 
 on:
   push:
@@ -17,9 +19,15 @@ on:
     paths:
       - 'android/**'
   workflow_dispatch:
+    inputs:
+      signed_release:
+        description: 'Build signed release APK and publish a GitHub Release'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
-  contents: write   # needed only for the tag -> Release step
+  contents: write   # Release publishing
 
 jobs:
   build:
@@ -27,23 +35,27 @@ jobs:
     defaults:
       run:
         working-directory: android
+    env:
+      SIGNED: ${{ github.event_name == 'workflow_dispatch' && inputs.signed_release }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
           cache: gradle
 
-      # Explicit packages only: setup-android's defaults include the
-      # legacy 'tools' package, which Google removed from the SDK
-      # repository — with no `packages:` input the action now fails
-      # with "Failed to find package 'tools'".
+      # Chaquopy embeds CPython 3.12; pin host Python to match.
+      - name: Set up Python 3.12 (Chaquopy)
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
         with:
           accept-android-sdk-licenses: true
           packages: 'platforms;android-34 build-tools;34.0.0 platform-tools'
@@ -51,33 +63,84 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x ./gradlew
 
-      - name: Build debug APK
-        run: ./gradlew assembleDebug --stacktrace
+      - name: Decode keystore (signed release only)
+        if: env.SIGNED == 'true'
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::error::KEYSTORE_BASE64 secret is not set"
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/sitra.keystore"
+          echo "KEYSTORE_PATH=$RUNNER_TEMP/sitra.keystore" >> "$GITHUB_ENV"
+
+      - name: Build APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -o pipefail
+          if [ "$SIGNED" = "true" ]; then
+            ./gradlew assembleRelease --stacktrace 2>&1 | tee build.log
+          else
+            ./gradlew assembleDebug --stacktrace 2>&1 | tee build.log
+          fi
+
+      - name: Upload build log (on failure)
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-log
+          path: android/build.log
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Locate APK
         id: apk
         run: |
-          APK=$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+          if [ "$SIGNED" = "true" ]; then DIR=app/build/outputs/apk/release; else DIR=app/build/outputs/apk/debug; fi
+          APK=$(find "$DIR" -name '*.apk' | head -n 1)
           echo "path=$APK" >> "$GITHUB_OUTPUT"
           ls -lh "$APK"
+          VERSION=$(grep -oP 'versionName = "\K[^"]+' app/build.gradle.kts)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Verify signature (signed release only)
+        if: env.SIGNED == 'true'
+        run: |
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort | tail -n 1)
+          "$APKSIGNER" verify --print-certs "${{ steps.apk.outputs.path }}"
 
       - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: g-net-debug-apk
+          name: ${{ env.SIGNED == 'true' && 'sitra-release-apk' || 'g-net-debug-apk' }}
           path: android/${{ steps.apk.outputs.path }}
           if-no-files-found: error
           retention-days: 30
 
-      # On a version tag (v1.0.0 etc.): publish a GitHub Release with the APK.
+      - name: Publish Release (signed dispatch)
+        if: env.SIGNED == 'true'
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${{ steps.apk.outputs.version }}"
+          cp "android/${{ steps.apk.outputs.path }}" "Sitra-${TAG}.apk"
+          gh release create "$TAG" "Sitra-${TAG}.apk" \
+            --title "Sitra $TAG" --generate-notes || \
+          gh release upload "$TAG" "Sitra-${TAG}.apk" --clobber
+
       - name: Publish Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         working-directory: .
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          cp "android/${{ steps.apk.outputs.path }}" "G-net-${{ github.ref_name }}.apk"
-          gh release create "${{ github.ref_name }}" "G-net-${{ github.ref_name }}.apk" \
-            --title "G-net ${{ github.ref_name }}" \
+          cp "android/${{ steps.apk.outputs.path }}" "Sitra-${{ github.ref_name }}.apk"
+          gh release create "${{ github.ref_name }}" "Sitra-${{ github.ref_name }}.apk" \
+            --title "Sitra ${{ github.ref_name }}" \
             --generate-notes || \
-          gh release upload "${{ github.ref_name }}" "G-net-${{ github.ref_name }}.apk" --clobber
+          gh release upload "${{ github.ref_name }}" "Sitra-${{ github.ref_name }}.apk" --clobber
