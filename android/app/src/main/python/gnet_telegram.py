@@ -621,7 +621,7 @@ def _raw_text(message):
     never be serialized (it would inject ** markers and shift
     every offset). Media captions live in the same field, so
     captioned media needs no special case. The client is also
-    created with parse_mode=None (see _start) so .text can
+    client.parse_mode=None set in _start so .text can
     never silently format anywhere else either."""
     text = getattr(message, "message", None)
     if isinstance(text, str) and text:
@@ -1472,13 +1472,15 @@ class _Client:
             device_model="G-net",
             system_version="Android",
             app_version="0.15.1",
-            # Never let Telethon format text: serializers emit
-            # raw text + entities and Kotlin renders them.
-            # (Default parse_mode would make message.text
-            # markdown; send paths pass formatting_entities
-            # explicitly, so None changes nothing there.)
-            parse_mode=None,
         )
+        # Never let Telethon format text: serializers emit
+        # raw text + entities and Kotlin renders them.
+        # Telethon 1.46: parse_mode is a client property, NOT a
+        # constructor kwarg (passing it there raises TypeError).
+        try:
+            self.client.parse_mode = None
+        except Exception:
+            pass
         self.client.add_event_handler(
             self._on_new_message, tl["events"].NewMessage)
         self.client.add_event_handler(

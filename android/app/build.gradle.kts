@@ -13,8 +13,8 @@ android {
         applicationId = "com.sitra.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 59
-        versionName = "0.20.0"
+        versionCode = 60
+        versionName = "0.20.1"
         // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }
