@@ -13,6 +13,7 @@ import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.Outbound
+import com.gnet.app.data.PerfLog
 import com.gnet.app.data.RemoteOutbound
 import com.gnet.app.data.SCRIPT_DIRECT_ID
 import com.gnet.app.data.SCRIPT_DIRECT_OUTBOUND
@@ -27,7 +28,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -231,7 +234,13 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** [perf] hook for the bottom nav (App.kt): one line per
+     *  switch in Logs, via the coalesced LogStore. */
+    fun onTabSelected(tab: String) = PerfLog.tabSwitch(tab)
+
     init {
+        val initStartedNs = PerfLog.nowNs()
+        var firstSettingsLogged = false
         viewModelScope.launch {
             // flowOn(IO): the settings flow's map parses the stored
             // JSON and KeyStore-decrypts the admin key; collecting
@@ -247,6 +256,14 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
                     ) {
                         _settings.value = persisted
                         CurrentSettings.value = persisted
+                        if (!firstSettingsLogged) {
+                            firstSettingsLogged = true
+                            PerfLog.since(
+                                "settings first load " +
+                                    "(parse+decrypt, IO)",
+                                initStartedNs,
+                            )
+                        }
                     }
                 }
         }
@@ -256,13 +273,15 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         // The first emission also covers opening the UI while the
         // service is already running.
         viewModelScope.launch {
-            var wasRunning = false
-            StatsStore.stats.collect { stats ->
-                if (stats.running == wasRunning) return@collect
-                wasRunning = stats.running
-                if (stats.running) startConnectionPing()
-                else stopConnectionPing()
-            }
+            // Distinct running slice only: collecting the whole
+            // Stats object woke this (main-dispatcher) collector on
+            // every counter publish while traffic flowed.
+            StatsStore.stats.map { it.running }
+                .distinctUntilChanged()
+                .collect { running ->
+                    if (running) startConnectionPing()
+                    else stopConnectionPing()
+                }
         }
     }
 
@@ -279,13 +298,19 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         saveJob?.cancel()
         saveJob = viewModelScope.launch {
             delay(300)
-            store.save(new)
+            // Explicit IO: save() serializes JSON and KeyStore-
+            // encrypts the admin key; don't rely on DataStore's
+            // internal dispatcher for that work.
+            withContext(Dispatchers.IO) { store.save(new) }
         }
     }
 
     fun importConfig(json: String) {
         viewModelScope.launch {
-            runCatching { store.importJson(json) }
+            // JSON parse + encrypt + DataStore write off main.
+            runCatching {
+                withContext(Dispatchers.IO) { store.importJson(json) }
+            }
                 .onSuccess {
                     _settings.value = it
                     CurrentSettings.value = it

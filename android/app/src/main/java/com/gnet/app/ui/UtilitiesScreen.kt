@@ -21,6 +21,9 @@ import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Send
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.QrCode
+import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +49,10 @@ import com.gnet.app.core.GitHubControl
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.SettingsStore
 import com.gnet.app.download.DownloadManager
+import com.gnet.app.features.AppLockStore
+import com.gnet.app.features.QrShareScreen
+import com.gnet.app.features.SpeedTestScreen
+import com.gnet.app.features.UtilityLockGate
 import com.gnet.app.telegram.TelegramManager
 import kotlinx.coroutines.launch
 
@@ -59,6 +66,8 @@ enum class UtilityPage(val label: String) {
     AI("AI"),
     EMAIL("Email"),
     GITHUB("GitHub"),
+    SPEEDTEST("Speed test"),
+    QR("QR share"),
 }
 
 private data class UtilityEntry(
@@ -117,6 +126,18 @@ private val UTILITIES = listOf(
             "Code.gs), one deployment per account. Use Sitra on " +
             "routes it through the relay and selected outbound; " +
             "off is direct HTTPS.",
+    ),
+    UtilityEntry(
+        "speedtest", "Speed test", Icons.Outlined.Speed,
+        UtilityPage.SPEEDTEST,
+        "Relay throughput: ping, download and upload timed " +
+            "through the Apps Script envelope, with history.",
+    ),
+    UtilityEntry(
+        "qr", "QR share", Icons.Outlined.QrCode,
+        UtilityPage.QR,
+        "Share or scan an Apps Script deployment (name, URL, " +
+            "auth key) as a QR code.",
     ),
 )
 
@@ -225,6 +246,18 @@ fun UtilitiesScreen(
                             Arrangement.spacedBy(12.dp),
                     ) {
                         IconCircle(entry.icon)
+                        if (entry.id in AppLockStore
+                                .config(context).lockedUtilities
+                        ) {
+                            Icon(
+                                Icons.Outlined.Lock,
+                                contentDescription =
+                                    "${entry.label} is locked",
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                            )
+                        }
                         Column(Modifier.weight(1f)) {
                             Text(
                                 entry.label,
@@ -311,18 +344,38 @@ fun UtilitiesScreen(
         // No wrapper header/back button here: each utility page
         // renders one Cloudflare-style header itself, and system
         // back steps one level up via App.kt's stack handler.
-        UtilityPage.BROWSER -> BrowserScreen(vm) { onPage(UtilityPage.LIST) }
-        UtilityPage.DOWNLOADER -> DownloaderScreen(settings)
-        UtilityPage.TELEGRAM -> TelegramScreen(vm)
-        UtilityPage.CLOUDFLARE -> CloudflareScreen(vm) {
-            onPage(UtilityPage.LIST)
+        UtilityPage.BROWSER -> UtilityLockGate("browser") {
+            BrowserScreen(vm) { onPage(UtilityPage.LIST) }
         }
-        UtilityPage.AI -> AiScreen(
-            vm = vm,
-            stopToken = aiStopToken,
-            onOpenCloudflare = { onPage(UtilityPage.CLOUDFLARE) },
-        )
-        UtilityPage.EMAIL -> EmailScreen(vm)
-        UtilityPage.GITHUB -> GitHubScreen(vm)
+        UtilityPage.DOWNLOADER -> UtilityLockGate("downloader") {
+            DownloaderScreen(settings)
+        }
+        UtilityPage.TELEGRAM -> UtilityLockGate("telegram") {
+            TelegramScreen(vm)
+        }
+        UtilityPage.CLOUDFLARE -> UtilityLockGate("cloudflare") {
+            CloudflareScreen(vm) { onPage(UtilityPage.LIST) }
+        }
+        UtilityPage.AI -> UtilityLockGate("ai") {
+            AiScreen(
+                vm = vm,
+                stopToken = aiStopToken,
+                onOpenCloudflare = {
+                    onPage(UtilityPage.CLOUDFLARE)
+                },
+            )
+        }
+        UtilityPage.EMAIL -> UtilityLockGate("email") {
+            EmailScreen(vm)
+        }
+        UtilityPage.GITHUB -> UtilityLockGate("github") {
+            GitHubScreen(vm)
+        }
+        UtilityPage.SPEEDTEST -> UtilityLockGate("speedtest") {
+            SpeedTestScreen(vm) { onPage(UtilityPage.LIST) }
+        }
+        UtilityPage.QR -> UtilityLockGate("qr") {
+            QrShareScreen(vm)
+        }
     }
 }

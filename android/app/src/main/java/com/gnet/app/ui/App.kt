@@ -82,6 +82,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -111,6 +112,10 @@ import com.gnet.app.data.ScriptStatus
 import com.gnet.app.data.Stats
 import com.gnet.app.data.StatsStore
 import com.gnet.app.data.TrafficTotalsStore
+import com.gnet.app.features.AppLockGate
+import com.gnet.app.features.AppLockSession
+import com.gnet.app.features.AppLockStore
+import com.gnet.app.features.VpnWidgetSync
 import com.gnet.app.service.ProxyService
 import com.gnet.app.telegram.TelegramManager
 import kotlinx.coroutines.delay
@@ -149,6 +154,49 @@ fun GNetRoot(vm: GNetViewModel) {
     }.collectAsState(initial = StatsStore.stats.value.running)
     val context = LocalContext.current
 
+    // App lock: locked on start when enabled; relocked after the
+    // configured background timeout. Session state survives
+    // recomposition/config change, not process death.
+    var appLocked by remember {
+        mutableStateOf(
+            AppLockStore.config(context).enabled &&
+                !AppLockSession.appUnlocked,
+        )
+    }
+    DisposableEffect(context) {
+        val activity = context as? androidx.activity.ComponentActivity
+        val observer = androidx.lifecycle.LifecycleEventObserver {
+                _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_STOP ->
+                    AppLockSession.backgroundedAtMs =
+                        System.currentTimeMillis()
+                androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                    val cfg = AppLockStore.config(context)
+                    val awayMs = System.currentTimeMillis() -
+                        AppLockSession.backgroundedAtMs
+                    if (cfg.enabled && cfg.timeoutSec >= 0 &&
+                        AppLockSession.backgroundedAtMs > 0 &&
+                        awayMs >= cfg.timeoutSec * 1000L
+                    ) {
+                        AppLockSession.relock()
+                        appLocked = true
+                    }
+                }
+                else -> Unit
+            }
+        }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose { activity?.lifecycle?.removeObserver(observer) }
+    }
+    // Widget/tile state sync (running + last ping).
+    val pingMs by remember {
+        vm.connectionPing.map { it.latencyMs }.distinctUntilChanged()
+    }.collectAsState(initial = null)
+    LaunchedEffect(running, pingMs) {
+        VpnWidgetSync.publish(context, running, pingMs)
+    }
+
     val vpnPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
@@ -159,8 +207,10 @@ fun GNetRoot(vm: GNetViewModel) {
     // Auto-connect once per app start (settings load asynchronously, so
     // key on autoConnect flipping true; the flag prevents loops).
     var autoConnectTried by remember { mutableStateOf(false) }
-    LaunchedEffect(autoConnect, running) {
-        if (autoConnect && !autoConnectTried && !running) {
+    LaunchedEffect(autoConnect, running, appLocked) {
+        if (autoConnect && !autoConnectTried && !running &&
+            !appLocked
+        ) {
             autoConnectTried = true
             if (vpnMode) {
                 val intent = VpnService.prepare(context)
@@ -249,6 +299,13 @@ fun GNetRoot(vm: GNetViewModel) {
             else -> tab = Tab.VPN
         }
     }
+    if (appLocked) {
+        AppLockGate {
+            AppLockSession.appUnlocked = true
+            appLocked = false
+        }
+        return
+    }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         floatingActionButton = {
@@ -290,7 +347,7 @@ fun GNetRoot(vm: GNetViewModel) {
                 Tab.values().forEach { item ->
                     NavigationBarItem(
                         selected = tab == item,
-                        onClick = { tab = item },
+                        onClick = { vm.onTabSelected(item.label); tab = item },
                         icon = { Icon(item.icon, null) },
                         label = { Text(item.label) },
                         colors = NavigationBarItemDefaults.colors(

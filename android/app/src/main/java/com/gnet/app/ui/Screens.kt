@@ -91,6 +91,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.gnet.app.data.DomainRule
+import com.gnet.app.features.AppLockSection
+import com.gnet.app.features.UpdateSection
 import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
@@ -785,6 +787,10 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 }
             }
         }
+
+        // App lock (PIN/biometric/per-utility) and updates.
+        AppLockSection(vm, settings)
+        UpdateSection(settings)
 
         // Connection.
         SectionLabel("Connection")

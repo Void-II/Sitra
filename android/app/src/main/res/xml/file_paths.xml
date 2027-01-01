@@ -5,4 +5,9 @@
     <files-path
         name="telegram_cache"
         path="telegram_cache/" />
+    <!-- Update APKs downloaded to Downloads/Sitra (API 26-28
+         install intent; newer Android uses MediaStore). -->
+    <external-path
+        name="downloads_sitra"
+        path="Download/Sitra/" />
 </paths>

@@ -13,8 +13,8 @@ android {
         applicationId = "com.sitra.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 60
-        versionName = "0.20.1"
+        versionCode = 61
+        versionName = "0.21.0"
         // Chaquopy CPython native lib; ship arm64 only (a71).
         ndk { abiFilters += "arm64-v8a" }
     }
@@ -105,6 +105,17 @@ dependencies {
     // release contemporaneous with compose-bom 2024.09.03 /
     // Kotlin 2.0.20 / compileSdk 34; later 6.6.x raise compileSdk.
     implementation("com.airbnb.android:lottie-compose:6.6.2")
+    // App lock: BiometricManager availability (prompt is the
+    // platform BiometricPrompt; androidx prompt needs a
+    // FragmentActivity, MainActivity is ComponentActivity).
+    implementation("androidx.biometric:biometric:1.1.0")
+    // QR share: ZXing core encode/decode + CameraX analysis.
+    // CameraX 1.3.4 is the last line on compileSdk 34.
+    implementation("com.google.zxing:core:3.5.3")
+    implementation("androidx.camera:camera-core:1.3.4")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("androidx.camera:camera-view:1.3.4")
 }
 
 chaquopy {

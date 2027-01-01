@@ -73,7 +73,72 @@ data class TgChat(
     val isSaved: Boolean = false,
     /** Folder (dialog filter) ids this chat belongs to. */
     val folderIds: List<Int> = emptyList(),
+    /** Read marks (message ids): inbox = incoming I have read
+     *  up to, outbox = my messages the peer has read up to,
+     *  top = newest message in the chat. Outgoing tick state
+     *  comes from these, never from [unread] (incoming). */
+    val readInboxMaxId: Long = 0,
+    val readOutboxMaxId: Long = 0,
+    val topMessageId: Long = 0,
 )
+
+// ── Read-mark logic (pure; fixture-tested) ──────────────────────
+// region tg-read-logic
+/** True when the newest message is mine and the peer has read
+ *  up to it: double tick. False with an outgoing newest message
+ *  = sent, not yet read: single tick. */
+fun TgChat.outgoingRead(): Boolean =
+    lastOutgoing && topMessageId > 0 &&
+        readOutboxMaxId >= topMessageId
+
+/** Merge a read-state update into a chat row. Read ids only
+ *  move forward (a stale dialogs page / poll must not rewind
+ *  ticks). [stillUnread] >= 0 is the server's remaining unread
+ *  after an inbox ack; -1 = unknown, keep local. While the
+ *  chat is open with ghost off the user is reading it, so the
+ *  badge stays 0 even if a fetch raced the ack; with ghost on
+ *  the server count stands exactly as reported. */
+fun tgMergeReadState(
+    chat: TgChat,
+    readInboxMaxId: Long = 0,
+    readOutboxMaxId: Long = 0,
+    stillUnread: Int = -1,
+    isOpen: Boolean = false,
+    ghostMode: Boolean = false,
+): TgChat {
+    var out = chat.copy(
+        readInboxMaxId = maxOf(chat.readInboxMaxId, readInboxMaxId),
+        readOutboxMaxId =
+            maxOf(chat.readOutboxMaxId, readOutboxMaxId),
+    )
+    if (stillUnread >= 0) {
+        out = out.copy(
+            unread = stillUnread,
+            mentionUnread = if (stillUnread == 0) {
+                0
+            } else out.mentionUnread,
+        )
+    }
+    if (isOpen && !ghostMode) {
+        out = out.copy(unread = 0, mentionUnread = 0)
+    }
+    return out
+}
+
+/** Unread after a new message event. Incoming counts unless
+ *  the chat is open and being read (ghost off). Outgoing (sent
+ *  from any device) clears: that device had the chat open. */
+fun tgUnreadAfterMessage(
+    current: Int,
+    outgoing: Boolean,
+    isOpen: Boolean,
+    ghostMode: Boolean,
+): Int = when {
+    outgoing -> 0
+    isOpen && !ghostMode -> 0
+    else -> current + 1
+}
+// endregion tg-read-logic
 
 /** A real Telegram chat folder (dialog filter). Archive is
  *  not a folder here: it is [TgChat.archived]. */
@@ -139,6 +204,78 @@ data class TgBotCommand(
     val description: String,
 )
 
+data class TgPollAnswer(
+    val text: String,
+    /** Exact option bytes, base64 (SendVote wants them back). */
+    val optionB64: String,
+    val voters: Int = 0,
+    val percent: Int = 0,
+    val chosen: Boolean = false,
+    val correct: Boolean = false,
+)
+
+data class TgPoll(
+    val question: String,
+    val answers: List<TgPollAnswer> = emptyList(),
+    val totalVoters: Int = 0,
+    val closed: Boolean = false,
+    val multipleChoice: Boolean = false,
+    val quiz: Boolean = false,
+    val publicVoters: Boolean = false,
+    val voted: Boolean = false,
+)
+
+data class TgContact(
+    val id: Long,
+    val firstName: String = "",
+    val lastName: String = "",
+    val name: String = "",
+    val username: String = "",
+    val phone: String = "",
+    val online: Boolean = false,
+    val mutual: Boolean = false,
+    val verified: Boolean = false,
+    val kind: String = "user",
+)
+
+data class TgOwnProfile(
+    val id: Long = 0,
+    val firstName: String = "",
+    val lastName: String = "",
+    val name: String = "",
+    val username: String = "",
+    val phone: String = "",
+    val bio: String = "",
+    val hasPhoto: Boolean = false,
+    /** Public (fallback) photo set. */
+    val hasPublicPhoto: Boolean = false,
+)
+
+data class TgSessionInfo(
+    /** Authorization hash as string (exact round-trip). */
+    val hash: String,
+    val device: String = "",
+    val platform: String = "",
+    val system: String = "",
+    val appName: String = "",
+    val appVersion: String = "",
+    val created: Long = 0,
+    val active: Long = 0,
+    val ip: String = "",
+    val country: String = "",
+    val region: String = "",
+    val current: Boolean = false,
+    val official: Boolean = false,
+)
+
+data class TgBlockedUser(
+    val id: Long,
+    val name: String = "",
+    val username: String = "",
+    val kind: String = "user",
+    val date: Long = 0,
+)
+
 data class TgMessage(
     val id: Long,
     val text: String,
@@ -156,6 +293,7 @@ data class TgMessage(
     val reactions: List<TgReaction> = emptyList(),
     val buttons: List<List<TgButton>> = emptyList(),
     val replyKeyboard: List<List<String>> = emptyList(),
+    val poll: TgPoll? = null,
     /** Downloaded media file in the local cache, if any. */
     val localPath: String? = null,
 )
@@ -189,6 +327,11 @@ data class TgProfile(
     val music: String = "",
     val musicItems: List<TgMusicItem> = emptyList(),
     val profileVideos: Int = 0,
+    val blocked: Boolean = false,
+    val isSelf: Boolean = false,
+    val firstName: String = "",
+    val lastName: String = "",
+    val hasPublicPhoto: Boolean = false,
     /** Downloaded avatar file in the local cache, if any. */
     val avatarPath: String? = null,
 )
@@ -303,6 +446,9 @@ private fun JSONObject.toChat(): TgChat = TgChat(
     folderIds = optJSONArray("folder_ids")?.let { arr ->
         List(arr.length()) { arr.optInt(it) }
     } ?: emptyList(),
+    readInboxMaxId = optLong("read_inbox_max_id"),
+    readOutboxMaxId = optLong("read_outbox_max_id"),
+    topMessageId = optLong("top_message_id"),
 )
 
 private fun TgChat.toJson(): JSONObject = JSONObject().apply {
@@ -327,7 +473,84 @@ private fun TgChat.toJson(): JSONObject = JSONObject().apply {
     put("folder_ids", JSONArray().apply {
         folderIds.forEach { put(it) }
     })
+    put("read_inbox_max_id", readInboxMaxId)
+    put("read_outbox_max_id", readOutboxMaxId)
+    put("top_message_id", topMessageId)
 }
+
+private fun JSONObject.toPoll(): TgPoll? {
+    if (isNull("poll")) return null
+    val p = optJSONObject("poll") ?: return null
+    return TgPoll(
+        question = p.optString("question"),
+        answers = p.optJSONArray("answers")?.let { arr ->
+            List(arr.length()) { i ->
+                val a = arr.getJSONObject(i)
+                TgPollAnswer(
+                    text = a.optString("text"),
+                    optionB64 = a.optString("option_b64"),
+                    voters = a.optInt("voters"),
+                    percent = a.optInt("percent"),
+                    chosen = a.optBoolean("chosen"),
+                    correct = a.optBoolean("correct"),
+                )
+            }
+        } ?: emptyList(),
+        totalVoters = p.optInt("total_voters"),
+        closed = p.optBoolean("closed"),
+        multipleChoice = p.optBoolean("multiple_choice"),
+        quiz = p.optBoolean("quiz"),
+        publicVoters = p.optBoolean("public_voters"),
+        voted = p.optBoolean("voted"),
+    )
+}
+
+private fun TgPoll.toJson(): JSONObject = JSONObject().apply {
+    put("question", question)
+    put("answers", JSONArray().apply {
+        answers.forEach { a ->
+            put(JSONObject().apply {
+                put("text", a.text)
+                put("option_b64", a.optionB64)
+                put("voters", a.voters)
+                put("percent", a.percent)
+                put("chosen", a.chosen)
+                put("correct", a.correct)
+            })
+        }
+    })
+    put("total_voters", totalVoters)
+    put("closed", closed)
+    put("multiple_choice", multipleChoice)
+    put("quiz", quiz)
+    put("public_voters", publicVoters)
+    put("voted", voted)
+}
+
+private fun JSONObject.toContact(): TgContact = TgContact(
+    id = optLong("id"),
+    firstName = optString("first_name"),
+    lastName = optString("last_name"),
+    name = optString("name"),
+    username = optString("username"),
+    phone = optString("phone"),
+    online = optBoolean("online"),
+    mutual = optBoolean("mutual"),
+    verified = optBoolean("verified"),
+    kind = optString("kind", "user"),
+)
+
+private fun JSONObject.toOwnProfile(): TgOwnProfile = TgOwnProfile(
+    id = optLong("id"),
+    firstName = optString("first_name"),
+    lastName = optString("last_name"),
+    name = optString("name"),
+    username = optString("username"),
+    phone = optString("phone"),
+    bio = optString("bio"),
+    hasPhoto = optBoolean("has_photo"),
+    hasPublicPhoto = optBoolean("has_public_photo"),
+)
 
 private fun JSONObject.toMessage(): TgMessage {
     val mediaObj = optJSONObject("media")
@@ -391,6 +614,7 @@ private fun JSONObject.toMessage(): TgMessage {
                 }
             }
         } ?: emptyList(),
+        poll = toPoll(),
         localPath = optString("local_path")
             .takeIf { it.isNotBlank() },
     )
@@ -451,6 +675,7 @@ private fun TgMessage.toJson(): JSONObject = JSONObject().apply {
             })
         }
     })
+    poll?.let { put("poll", it.toJson()) }
     localPath?.let { put("local_path", it) }
 }
 
@@ -491,6 +716,11 @@ private fun JSONObject.toProfile(): TgProfile = TgProfile(
         }
     } ?: emptyList(),
     profileVideos = flexInt("profile_videos"),
+    blocked = optBoolean("blocked"),
+    isSelf = optBoolean("is_self"),
+    firstName = optString("first_name"),
+    lastName = optString("last_name"),
+    hasPublicPhoto = optBoolean("has_public_photo"),
 )
 
 /**
@@ -1376,6 +1606,13 @@ object TelegramManager {
         _profile.value = null
         profileChatId = null
         _botCommands.value = emptyList()
+        _contacts.value = emptyList()
+        _ownProfile.value = null
+        _privacy.value = emptyMap()
+        _sessions.value = emptyList()
+        _blocked.value = emptyList()
+        _scheduled.value = emptyList()
+        _translations.value = emptyMap()
         _hasMore.value = false
         _downloadProgress.value = emptyMap()
         // In-memory last page goes too; the next restore
@@ -1672,20 +1909,22 @@ object TelegramManager {
     }
 
     /** Mark a chat read on the server and clear its unread
-     *  badge. No-op in ghost mode. */
+     *  badge. No-op in ghost mode (badge stays as the server
+     *  reports it). Optimistic clear, reverted if the ack
+     *  fails -- previously a failed ack left the badge cleared
+     *  locally until the next dialogs fetch resurrected it. */
     fun markRead(chatId: Long) {
         if (_ghostMode.value) return
-        if (_chats.value.any {
-                it.id == chatId &&
-                    (it.unread > 0 || it.mentionUnread > 0)
-            }
+        val previous = _chats.value.firstOrNull { it.id == chatId }
+        if (previous != null &&
+            (previous.unread > 0 || previous.mentionUnread > 0)
         ) {
-            _chats.value = _chats.value.map {
-                if (it.id == chatId) {
-                    it.copy(unread = 0, mentionUnread = 0)
-                } else it
+            updateChat(chatId) {
+                tgMergeReadState(
+                    it, readInboxMaxId = it.topMessageId,
+                    stillUnread = 0,
+                )
             }
-            saveDialogsCache()
         }
         val mod = module ?: return
         val context = appContext ?: return
@@ -1699,6 +1938,20 @@ object TelegramManager {
                 }
                 saveSession(context, result)
             }.onFailure {
+                if (previous != null) {
+                    updateChat(chatId) { current ->
+                        // Only restore if nothing newer landed.
+                        if (current.unread == 0 &&
+                            current.mentionUnread == 0
+                        ) {
+                            current.copy(
+                                unread = previous.unread,
+                                mentionUnread =
+                                    previous.mentionUnread,
+                            )
+                        } else current
+                    }
+                }
                 LogStore.log("telegram", "mark_read: ${it.message}")
             }
         }
@@ -1799,7 +2052,12 @@ object TelegramManager {
             .firstOrNull { it.id == id } ?: return
         chatAction(
             id, "Mark read",
-            apply = { it.copy(unread = 0, mentionUnread = 0) },
+            apply = {
+                tgMergeReadState(
+                    it, readInboxMaxId = it.topMessageId,
+                    stillUnread = 0,
+                )
+            },
             revert = {
                 it.copy(
                     unread = previous.unread,
@@ -2364,6 +2622,24 @@ object TelegramManager {
                                     typing = local.typing,
                                 )
                             }
+                            // Read ids are monotonic: a dialogs
+                            // page fetched before a read update
+                            // landed must not rewind ticks, and
+                            // the open chat (ghost off) is being
+                            // read, so its badge must not
+                            // resurrect while the ack is in
+                            // flight. Ghost on: server count
+                            // stands.
+                            chat = tgMergeReadState(
+                                chat,
+                                readInboxMaxId =
+                                    local.readInboxMaxId,
+                                readOutboxMaxId =
+                                    local.readOutboxMaxId,
+                                isOpen =
+                                    chat.id == _openChatId.value,
+                                ghostMode = _ghostMode.value,
+                            )
                         }
                         add(chat)
                     }
@@ -2407,6 +2683,10 @@ object TelegramManager {
     }
 
     fun openChat(chatId: Long) {
+        if (_openChatId.value != chatId) {
+            _translations.value = emptyMap()
+            _scheduled.value = emptyList()
+        }
         _openChatId.value = chatId
         _profileOpen.value = false
         profileChatId = null
@@ -2481,6 +2761,24 @@ object TelegramManager {
                 resultError(result)?.let { throw IllegalStateException(it) }
                 saveSession(context, result)
                 markFetched(context)
+                if (result.has("read_outbox_max_id") ||
+                    result.has("read_inbox_max_id")
+                ) {
+                    updateChat(chatId) {
+                        tgMergeReadState(
+                            it,
+                            readInboxMaxId =
+                                result.optLong("read_inbox_max_id"),
+                            readOutboxMaxId =
+                                result.optLong("read_outbox_max_id"),
+                            stillUnread = if (result.has("unread")) {
+                                result.optInt("unread")
+                            } else -1,
+                            isOpen = chatId == _openChatId.value,
+                            ghostMode = _ghostMode.value,
+                        )
+                    }
+                }
                 if (chatId != _openChatId.value) return@runCatching
                 val arr = result.optJSONArray("messages")
                 val fetched = buildList {
@@ -2519,8 +2817,24 @@ object TelegramManager {
                 resultError(result)?.let { throw IllegalStateException(it) }
                 saveSession(context, result)
                 result.optJSONObject("message")?.let {
-                    mergeMessages(listOf(it.toMessage()))
+                    val sent = it.toMessage()
+                    mergeMessages(listOf(sent))
                     saveMessagesCache(chatId)
+                    // Row tick: newest is mine, not yet read
+                    // (readOutbox stays behind topMessageId
+                    // until a read_outbox update / fetch).
+                    updateChat(chatId) { chat ->
+                        chat.copy(
+                            lastMessage = previewOf(sent),
+                            lastDate = sent.date,
+                            lastOutgoing = true,
+                            topMessageId =
+                                maxOf(chat.topMessageId, sent.id),
+                            unread = 0,
+                            mentionUnread = 0,
+                            draft = "",
+                        )
+                    }
                 }
             }.onFailure { fail(it, keepAuth = true) }
         }
@@ -2938,6 +3252,615 @@ object TelegramManager {
         }
     }
 
+
+    // ── Contacts / own profile / privacy / sessions / blocked ────
+    // One generic Python call: session persist, error -> notice,
+    // success -> caller. Optimistic callers pass onFail to revert.
+
+    private val _contacts =
+        MutableStateFlow<List<TgContact>>(emptyList())
+    val contacts: StateFlow<List<TgContact>> = _contacts
+    private val _contactsLoading = MutableStateFlow(false)
+    val contactsLoading: StateFlow<Boolean> = _contactsLoading
+    private val _ownProfile = MutableStateFlow<TgOwnProfile?>(null)
+    val ownProfile: StateFlow<TgOwnProfile?> = _ownProfile
+    /** key (last_seen|photo|calls|forwards) -> everyone|contacts|
+     *  nobody|custom|unknown */
+    private val _privacy =
+        MutableStateFlow<Map<String, String>>(emptyMap())
+    val privacy: StateFlow<Map<String, String>> = _privacy
+    private val _sessions =
+        MutableStateFlow<List<TgSessionInfo>>(emptyList())
+    val sessions: StateFlow<List<TgSessionInfo>> = _sessions
+    private val _blocked =
+        MutableStateFlow<List<TgBlockedUser>>(emptyList())
+    val blocked: StateFlow<List<TgBlockedUser>> = _blocked
+    private val _scheduled =
+        MutableStateFlow<List<TgMessage>>(emptyList())
+    val scheduled: StateFlow<List<TgMessage>> = _scheduled
+    private val _scheduledLoading = MutableStateFlow(false)
+    val scheduledLoading: StateFlow<Boolean> = _scheduledLoading
+    /** message id -> translated text (open chat only). */
+    private val _translations =
+        MutableStateFlow<Map<Long, String>>(emptyMap())
+    val translations: StateFlow<Map<Long, String>> = _translations
+    private val _tgBusy = MutableStateFlow(false)
+    val tgBusy: StateFlow<Boolean> = _tgBusy
+
+    private fun pyCall(
+        label: String,
+        name: String,
+        vararg args: Any,
+        onFail: (() -> Unit)? = null,
+        onOk: (JSONObject) -> Unit = {},
+    ) {
+        val mod = module
+        val context = appContext
+        if (mod == null || context == null) {
+            onFail?.invoke()
+            _notice.value = "Telegram is not connected"
+            return
+        }
+        _tgBusy.value = true
+        scope.launch {
+            runCatching {
+                val result = JSONObject(
+                    mod.callAttr(name, *args).toString(),
+                )
+                resultError(result)?.let {
+                    throw IllegalStateException(it)
+                }
+                saveSession(context, result)
+                onOk(result)
+            }.onFailure {
+                onFail?.invoke()
+                LogStore.log("telegram", "$label: ${it.message}")
+                _notice.value = "$label failed: ${it.message}"
+            }
+            _tgBusy.value = false
+        }
+    }
+
+    fun loadContacts() {
+        _contactsLoading.value = true
+        pyCall(
+            "Contacts", "contacts_list",
+            onFail = { _contactsLoading.value = false },
+        ) { result ->
+            _contacts.value = result.optJSONArray("contacts")
+                ?.let { arr ->
+                    List(arr.length()) {
+                        arr.getJSONObject(it).toContact()
+                    }
+                } ?: emptyList()
+            _contactsLoading.value = false
+        }
+    }
+
+    /** Server search; blank reloads the full list. Results
+     *  replace [contacts] (the screen also filters locally, so
+     *  typing narrows instantly before this lands). */
+    fun searchContacts(query: String) {
+        if (query.isBlank()) {
+            loadContacts()
+            return
+        }
+        _contactsLoading.value = true
+        pyCall(
+            "Contact search", "contacts_search", query.trim(),
+            onFail = { _contactsLoading.value = false },
+        ) { result ->
+            // A stale slower search must not win: only apply
+            // while the screen still wants this query is the
+            // caller's debounce job; results are idempotent.
+            _contacts.value = result.optJSONArray("contacts")
+                ?.let { arr ->
+                    List(arr.length()) {
+                        arr.getJSONObject(it).toContact()
+                    }
+                } ?: emptyList()
+            _contactsLoading.value = false
+        }
+    }
+
+    fun addContact(phone: String, firstName: String,
+                   lastName: String) {
+        pyCall(
+            "Add contact", "contact_add",
+            phone.trim(), firstName.trim(), lastName.trim(),
+        ) { result ->
+            result.optJSONObject("contact")?.toContact()?.let { c ->
+                _contacts.value = (listOf(c) +
+                    _contacts.value.filterNot { it.id == c.id })
+                    .sortedBy { it.name.lowercase() }
+                _notice.value = "Contact added"
+            }
+        }
+    }
+
+    fun editContact(contact: TgContact, firstName: String,
+                    lastName: String, phone: String) {
+        val previous = _contacts.value
+        _contacts.value = _contacts.value.map {
+            if (it.id == contact.id) it.copy(
+                firstName = firstName.trim(),
+                lastName = lastName.trim(),
+                name = (firstName.trim() + " " +
+                    lastName.trim()).trim().ifBlank { it.name },
+                phone = phone.trim().ifBlank { it.phone },
+            ) else it
+        }.sortedBy { it.name.lowercase() }
+        pyCall(
+            "Edit contact", "contact_edit",
+            contact.id, firstName.trim(), lastName.trim(),
+            phone.trim(),
+            onFail = { _contacts.value = previous },
+        ) { _notice.value = "Contact saved" }
+    }
+
+    fun deleteContact(contact: TgContact) {
+        val previous = _contacts.value
+        _contacts.value =
+            _contacts.value.filterNot { it.id == contact.id }
+        pyCall(
+            "Delete contact", "contact_delete", contact.id,
+            onFail = { _contacts.value = previous },
+        ) { _notice.value = "Contact deleted" }
+    }
+
+    /** Open (or stub in) a chat with a contact / blocked user. */
+    fun startChatWith(id: Long, title: String,
+                      username: String = "", kind: String = "user") {
+        if (_chats.value.none { it.id == id }) {
+            _chats.value = listOf(
+                TgChat(
+                    id = id, title = title.ifBlank { "Chat" },
+                    lastMessage = "", unread = 0, kind = kind,
+                    username = username,
+                ),
+            ) + _chats.value
+            saveDialogsCache()
+        }
+        openChat(id)
+    }
+
+    fun loadOwnProfile() {
+        pyCall("Profile", "own_profile") { result ->
+            _ownProfile.value = result.toOwnProfile()
+        }
+    }
+
+    fun updateOwnProfile(firstName: String, lastName: String,
+                         bio: String, username: String) {
+        val previous = _ownProfile.value
+        _ownProfile.value = previous?.copy(
+            firstName = firstName.trim(),
+            lastName = lastName.trim(),
+            name = (firstName.trim() + " " + lastName.trim())
+                .trim(),
+            bio = bio.trim(),
+            username = username.trim().removePrefix("@"),
+        )
+        pyCall(
+            "Save profile", "update_own_profile",
+            firstName.trim(), lastName.trim(), bio.trim(),
+            username.trim().removePrefix("@"),
+            onFail = { _ownProfile.value = previous },
+        ) { result ->
+            _ownProfile.value = result.toOwnProfile()
+            _notice.value = "Profile saved"
+        }
+    }
+
+    private fun copyUriToCache(uri: Uri, prefix: String): File {
+        val context = appContext
+            ?: throw IllegalStateException("No context")
+        var name = "file"
+        context.contentResolver.query(uri, null, null, null, null)
+            ?.use { cursor ->
+                val idx = cursor.getColumnIndex(
+                    OpenableColumns.DISPLAY_NAME,
+                )
+                if (idx >= 0 && cursor.moveToFirst()) {
+                    name = cursor.getString(idx)
+                        ?.substringAfterLast('/')
+                        ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
+                        ?.ifBlank { "file" } ?: "file"
+                }
+            }
+        val target = File(
+            mediaDir(context),
+            "${prefix}_${System.currentTimeMillis()}_$name",
+        )
+        val input = context.contentResolver.openInputStream(uri)
+            ?: throw IllegalStateException(
+                "Cannot read the picked file",
+            )
+        input.use { stream ->
+            target.outputStream().use { stream.copyTo(it) }
+        }
+        return target
+    }
+
+    /** [public] = fallback/public photo (seen when the main
+     *  photo is hidden by privacy), else the main photo. */
+    fun setProfilePhoto(uri: Uri, public: Boolean) {
+        val context = appContext ?: return
+        _tgBusy.value = true
+        scope.launch {
+            val file = runCatching {
+                copyUriToCache(uri, "profile")
+            }.getOrElse {
+                _tgBusy.value = false
+                _notice.value = "Photo failed: ${it.message}"
+                return@launch
+            }
+            _tgBusy.value = false
+            pyCall(
+                if (public) "Public photo" else "Profile photo",
+                "set_profile_photo", file.absolutePath, public,
+            ) { result ->
+                _ownProfile.value = result.toOwnProfile()
+                // Drop the cached avatar so it re-downloads.
+                _me.value?.id?.takeIf { it != 0L }?.let { id ->
+                    runCatching {
+                        avatarFile(context, id).delete()
+                    }
+                }
+                _notice.value = if (public) {
+                    "Public photo set"
+                } else "Profile photo set"
+            }
+        }
+    }
+
+    fun deleteProfilePhoto(public: Boolean) {
+        pyCall(
+            if (public) "Delete public photo"
+            else "Delete profile photo",
+            "delete_profile_photo", public,
+        ) { result ->
+            _ownProfile.value = result.toOwnProfile()
+            _notice.value = "Photo deleted"
+        }
+    }
+
+    // ── Scheduled / reminders / polls / translate / voice ───────
+
+    fun scheduleText(text: String, epochSec: Long,
+                     replyToId: Long = 0L) {
+        val chatId = _openChatId.value ?: return
+        if (text.isBlank()) return
+        pyCall(
+            "Schedule", "schedule_message",
+            chatId, text.trim(), epochSec, replyToId,
+        ) {
+            _notice.value = "Scheduled"
+            loadScheduled()
+        }
+    }
+
+    /** Reminder = scheduled message to Saved Messages. */
+    fun setReminder(text: String, epochSec: Long) {
+        if (text.isBlank()) return
+        pyCall(
+            "Reminder", "reminder", text.trim(), epochSec,
+        ) { _notice.value = "Reminder set" }
+    }
+
+    fun loadScheduled() {
+        val chatId = _openChatId.value ?: return
+        _scheduledLoading.value = true
+        pyCall(
+            "Scheduled", "scheduled_list", chatId,
+            onFail = { _scheduledLoading.value = false },
+        ) { result ->
+            if (chatId == _openChatId.value) {
+                _scheduled.value =
+                    result.optJSONArray("messages")?.let { arr ->
+                        List(arr.length()) {
+                            arr.getJSONObject(it).toMessage()
+                        }
+                    } ?: emptyList()
+            }
+            _scheduledLoading.value = false
+        }
+    }
+
+    fun deleteScheduled(ids: List<Long>) {
+        val chatId = _openChatId.value ?: return
+        val previous = _scheduled.value
+        _scheduled.value =
+            _scheduled.value.filterNot { it.id in ids }
+        pyCall(
+            "Delete scheduled", "scheduled_delete",
+            chatId, ids.joinToString(","),
+            onFail = { _scheduled.value = previous },
+        ) { _notice.value = "Scheduled message deleted" }
+    }
+
+    fun sendScheduledNow(ids: List<Long>) {
+        val chatId = _openChatId.value ?: return
+        val previous = _scheduled.value
+        _scheduled.value =
+            _scheduled.value.filterNot { it.id in ids }
+        pyCall(
+            "Send now", "scheduled_send_now",
+            chatId, ids.joinToString(","),
+            onFail = { _scheduled.value = previous },
+        ) {
+            _notice.value = "Sent"
+            fetchHistory(chatId, offsetId = 0L, older = false)
+        }
+    }
+
+    fun createPoll(question: String, options: List<String>,
+                   multiple: Boolean, anonymous: Boolean,
+                   quiz: Boolean, correctIndex: Int) {
+        val chatId = _openChatId.value ?: return
+        pyCall(
+            "Poll", "create_poll",
+            chatId, question.trim(),
+            options.map { it.trim() }.filter { it.isNotEmpty() }
+                .joinToString("\n"),
+            multiple, anonymous, quiz, correctIndex,
+        ) { result ->
+            result.optJSONObject("message")?.let {
+                mergeMessages(listOf(it.toMessage()))
+                saveMessagesCache(chatId)
+            }
+        }
+    }
+
+    /** Vote (empty [optionB64s] retracts). Optimistic local
+     *  chosen/count update; the server message replaces it. */
+    fun votePoll(message: TgMessage, optionB64s: List<String>) {
+        val chatId = _openChatId.value ?: return
+        val poll = message.poll ?: return
+        if (poll.closed) return
+        val previous = _messages.value
+        val optimistic = poll.copy(
+            answers = poll.answers.map { a ->
+                val nowChosen = a.optionB64 in optionB64s
+                a.copy(
+                    chosen = nowChosen,
+                    voters = (a.voters +
+                        (if (nowChosen && !a.chosen) 1 else 0) -
+                        (if (!nowChosen && a.chosen) 1 else 0))
+                        .coerceAtLeast(0),
+                )
+            },
+            voted = optionB64s.isNotEmpty(),
+        )
+        val total = optimistic.answers.sumOf { it.voters }
+        val withPct = optimistic.copy(
+            totalVoters = total,
+            answers = optimistic.answers.map { a ->
+                a.copy(
+                    percent = if (total > 0) {
+                        (a.voters * 100 + total / 2) / total
+                    } else 0,
+                )
+            },
+        )
+        _messages.value = _messages.value.map {
+            if (it.id == message.id) it.copy(poll = withPct)
+            else it
+        }
+        pyCall(
+            "Vote", "vote_poll",
+            chatId, message.id, optionB64s.joinToString(","),
+            onFail = { _messages.value = previous },
+        ) { result ->
+            result.optJSONObject("message")?.let {
+                mergeMessages(listOf(it.toMessage()))
+                saveMessagesCache(chatId)
+            }
+        }
+    }
+
+    fun refreshPoll(messageId: Long) {
+        val chatId = _openChatId.value ?: return
+        pyCall("Poll results", "poll_results", chatId, messageId) {
+            result ->
+            result.optJSONObject("message")?.let {
+                mergeMessages(listOf(it.toMessage()))
+                saveMessagesCache(chatId)
+            } ?: result.optJSONObject("poll")?.let { p ->
+                _messages.value = _messages.value.map {
+                    if (it.id == messageId) {
+                        it.copy(poll = p.toPoll())
+                    } else it
+                }
+            }
+        }
+    }
+
+    fun translateMessage(messageId: Long, toLang: String) {
+        val chatId = _openChatId.value ?: return
+        pyCall(
+            "Translate", "translate_message",
+            chatId, messageId, toLang,
+        ) { result ->
+            val text = result.optString("text")
+            if (text.isNotBlank()) {
+                _translations.value =
+                    _translations.value + (messageId to text)
+            }
+        }
+    }
+
+    fun clearTranslation(messageId: Long) {
+        _translations.value = _translations.value - messageId
+    }
+
+    fun sendVoiceFile(path: String, durationSec: Int) {
+        val chatId = _openChatId.value ?: return
+        _uploading.value = true
+        pyCall(
+            "Voice message", "send_voice",
+            chatId, path, durationSec,
+            onFail = { _uploading.value = false },
+        ) { result ->
+            _uploading.value = false
+            result.optJSONObject("message")?.let {
+                mergeMessages(listOf(it.toMessage()))
+                saveMessagesCache(chatId)
+            }
+        }
+    }
+
+    /** Send a picked video as a round video note. Recording
+     *  one in-app needs the CAMERA permission, which the
+     *  manifest does not declare (outside this batch), so
+     *  this is pick-and-send; regular video goes through
+     *  [uploadFile]. */
+    fun sendVideoNote(uri: Uri) {
+        val chatId = _openChatId.value ?: return
+        _uploading.value = true
+        scope.launch {
+            val file = runCatching {
+                copyUriToCache(uri, "videonote")
+            }.getOrElse {
+                _uploading.value = false
+                _notice.value = "Video note failed: ${it.message}"
+                return@launch
+            }
+            pyCall(
+                "Video note", "send_video_note",
+                chatId, file.absolutePath,
+                onFail = { _uploading.value = false },
+            ) { result ->
+                _uploading.value = false
+                result.optJSONObject("message")?.let {
+                    mergeMessages(listOf(it.toMessage()))
+                    saveMessagesCache(chatId)
+                }
+            }
+        }
+    }
+
+    // ── Privacy / sessions / blocked ─────────────────────────────
+
+    fun loadPrivacy() {
+        pyCall("Privacy", "privacy_get") { result ->
+            val obj = result.optJSONObject("privacy")
+            if (obj != null) {
+                _privacy.value = listOf(
+                    "last_seen", "photo", "calls", "forwards",
+                ).associateWith { obj.optString(it, "unknown") }
+            }
+        }
+    }
+
+    fun setPrivacy(key: String, value: String) {
+        val previous = _privacy.value
+        _privacy.value = _privacy.value + (key to value)
+        pyCall(
+            "Privacy", "privacy_set", key, value,
+            onFail = { _privacy.value = previous },
+        ) { _notice.value = "Privacy updated" }
+    }
+
+    fun loadSessions() {
+        pyCall("Sessions", "sessions_list") { result ->
+            _sessions.value =
+                result.optJSONArray("sessions")?.let { arr ->
+                    List(arr.length()) { i ->
+                        val s = arr.getJSONObject(i)
+                        TgSessionInfo(
+                            hash = s.optString("hash"),
+                            device = s.optString("device"),
+                            platform = s.optString("platform"),
+                            system = s.optString("system"),
+                            appName = s.optString("app_name"),
+                            appVersion =
+                                s.optString("app_version"),
+                            created = s.optLong("created"),
+                            active = s.optLong("active"),
+                            ip = s.optString("ip"),
+                            country = s.optString("country"),
+                            region = s.optString("region"),
+                            current = s.optBoolean("current"),
+                            official = s.optBoolean("official"),
+                        )
+                    }
+                } ?: emptyList()
+        }
+    }
+
+    fun terminateSession(session: TgSessionInfo) {
+        if (session.current) return
+        val previous = _sessions.value
+        _sessions.value =
+            _sessions.value.filterNot { it.hash == session.hash }
+        pyCall(
+            "Terminate session", "session_terminate",
+            session.hash,
+            onFail = { _sessions.value = previous },
+        ) { _notice.value = "Session terminated" }
+    }
+
+    fun terminateOtherSessions() {
+        val previous = _sessions.value
+        _sessions.value = _sessions.value.filter { it.current }
+        pyCall(
+            "Terminate sessions", "sessions_terminate_others",
+            onFail = { _sessions.value = previous },
+        ) { result ->
+            _notice.value = "Terminated " +
+                result.optInt("terminated") + " other session(s)"
+            loadSessions()
+        }
+    }
+
+    fun loadBlocked() {
+        pyCall("Blocked users", "blocked_list") { result ->
+            _blocked.value =
+                result.optJSONArray("blocked")?.let { arr ->
+                    List(arr.length()) { i ->
+                        val b = arr.getJSONObject(i)
+                        TgBlockedUser(
+                            id = b.optLong("id"),
+                            name = b.optString("name"),
+                            username = b.optString("username"),
+                            kind = b.optString("kind", "user"),
+                            date = b.optLong("date"),
+                        )
+                    }
+                } ?: emptyList()
+        }
+    }
+
+    fun setBlocked(chatId: Long, blocked: Boolean,
+                   title: String = "", username: String = "") {
+        val previousBlocked = _blocked.value
+        val previousProfile = _profile.value
+        if (blocked) {
+            if (_blocked.value.none { it.id == chatId }) {
+                _blocked.value = _blocked.value + TgBlockedUser(
+                    id = chatId, name = title, username = username,
+                )
+            }
+        } else {
+            _blocked.value =
+                _blocked.value.filterNot { it.id == chatId }
+        }
+        if (_profile.value?.id == chatId) {
+            _profile.value = _profile.value?.copy(blocked = blocked)
+        }
+        pyCall(
+            if (blocked) "Block" else "Unblock",
+            "block_user", chatId, blocked,
+            onFail = {
+                _blocked.value = previousBlocked
+                _profile.value = previousProfile
+            },
+        ) {
+            _notice.value = if (blocked) "Blocked" else "Unblocked"
+        }
+    }
+
     // ── Python events ────────────────────────────────────────────
     // {type:new|edit|delete, chat_id, message|ids}. Updates local
     // state + cache only: no dialogs refetch per event (that was
@@ -2948,6 +3871,32 @@ object TelegramManager {
             val obj = JSONObject(json)
             val chatId = obj.optLong("chat_id")
             when (obj.optString("type")) {
+                "read_inbox", "read_outbox" -> {
+                    // Peer read mine (outbox -> ticks) or I /
+                    // another device read incoming (inbox ->
+                    // badge). Previously these updates were
+                    // fetched by the poll and discarded.
+                    val maxId = obj.optLong("max_id")
+                    val inbox =
+                        obj.optString("type") == "read_inbox"
+                    if (_chats.value.any { it.id == chatId }) {
+                        updateChat(chatId) {
+                            tgMergeReadState(
+                                it,
+                                readInboxMaxId =
+                                    if (inbox) maxId else 0,
+                                readOutboxMaxId =
+                                    if (inbox) 0 else maxId,
+                                stillUnread = if (inbox) {
+                                    obj.optInt("still_unread", -1)
+                                } else -1,
+                                isOpen =
+                                    chatId == _openChatId.value,
+                                ghostMode = _ghostMode.value,
+                            )
+                        }
+                    }
+                }
                 "delete" -> {
                     val ids = obj.optJSONArray("ids")?.let { arr ->
                         List(arr.length()) { arr.optLong(it) }
@@ -3011,11 +3960,27 @@ object TelegramManager {
                             } else emptyList(),
                             lastDate = message.date,
                             lastOutgoing = message.outgoing,
-                            mentionUnread = if (mentionsMe &&
-                                (!isOpen || _ghostMode.value)
+                            mentionUnread = when {
+                                message.outgoing -> 0
+                                mentionsMe &&
+                                    (!isOpen ||
+                                        _ghostMode.value) ->
+                                    existing.mentionUnread + 1
+                                isOpen && !_ghostMode.value -> 0
+                                else -> existing.mentionUnread
+                            },
+                            topMessageId = maxOf(
+                                existing.topMessageId, message.id,
+                            ),
+                            readInboxMaxId = if (
+                                message.outgoing ||
+                                (isOpen && !_ghostMode.value)
                             ) {
-                                existing.mentionUnread + 1
-                            } else existing.mentionUnread,
+                                maxOf(
+                                    existing.readInboxMaxId,
+                                    message.id,
+                                )
+                            } else existing.readInboxMaxId,
                             // A message sent from anywhere
                             // consumes the draft; any message
                             // ends a typing indicator.
@@ -3027,11 +3992,12 @@ object TelegramManager {
                             // and being read (ghost off). In
                             // ghost mode even the open chat's
                             // unread keeps counting.
-                            unread = if (!message.outgoing &&
-                                (!isOpen || _ghostMode.value)
-                            ) {
-                                existing.unread + 1
-                            } else existing.unread,
+                            unread = tgUnreadAfterMessage(
+                                existing.unread,
+                                message.outgoing,
+                                isOpen,
+                                _ghostMode.value,
+                            ),
                         )
                         _chats.value = listOf(updated) +
                             _chats.value.filterNot {

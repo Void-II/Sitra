@@ -70,6 +70,7 @@ only for an explicit user "mark as read" tap (ghost bypass).
 """
 
 import asyncio
+import datetime
 import base64
 import inspect
 import json
@@ -962,6 +963,83 @@ def _buttons_obj(message):
     return buttons, reply_keyboard
 
 
+def _text_with_entities_text(value):
+    if isinstance(value, str):
+        return value
+    return getattr(value, "text", "") or ""
+
+
+def _poll_obj(message):
+    """MessageMediaPoll -> contract poll obj (or None). Answer
+    option bytes ride base64: SendVoteRequest wants the exact
+    bytes back, and they are not printable in general."""
+    media = getattr(message, "media", None)
+    if _cls(media) != "MessageMediaPoll":
+        return None
+    poll = getattr(media, "poll", None)
+    results = getattr(media, "results", None)
+    return _poll_obj_from(poll, results)
+
+
+def _poll_obj_from(poll, results):
+    if poll is None:
+        return None
+    by_option = {}
+    for r in getattr(results, "results", None) or []:
+        by_option[bytes(getattr(r, "option", b"") or b"")] = r
+    total = int(getattr(results, "total_voters", 0) or 0)
+    answers = []
+    for ans in getattr(poll, "answers", None) or []:
+        option = bytes(getattr(ans, "option", b"") or b"")
+        r = by_option.get(option)
+        voters = int(getattr(r, "voters", 0) or 0) if r else 0
+        answers.append({
+            "text": _text_with_entities_text(
+                getattr(ans, "text", "")),
+            "option_b64": base64.b64encode(option).decode("ascii"),
+            "voters": voters,
+            "percent": int(round(voters * 100.0 / total))
+                if total > 0 else 0,
+            "chosen": bool(getattr(r, "chosen", False)) if r
+                else False,
+            "correct": bool(getattr(r, "correct", False)) if r
+                else False,
+        })
+    if not total:
+        total = sum(a["voters"] for a in answers)
+        for a in answers:
+            a["percent"] = int(round(a["voters"] * 100.0 / total)) \
+                if total > 0 else 0
+    return {
+        "question": _text_with_entities_text(
+            getattr(poll, "question", "")),
+        "answers": answers,
+        "total_voters": total,
+        "closed": bool(getattr(poll, "closed", False)),
+        "multiple_choice": bool(
+            getattr(poll, "multiple_choice", False)),
+        "quiz": bool(getattr(poll, "quiz", False)),
+        "public_voters": bool(
+            getattr(poll, "public_voters", False)),
+        "voted": any(a["chosen"] for a in answers),
+    }
+
+
+def _contact_obj(entity, mutual=False):
+    return {
+        "id": _marked_entity_id(entity),
+        "first_name": getattr(entity, "first_name", None) or "",
+        "last_name": getattr(entity, "last_name", None) or "",
+        "name": _display_name(entity),
+        "username": getattr(entity, "username", None) or "",
+        "phone": getattr(entity, "phone", None) or "",
+        "online": _entity_online(entity),
+        "mutual": bool(mutual),
+        "verified": bool(getattr(entity, "verified", False)),
+        "kind": _entity_kind(entity),
+    }
+
+
 def _message_obj(message):
     raw_text = _raw_text(message)
     text = raw_text
@@ -1016,6 +1094,7 @@ def _message_obj(message):
         if raw_text else [],
         "media": _media_obj(message),
         "reactions": _reactions_obj(message),
+        "poll": _poll_obj(message),
         "buttons": buttons,
         "reply_keyboard": reply_keyboard,
     }
@@ -1101,6 +1180,19 @@ def _dialog_obj(dialog):
         "mention_unread": int(
             _dialog_field(dialog, "unread_mentions_count", 0)
             or 0),
+        # Read marks: inbox = peer messages I have read up to,
+        # outbox = my messages the peer has read up to. The
+        # outgoing tick is top_message_id <= read_outbox_max_id;
+        # unread_count alone says nothing about outgoing state
+        # (that mix-up tinted the old list tick).
+        "read_inbox_max_id": int(
+            _dialog_field(dialog, "read_inbox_max_id", 0) or 0),
+        "read_outbox_max_id": int(
+            _dialog_field(dialog, "read_outbox_max_id", 0) or 0),
+        "top_message_id": int(
+            _dialog_field(dialog, "top_message", 0) or 0)
+            or (int(getattr(last, "id", 0) or 0)
+                if last is not None else 0),
         "draft": _dialog_draft(dialog),
         # Typing is a live update, not dialog state; Kotlin
         # owns it locally. Always "" from here.
@@ -1128,6 +1220,9 @@ def _entity_dialog_obj(entity):
         "last_outgoing": False,
         "last_entities": [],
         "mention_unread": 0,
+        "read_inbox_max_id": 0,
+        "read_outbox_max_id": 0,
+        "top_message_id": 0,
         "draft": "",
         "typing": "",
         "is_saved": bool(getattr(entity, "is_self", False)),
@@ -1487,6 +1582,23 @@ class _Client:
             self._on_message_edited, tl["events"].MessageEdited)
         self.client.add_event_handler(
             self._on_message_deleted, tl["events"].MessageDeleted)
+        # Read marks arrive as raw updates (no Telethon event
+        # class): peer read my messages (outbox), I/other device
+        # read incoming (inbox). Without this handler a poll tick
+        # fetched them and threw them away, so ticks/badges only
+        # moved on a full dialogs refetch.
+        read_types = [
+            getattr(tl["types"], name) for name in (
+                "UpdateReadHistoryInbox",
+                "UpdateReadHistoryOutbox",
+                "UpdateReadChannelInbox",
+                "UpdateReadChannelOutbox",
+            ) if hasattr(tl["types"], name)
+        ]
+        if read_types:
+            self.client.add_event_handler(
+                self._on_read_update,
+                tl["events"].Raw(types=read_types))
         await self.client.connect()
         authorized = await self.client.is_user_authorized()
         result = {
@@ -1794,9 +1906,15 @@ class _Client:
         if self.ghost_mode and not force:
             return {"ok": True, "ghost": True,
                     "session": self._session()}
+        # clear_mentions/clear_reactions: without them the
+        # mention badge was cleared only locally and resurrected
+        # on the next dialogs fetch.
         await self.client.send_read_acknowledge(
-            int(chat_id), max_id=int(max_id or 0) or None)
+            int(chat_id), max_id=int(max_id or 0) or None,
+            clear_mentions=True, clear_reactions=True)
         return {"ok": True, "ghost": False,
+                "chat_id": int(chat_id),
+                "read_inbox_max_id": int(max_id or 0),
                 "session": self._session()}
 
     # -- dialogs / history ---------------------------------------------
@@ -2065,11 +2183,41 @@ class _Client:
         fetched = [m for m in fetched if m is not None]
         has_more = len(fetched) > limit
         messages = list(reversed(fetched[:limit]))  # ascending
-        return {
+        result = {
             "messages": await self._serialize(messages),
             "has_more": has_more,
             "session": self._session(),
         }
+        # Fresh read marks for the open chat (first page only;
+        # older pages must not rewind them). Best-effort: the
+        # dialogs payload + raw read updates also carry these.
+        if not int(offset_id or 0):
+            try:
+                result.update(await self._peer_read_state(chat_id))
+            except Exception as e:
+                self._log("peer read state failed: {}".format(e))
+        result["session"] = self._session()
+        return result
+
+    async def _peer_read_state(self, chat_id):
+        functions = _tl["functions"]
+        types = _tl["types"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        result = await self.client(
+            functions.messages.GetPeerDialogsRequest(
+                peers=[types.InputDialogPeer(peer=peer)]))
+        for dialog in getattr(result, "dialogs", None) or []:
+            return {
+                "read_inbox_max_id": int(getattr(
+                    dialog, "read_inbox_max_id", 0) or 0),
+                "read_outbox_max_id": int(getattr(
+                    dialog, "read_outbox_max_id", 0) or 0),
+                "unread": int(getattr(
+                    dialog, "unread_count", 0) or 0),
+                "mention_unread": int(getattr(
+                    dialog, "unread_mentions_count", 0) or 0),
+            }
+        return {}
 
     # -- sending ---------------------------------------------------------
     def _fallback_sent_obj(self, plain, entity_dicts, reply_to_id,
@@ -2089,6 +2237,7 @@ class _Client:
             "entities": _contract_entities(entity_dicts),
             "media": None,
             "reactions": [],
+            "poll": None,
             "buttons": [],
             "reply_keyboard": [],
         }
@@ -2624,6 +2773,11 @@ class _Client:
             "music": "",
             "music_items": [],
             "profile_videos": 0,
+            "blocked": False,
+            "is_self": bool(getattr(entity, "is_self", False)),
+            "first_name": getattr(entity, "first_name", None) or "",
+            "last_name": getattr(entity, "last_name", None) or "",
+            "has_public_photo": False,
             "session": self._session(),
         }
         status = getattr(entity, "status", None)
@@ -2677,6 +2831,12 @@ class _Client:
                 result["bot_commands"] = _bot_commands(bot_info)
                 if getattr(fu, "profile_photo", None) is not None:
                     result["has_avatar"] = True
+                result["blocked"] = bool(
+                    getattr(fu, "blocked", False))
+                # fallback_photo is the PUBLIC photo: shown to
+                # people who may not see the main profile photo.
+                result["has_public_photo"] = getattr(
+                    fu, "fallback_photo", None) is not None
             elif _cls(entity) == "Channel":
                 full = await self.client(
                     functions.channels.GetFullChannelRequest(entity))
@@ -2764,6 +2924,523 @@ class _Client:
             "session": self._session(),
         }
 
+    # -- contacts ----------------------------------------------------------
+    async def _contacts_list(self):
+        functions = _tl["functions"]
+        result = await self.client(
+            functions.contacts.GetContactsRequest(hash=0))
+        users = {int(getattr(u, "id", 0) or 0): u
+                 for u in getattr(result, "users", None) or []}
+        contacts = []
+        for contact in getattr(result, "contacts", None) or []:
+            user = users.get(int(
+                getattr(contact, "user_id", 0) or 0))
+            if user is not None:
+                contacts.append(_contact_obj(
+                    user, getattr(contact, "mutual", False)))
+        if not contacts:  # shape drift: fall back to users
+            contacts = [_contact_obj(u) for u in users.values()
+                        if not getattr(u, "is_self", False)]
+        contacts.sort(key=lambda c: c["name"].lower())
+        return {"contacts": contacts, "session": self._session()}
+
+    async def _contacts_search(self, query):
+        """Server search (contacts.Search): my contacts first,
+        then global results. Local filtering happens in Kotlin
+        too, so a slow/failed search still narrows the list."""
+        functions = _tl["functions"]
+        query = (query or "").strip()
+        if not query:
+            return await self._contacts_list()
+        result = await self.client(functions.contacts.SearchRequest(
+            q=query, limit=50))
+        users = {int(getattr(u, "id", 0) or 0): u
+                 for u in getattr(result, "users", None) or []}
+        seen = set()
+        contacts = []
+        for peer in list(getattr(result, "my_results", None) or []) \
+                + list(getattr(result, "results", None) or []):
+            uid = _marked_peer_id(peer)
+            user = users.get(uid)
+            if user is not None and uid not in seen:
+                seen.add(uid)
+                contacts.append(_contact_obj(user))
+        return {"contacts": contacts, "session": self._session()}
+
+    async def _contact_add(self, phone, first_name, last_name):
+        """Add by phone: import first (resolves the number to a
+        user; empty import = not on Telegram or phone privacy),
+        then AddContact to set the name I want."""
+        functions = _tl["functions"]
+        types = _tl["types"]
+        phone = (phone or "").strip()
+        if not phone:
+            raise ValueError("Enter a phone number")
+        result = await self.client(
+            functions.contacts.ImportContactsRequest(contacts=[
+                types.InputPhoneContact(
+                    client_id=random.getrandbits(62),
+                    phone=phone,
+                    first_name=first_name or "",
+                    last_name=last_name or "")]))
+        users = [u for u in getattr(result, "users", None) or []
+                 if not getattr(u, "is_self", False)]
+        if not users:
+            raise ValueError(
+                "No Telegram account found for that number "
+                "(or its phone-number privacy hides it)")
+        user = users[0]
+        await self.client(functions.contacts.AddContactRequest(
+            id=_tl["utils"].get_input_user(user),
+            first_name=first_name or "",
+            last_name=last_name or "",
+            phone=phone,
+            add_phone_privacy_exception=True))
+        return {"contact": _contact_obj(user),
+                "session": self._session()}
+
+    async def _contact_edit(self, user_id, first_name, last_name,
+                            phone):
+        functions = _tl["functions"]
+        entity = await self.client.get_entity(int(user_id))
+        await self.client(functions.contacts.AddContactRequest(
+            id=_tl["utils"].get_input_user(entity),
+            first_name=first_name or "",
+            last_name=last_name or "",
+            phone=phone or getattr(entity, "phone", None) or "",
+            add_phone_privacy_exception=True))
+        obj = _contact_obj(entity)
+        obj["first_name"] = first_name or ""
+        obj["last_name"] = last_name or ""
+        obj["name"] = ((first_name or "") + " "
+                       + (last_name or "")).strip() or obj["name"]
+        if phone:
+            obj["phone"] = phone
+        return {"contact": obj, "session": self._session()}
+
+    async def _contact_delete(self, user_id):
+        functions = _tl["functions"]
+        entity = await self.client.get_entity(int(user_id))
+        await self.client(functions.contacts.DeleteContactsRequest(
+            id=[_tl["utils"].get_input_user(entity)]))
+        return {"ok": True, "session": self._session()}
+
+    # -- own profile ---------------------------------------------------------
+    async def _own_profile(self):
+        functions = _tl["functions"]
+        me = await self.client.get_me()
+        result = {
+            "id": int(getattr(me, "id", 0) or 0),
+            "first_name": getattr(me, "first_name", None) or "",
+            "last_name": getattr(me, "last_name", None) or "",
+            "name": _display_name(me),
+            "username": getattr(me, "username", None) or "",
+            "phone": getattr(me, "phone", None) or "",
+            "bio": "",
+            "has_photo": getattr(me, "photo", None) is not None,
+            "has_public_photo": False,
+            "session": self._session(),
+        }
+        try:
+            full = await self.client(
+                functions.users.GetFullUserRequest(me))
+            fu = full.full_user
+            result["bio"] = getattr(fu, "about", None) or ""
+            result["has_photo"] = result["has_photo"] or getattr(
+                fu, "profile_photo", None) is not None
+            result["has_public_photo"] = getattr(
+                fu, "fallback_photo", None) is not None
+        except Exception:
+            pass
+        result["session"] = self._session()
+        return result
+
+    async def _update_own_profile(self, first_name, last_name,
+                                  bio, username):
+        functions = _tl["functions"]
+        me = await self.client.get_me()
+        await self.client(functions.account.UpdateProfileRequest(
+            first_name=first_name or "",
+            last_name=last_name or "",
+            about=bio or ""))
+        username = (username or "").strip().lstrip("@")
+        current = getattr(me, "username", None) or ""
+        if username != current:
+            if username:
+                available = await self.client(
+                    functions.account.CheckUsernameRequest(
+                        username=username))
+                if not available:
+                    raise ValueError(
+                        "Username @{} is taken or invalid".format(
+                            username))
+            await self.client(
+                functions.account.UpdateUsernameRequest(
+                    username=username))
+        return await self._own_profile()
+
+    async def _set_profile_photo(self, path, public):
+        """public=True sets the fallback (public) photo via
+        photos.UploadProfilePhoto(fallback=True): the photo
+        people see when the main one is hidden from them.
+        Telethon 1.46 / layer 233, verified by inspect."""
+        functions = _tl["functions"]
+        uploaded = await self.client.upload_file(path)
+        await self.client(functions.photos.UploadProfilePhotoRequest(
+            fallback=True if public else None, file=uploaded))
+        return await self._own_profile()
+
+    async def _delete_profile_photo(self, public):
+        functions = _tl["functions"]
+        types = _tl["types"]
+        me = await self.client.get_me()
+        photo = None
+        if public:
+            full = await self.client(
+                functions.users.GetFullUserRequest(me))
+            photo = getattr(full.full_user, "fallback_photo", None)
+            if photo is None:
+                raise ValueError("No public profile photo set")
+        else:
+            result = await self.client(
+                functions.photos.GetUserPhotosRequest(
+                    user_id=_tl["utils"].get_input_user(me),
+                    offset=0, max_id=0, limit=1))
+            photos = getattr(result, "photos", None) or []
+            if not photos:
+                raise ValueError("No profile photo set")
+            photo = photos[0]
+        await self.client(functions.photos.DeletePhotosRequest(
+            id=[types.InputPhoto(
+                id=int(photo.id),
+                access_hash=int(photo.access_hash),
+                file_reference=bytes(photo.file_reference))]))
+        return await self._own_profile()
+
+    # -- scheduled messages / reminders --------------------------------------
+    async def _schedule_message(self, chat_id, text, epoch,
+                                reply_to_id=0):
+        plain, entity_dicts = parse_markdown(text or "")
+        when = datetime.datetime.fromtimestamp(
+            int(epoch), tz=datetime.timezone.utc)
+        if when <= datetime.datetime.now(datetime.timezone.utc):
+            raise ValueError("Scheduled time must be in the future")
+        message = await self.client.send_message(
+            int(chat_id), plain,
+            reply_to=int(reply_to_id or 0) or None,
+            formatting_entities=_entity_dicts_to_tl(entity_dicts),
+            parse_mode=None, schedule=when)
+        return {"message": await self._serialize_sent(
+                    message, plain, entity_dicts),
+                "scheduled": True, "session": self._session()}
+
+    async def _reminder(self, text, epoch):
+        """A reminder is a scheduled message to Saved Messages:
+        Telegram delivers it (with its notification) at the
+        chosen time, no local alarm needed."""
+        me = await self.client.get_me()
+        return await self._schedule_message(
+            int(me.id), text, epoch)
+
+    async def _scheduled_list(self, chat_id):
+        functions = _tl["functions"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        result = await self.client(
+            functions.messages.GetScheduledHistoryRequest(
+                peer=peer, hash=0))
+        messages = [m for m in getattr(result, "messages", None)
+                    or [] if m is not None]
+        messages.sort(key=lambda m: _epoch(
+            getattr(m, "date", None)))
+        return {"messages": await self._serialize(messages),
+                "session": self._session()}
+
+    async def _scheduled_delete(self, chat_id, ids_csv):
+        functions = _tl["functions"]
+        ids = _parse_ids(ids_csv)
+        if ids:
+            peer = await self.client.get_input_entity(int(chat_id))
+            await self.client(
+                functions.messages.DeleteScheduledMessagesRequest(
+                    peer=peer, id=ids))
+        return {"ok": True, "session": self._session()}
+
+    async def _scheduled_send_now(self, chat_id, ids_csv):
+        functions = _tl["functions"]
+        ids = _parse_ids(ids_csv)
+        if ids:
+            peer = await self.client.get_input_entity(int(chat_id))
+            await self.client(
+                functions.messages.SendScheduledMessagesRequest(
+                    peer=peer, id=ids))
+        return {"ok": True, "session": self._session()}
+
+    # -- polls ---------------------------------------------------------------
+    async def _create_poll(self, chat_id, question, options_text,
+                           multiple, anonymous, quiz,
+                           correct_index):
+        functions = _tl["functions"]
+        types = _tl["types"]
+        options = [o.strip() for o in
+                   str(options_text or "").split("\n") if o.strip()]
+        if not (question or "").strip():
+            raise ValueError("Poll question is empty")
+        if len(options) < 2:
+            raise ValueError("A poll needs at least 2 options")
+        if len(options) > 10:
+            raise ValueError("A poll allows at most 10 options")
+        poll = types.Poll(
+            id=0,
+            question=types.TextWithEntities(
+                text=question.strip(), entities=[]),
+            answers=[types.PollAnswer(
+                text=types.TextWithEntities(text=o, entities=[]),
+                option=bytes([i]))
+                for i, o in enumerate(options)],
+            hash=0,
+            public_voters=not anonymous,
+            multiple_choice=bool(multiple) and not quiz,
+            quiz=bool(quiz))
+        media = types.InputMediaPoll(
+            poll=poll,
+            correct_answers=[int(correct_index)]
+                if quiz and 0 <= int(correct_index) < len(options)
+                else None)
+        peer = await self.client.get_input_entity(int(chat_id))
+        request = functions.messages.SendMediaRequest(
+            peer=peer, media=media, message="",
+            random_id=random.getrandbits(63))
+        result = await self.client(request)
+        message = None
+        try:
+            message = self.client._get_response_message(
+                request, result, peer)
+        except Exception:
+            message = None
+        if message is None:
+            for update in getattr(result, "updates", None) or []:
+                if getattr(update, "message", None) is not None:
+                    message = update.message
+                    break
+        if message is None:
+            return {"ok": True, "session": self._session()}
+        return {"message": await self._serialize_one(message),
+                "session": self._session()}
+
+    async def _vote_poll(self, chat_id, msg_id, options_b64_csv):
+        functions = _tl["functions"]
+        options = [base64.b64decode(p) for p in
+                   str(options_b64_csv or "").split(",") if p.strip()]
+        peer = await self.client.get_input_entity(int(chat_id))
+        await self.client(functions.messages.SendVoteRequest(
+            peer=peer, msg_id=int(msg_id), options=options))
+        return await self._poll_message(chat_id, msg_id)
+
+    async def _poll_results(self, chat_id, msg_id):
+        functions = _tl["functions"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        try:
+            result = await self.client(
+                functions.messages.GetPollResultsRequest(
+                    peer=peer, msg_id=int(msg_id), poll_hash=0))
+            for update in getattr(result, "updates", None) or []:
+                if _cls(update) == "UpdateMessagePoll":
+                    poll = _poll_obj_from(
+                        getattr(update, "poll", None),
+                        getattr(update, "results", None))
+                    if poll is not None:
+                        return {"poll": poll,
+                                "session": self._session()}
+        except Exception as e:
+            self._log("poll results failed: {}".format(e))
+        return await self._poll_message(chat_id, msg_id)
+
+    async def _poll_message(self, chat_id, msg_id):
+        message = await self.client.get_messages(
+            int(chat_id), ids=int(msg_id))
+        if message is None:
+            raise ValueError("Poll message not found")
+        obj = await self._serialize_one(message)
+        return {"message": obj, "poll": obj.get("poll"),
+                "session": self._session()}
+
+    # -- translate -------------------------------------------------------------
+    async def _translate_message(self, chat_id, msg_id, to_lang):
+        """Telegram's own translate (messages.TranslateText):
+        server-side, no AI quota. May be Premium-gated for some
+        accounts/languages; the server error surfaces as-is."""
+        functions = _tl["functions"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        result = await self.client(
+            functions.messages.TranslateTextRequest(
+                peer=peer, id=[int(msg_id)],
+                to_lang=(to_lang or "en").strip() or "en"))
+        texts = getattr(result, "result", None) or []
+        text = _text_with_entities_text(texts[0]) if texts else ""
+        if not text:
+            raise ValueError("Translation returned nothing")
+        return {"text": text, "to_lang": to_lang,
+                "session": self._session()}
+
+    # -- voice / video notes ---------------------------------------------------
+    async def _send_voice(self, chat_id, path, duration):
+        types = _tl["types"]
+        message = await self.client.send_file(
+            int(chat_id), path, voice_note=True,
+            attributes=[types.DocumentAttributeAudio(
+                duration=max(1, int(duration or 0)), voice=True)],
+            parse_mode=None)
+        return {"message": await self._serialize_one(message),
+                "session": self._session()}
+
+    async def _send_video_note(self, chat_id, path):
+        # Round video note. Telethon sets round_message; the
+        # file should be square MP4 (Telegram re-encodes /
+        # may reject otherwise -- that error surfaces).
+        message = await self.client.send_file(
+            int(chat_id), path, video_note=True, parse_mode=None)
+        return {"message": await self._serialize_one(message),
+                "session": self._session()}
+
+    # -- privacy ---------------------------------------------------------------
+    _PRIVACY_KEYS = {
+        "last_seen": "InputPrivacyKeyStatusTimestamp",
+        "photo": "InputPrivacyKeyProfilePhoto",
+        "calls": "InputPrivacyKeyPhoneCall",
+        "forwards": "InputPrivacyKeyForwards",
+    }
+
+    def _privacy_value_name(self, rules):
+        names = [_cls(r) for r in rules or []]
+        if "PrivacyValueAllowAll" in names:
+            return "everyone"
+        if "PrivacyValueAllowContacts" in names:
+            return "contacts"
+        if "PrivacyValueDisallowAll" in names:
+            return "nobody"
+        return "custom"
+
+    async def _privacy_get(self):
+        functions = _tl["functions"]
+        types = _tl["types"]
+        out = {}
+        for key, cls_name in self._PRIVACY_KEYS.items():
+            try:
+                result = await self.client(
+                    functions.account.GetPrivacyRequest(
+                        key=getattr(types, cls_name)()))
+                out[key] = self._privacy_value_name(
+                    getattr(result, "rules", None))
+            except Exception as e:
+                self._log("privacy {} failed: {}".format(key, e))
+                out[key] = "unknown"
+        return {"privacy": out, "session": self._session()}
+
+    async def _privacy_set(self, key, value):
+        functions = _tl["functions"]
+        types = _tl["types"]
+        cls_name = self._PRIVACY_KEYS.get(key)
+        if cls_name is None:
+            raise ValueError("Unknown privacy key: {}".format(key))
+        rule_cls = {
+            "everyone": "InputPrivacyValueAllowAll",
+            "contacts": "InputPrivacyValueAllowContacts",
+            "nobody": "InputPrivacyValueDisallowAll",
+        }.get(value)
+        if rule_cls is None:
+            raise ValueError("Unknown privacy value: {}".format(value))
+        # Replaces the whole rule list, including per-user
+        # exceptions set in other clients (same as picking the
+        # base option there).
+        await self.client(functions.account.SetPrivacyRequest(
+            key=getattr(types, cls_name)(),
+            rules=[getattr(types, rule_cls)()]))
+        return {"privacy": {key: value},
+                "session": self._session()}
+
+    # -- sessions --------------------------------------------------------------
+    async def _sessions_list(self):
+        functions = _tl["functions"]
+        result = await self.client(
+            functions.account.GetAuthorizationsRequest())
+        sessions = []
+        for auth in getattr(result, "authorizations", None) or []:
+            sessions.append({
+                # Hash as string: it can exceed Kotlin/JSON
+                # exact-integer comfort in other layers.
+                "hash": str(int(getattr(auth, "hash", 0) or 0)),
+                "device": getattr(auth, "device_model", "") or "",
+                "platform": getattr(auth, "platform", "") or "",
+                "system": getattr(auth, "system_version", "") or "",
+                "app_name": getattr(auth, "app_name", "") or "",
+                "app_version": getattr(auth, "app_version", "") or "",
+                "created": _epoch(getattr(auth, "date_created", None)),
+                "active": _epoch(getattr(auth, "date_active", None)),
+                "ip": getattr(auth, "ip", "") or "",
+                "country": getattr(auth, "country", "") or "",
+                "region": getattr(auth, "region", "") or "",
+                "current": bool(getattr(auth, "current", False)),
+                "official": bool(getattr(auth, "official_app", False)),
+            })
+        sessions.sort(key=lambda s: (not s["current"], -s["active"]))
+        return {"sessions": sessions, "session": self._session()}
+
+    async def _session_terminate(self, hash_value):
+        functions = _tl["functions"]
+        await self.client(
+            functions.account.ResetAuthorizationRequest(
+                hash=int(hash_value)))
+        return {"ok": True, "session": self._session()}
+
+    async def _sessions_terminate_others(self):
+        functions = _tl["functions"]
+        result = await self.client(
+            functions.account.GetAuthorizationsRequest())
+        terminated = 0
+        for auth in getattr(result, "authorizations", None) or []:
+            if getattr(auth, "current", False):
+                continue
+            await self.client(
+                functions.account.ResetAuthorizationRequest(
+                    hash=int(auth.hash)))
+            terminated += 1
+        return {"ok": True, "terminated": terminated,
+                "session": self._session()}
+
+    # -- blocked users -----------------------------------------------------------
+    async def _blocked_list(self):
+        functions = _tl["functions"]
+        result = await self.client(
+            functions.contacts.GetBlockedRequest(
+                offset=0, limit=100))
+        users = {int(getattr(u, "id", 0) or 0): u
+                 for u in getattr(result, "users", None) or []}
+        chats = {_marked_entity_id(c): c
+                 for c in getattr(result, "chats", None) or []}
+        blocked = []
+        for entry in getattr(result, "blocked", None) or []:
+            peer_id = _marked_peer_id(
+                getattr(entry, "peer_id", None))
+            entity = users.get(peer_id) or chats.get(peer_id)
+            blocked.append({
+                "id": peer_id,
+                "name": _display_name(entity) if entity else "",
+                "username": getattr(entity, "username", None) or ""
+                    if entity else "",
+                "kind": _entity_kind(entity) if entity else "user",
+                "date": _epoch(getattr(entry, "date", None)),
+            })
+        return {"blocked": blocked, "session": self._session()}
+
+    async def _block_user(self, chat_id, blocked):
+        functions = _tl["functions"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        request_cls = (functions.contacts.BlockRequest if blocked
+                       else functions.contacts.UnblockRequest)
+        await self.client(request_cls(id=peer))
+        return {"ok": True, "blocked": bool(blocked),
+                "session": self._session()}
+
     # -- updates polling -----------------------------------------------------
     async def _sleep_poll(self, seconds, gen):
         # Chunked so set_polling(False) / a newer generation stops
@@ -2844,6 +3521,27 @@ class _Client:
             "type": "delete",
             "chat_id": event.chat_id or 0,
             "ids": [int(i) for i in (event.deleted_ids or [])],
+        })
+
+    async def _on_read_update(self, update):
+        name = _cls(update)
+        if name in ("UpdateReadChannelInbox",
+                    "UpdateReadChannelOutbox"):
+            chat_id = -(1000000000000 + int(
+                getattr(update, "channel_id", 0) or 0))
+        else:
+            chat_id = _marked_peer_id(getattr(update, "peer", None))
+        if not chat_id:
+            return
+        self._emit({
+            "type": "read_inbox" if name.endswith("Inbox")
+                else "read_outbox",
+            "chat_id": chat_id,
+            "max_id": int(getattr(update, "max_id", 0) or 0),
+            "still_unread": int(getattr(
+                update, "still_unread_count", -1)
+                if getattr(update, "still_unread_count", None)
+                is not None else -1),
         })
 
 
@@ -3180,3 +3878,136 @@ def callback(chat_id, msg_id, data_b64):
 
 def set_polling(active):
     return _wrap(lambda: _client.set_polling(bool(active)))
+
+def contacts_list():
+    return _wrap(lambda: _client._call(_client._contacts_list()))
+
+
+def contacts_search(query):
+    return _wrap(lambda: _client._call(
+        _client._contacts_search(query or "")))
+
+
+def contact_add(phone, first_name, last_name):
+    return _wrap(lambda: _client._call(_client._contact_add(
+        phone or "", first_name or "", last_name or "")))
+
+
+def contact_edit(user_id, first_name, last_name, phone):
+    return _wrap(lambda: _client._call(_client._contact_edit(
+        user_id, first_name or "", last_name or "", phone or "")))
+
+
+def contact_delete(user_id):
+    return _wrap(lambda: _client._call(
+        _client._contact_delete(user_id)))
+
+
+def own_profile():
+    return _wrap(lambda: _client._call(_client._own_profile()))
+
+
+def update_own_profile(first_name, last_name, bio, username):
+    return _wrap(lambda: _client._call(_client._update_own_profile(
+        first_name or "", last_name or "", bio or "",
+        username or "")))
+
+
+def set_profile_photo(path, public):
+    return _wrap(lambda: _client._call(
+        _client._set_profile_photo(path, bool(public))))
+
+
+def delete_profile_photo(public):
+    return _wrap(lambda: _client._call(
+        _client._delete_profile_photo(bool(public))))
+
+
+def schedule_message(chat_id, text, epoch, reply_to_id=0):
+    return _wrap(lambda: _client._call(_client._schedule_message(
+        chat_id, text or "", int(epoch), int(reply_to_id or 0))))
+
+
+def reminder(text, epoch):
+    return _wrap(lambda: _client._call(
+        _client._reminder(text or "", int(epoch))))
+
+
+def scheduled_list(chat_id):
+    return _wrap(lambda: _client._call(
+        _client._scheduled_list(chat_id)))
+
+
+def scheduled_delete(chat_id, ids_csv):
+    return _wrap(lambda: _client._call(
+        _client._scheduled_delete(chat_id, ids_csv or "")))
+
+
+def scheduled_send_now(chat_id, ids_csv):
+    return _wrap(lambda: _client._call(
+        _client._scheduled_send_now(chat_id, ids_csv or "")))
+
+
+def create_poll(chat_id, question, options_text, multiple,
+                anonymous, quiz, correct_index):
+    return _wrap(lambda: _client._call(_client._create_poll(
+        chat_id, question or "", options_text or "",
+        bool(multiple), bool(anonymous), bool(quiz),
+        int(correct_index))))
+
+
+def vote_poll(chat_id, msg_id, options_b64_csv):
+    return _wrap(lambda: _client._call(_client._vote_poll(
+        chat_id, msg_id, options_b64_csv or "")))
+
+
+def poll_results(chat_id, msg_id):
+    return _wrap(lambda: _client._call(
+        _client._poll_results(chat_id, msg_id)))
+
+
+def translate_message(chat_id, msg_id, to_lang):
+    return _wrap(lambda: _client._call(_client._translate_message(
+        chat_id, msg_id, to_lang or "en")))
+
+
+def send_voice(chat_id, path, duration):
+    return _wrap(lambda: _client._call(
+        _client._send_voice(chat_id, path, int(duration or 0))))
+
+
+def send_video_note(chat_id, path):
+    return _wrap(lambda: _client._call(
+        _client._send_video_note(chat_id, path)))
+
+
+def privacy_get():
+    return _wrap(lambda: _client._call(_client._privacy_get()))
+
+
+def privacy_set(key, value):
+    return _wrap(lambda: _client._call(
+        _client._privacy_set(key or "", value or "")))
+
+
+def sessions_list():
+    return _wrap(lambda: _client._call(_client._sessions_list()))
+
+
+def session_terminate(hash_value):
+    return _wrap(lambda: _client._call(
+        _client._session_terminate(str(hash_value))))
+
+
+def sessions_terminate_others():
+    return _wrap(lambda: _client._call(
+        _client._sessions_terminate_others()))
+
+
+def blocked_list():
+    return _wrap(lambda: _client._call(_client._blocked_list()))
+
+
+def block_user(chat_id, blocked):
+    return _wrap(lambda: _client._call(
+        _client._block_user(chat_id, bool(blocked))))

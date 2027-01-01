@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_vpn_description">Connect or disconnect Sitra and see relay ping</string>
+    <string name="tile_vpn_label">Sitra VPN</string>
+</resources>

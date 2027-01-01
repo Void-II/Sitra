@@ -539,7 +539,7 @@ class RelayClient(
     private fun blacklist(state: ScriptState, why: String) {
         state.blacklistedUntilMs = System.currentTimeMillis() + 10 * 60 * 1000
         LogStore.log("relay", "script ${mask(state.id)} blacklisted 10m ($why)")
-        publishScriptStats()
+        publishScriptStats(force = true)
     }
 
     private fun parseResult(json: JSONObject?): RelayResult {
@@ -579,9 +579,16 @@ class RelayClient(
         @Volatile var idleSinceMs: Long,
     )
 
-    private val poolLock = Any()
-    private val idlePool = ArrayDeque<PooledConn>() // guarded by poolLock
-    private val prewarmInFlight = AtomicBoolean(false)
+    // Pool state lives in the companion (shared by every
+    // RelayClient in the process): Telegram's bridge, the proxy
+    // core and the utility APIs each build their own client, and a
+    // per-instance pool meant Telegram's first packets always paid
+    // cold TCP+TLS for both hosts even when the core had prewarmed
+    // connections parked. A pooled connection carries no account
+    // state (fronted SNI to the pinned Google IP; real Host and
+    // auth key travel inside each request), so sharing is safe;
+    // borrow/prune still key on (host, SNI, IP) with the borrowing
+    // client's settings.
 
     /**
      * Pre-open [count] TLS connections to the pinned Google IP with
@@ -597,24 +604,38 @@ class RelayClient(
         scope.launch {
             try {
                 val ip = settings.googleIp
-                val need = synchronized(poolLock) {
-                    prunePoolLocked()
-                    count - idlePool.count { it.ip == ip }
-                }
-                repeat(need.coerceAtLeast(0)) {
-                    val sni = nextSni()
-                    runCatching {
-                        val socket = TlsUtil.connectPinned(ip, 443, sni)
-                        socket.soTimeout = RELAY_READ_TIMEOUT_MS
-                        offerIdle(
-                            PooledConn(
-                                socket, BufferedInputStream(socket.inputStream),
-                                sni, ip, SCRIPT_HOST,
-                                System.currentTimeMillis(),
-                            ),
-                        )
-                    }.onFailure {
-                        LogStore.log("relay", "prewarm $sni failed: ${it.message}")
+                // Warm the redirect host too: every envelope is
+                // POST script.google.com -> 302 -> GET
+                // script.googleusercontent.com, and pooling only
+                // the POST host left the first packet paying a
+                // second cold TLS handshake for the redirect.
+                val targets = listOf(SCRIPT_HOST to count, REDIRECT_HOST to 1)
+                for ((hostKey, want) in targets) {
+                    val need = synchronized(poolLock) {
+                        prunePoolLocked()
+                        want - idlePool.count {
+                            it.ip == ip && it.hostKey == hostKey
+                        }
+                    }
+                    repeat(need.coerceAtLeast(0)) {
+                        val sni = nextSni()
+                        runCatching {
+                            val socket = TlsUtil.connectPinned(ip, 443, sni)
+                            socket.soTimeout = RELAY_READ_TIMEOUT_MS
+                            offerIdle(
+                                PooledConn(
+                                    socket,
+                                    BufferedInputStream(socket.inputStream),
+                                    sni, ip, hostKey,
+                                    System.currentTimeMillis(),
+                                ),
+                            )
+                        }.onFailure {
+                            LogStore.log(
+                                "relay",
+                                "prewarm $hostKey $sni failed: ${it.message}",
+                            )
+                        }
                     }
                 }
             } finally {
@@ -629,7 +650,10 @@ class RelayClient(
         idlePool.size
     }
 
-    /** Close all idle pooled connections (proxy stop / settings change). */
+    /** Close all idle pooled connections (proxy stop / settings
+     *  change). Pool is process-shared, so this also drops idle
+     *  connections other clients parked; they reconnect on next
+     *  borrow. In-use connections are never touched. */
     fun closeIdlePool() {
         synchronized(poolLock) {
             idlePool.forEach { runCatching { it.socket.close() } }
@@ -641,10 +665,10 @@ class RelayClient(
     private fun prunePoolLocked() {
         val now = System.currentTimeMillis()
         val ip = settings.googleIp
+        val pinned = settings.selectedSni.trim().lowercase()
         val it = idlePool.iterator()
         while (it.hasNext()) {
             val conn = it.next()
-            val pinned = settings.selectedSni.trim().lowercase()
             if (now - conn.idleSinceMs > POOL_TTL_MS ||
                 conn.ip != ip || conn.socket.isClosed ||
                 (pinned.isNotBlank() && conn.sni != pinned)
@@ -1007,17 +1031,35 @@ class RelayClient(
             )
         }
 
-    private fun publishScriptStats() = StatsStore.setScripts(scriptStatuses())
+    // Throttled: executeOn published per envelope (every Telegram
+    // packet), allocating the status list each time. Counts are
+    // exact in ScriptState; the Script tab snapshot refreshes at
+    // most 2/s and on the next envelope after a quiet spell.
+    // Blacklist changes force an immediate publish.
+    private val lastScriptPublishAtMs = AtomicLong(0)
+
+    private fun publishScriptStats(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastScriptPublishAtMs.get() < 500) return
+        lastScriptPublishAtMs.set(now)
+        StatsStore.setScripts(scriptStatuses())
+    }
 
     private fun mask(id: String): String =
         if (id.length > 14) id.take(8) + "…" + id.takeLast(6) else id
 
     companion object {
+        // Process-shared idle pool (see pool comment above).
+        private val poolLock = Any()
+        private val idlePool = ArrayDeque<PooledConn>() // guarded by poolLock
+        private val prewarmInFlight = AtomicBoolean(false)
+
         private const val MAX_BATCH = 40
         private const val MAX_PAD_CHARS = 512
-        private const val MAX_IDLE_CONNS = 4
+        private const val MAX_IDLE_CONNS = 6
         private const val POOL_TTL_MS = 45_000L
         private const val SCRIPT_HOST = "script.google.com"
+        private const val REDIRECT_HOST = "script.googleusercontent.com"
         /** Read timeout on relay sockets only (raw pipe unaffected). */
         const val RELAY_READ_TIMEOUT_MS = 25_000
         private const val SLOW_RELAY_LOG_MS = 5_000L
