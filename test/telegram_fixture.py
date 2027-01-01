@@ -33,15 +33,17 @@ msg = cls("Message", message=text, entities=[
     entity("MessageEntityExpandableBlockquote", 0, 2),
     entity("MessageEntityMentionName", 0, 2, user_id=42),
     entity("MessageEntityBankCard", 0, 2),  # unknown: dropped
-    entity("MessageEntitySpoiler", 17, 1),
+    entity("MessageEntitySpoiler", 16, 1),
 ])
 ents = tg._entities_obj(msg, text)
+# Sorted by offset (nested/overlapping spans kept).
 assert [e["type"] for e in ents] == [
-    "bold", "text_url", "blockquote", "text_mention", "spoiler",
+    "blockquote", "text_mention", "bold", "text_url", "spoiler",
 ], ents
-assert ents[0]["offset"] == 3 and ents[0]["length"] == 4
-assert ents[1]["url"] == "https://x.test"
-assert ents[3]["user_id"] == 42
+bold=[e for e in ents if e["type"]=="bold"][0]
+assert bold["offset"] == 3 and bold["length"] == 4
+assert [e for e in ents if e["type"]=="text_url"][0]["url"] == "https://x.test"
+assert [e for e in ents if e["type"]=="text_mention"][0]["user_id"] == 42
 
 # Emoji before the span: offsets are UTF-16 units (emoji = 2).
 plain, md_ents = tg.parse_markdown("😀 **bold** _it_ ||sp||")
@@ -62,7 +64,7 @@ m = cls("Message", id=5, message=text, entities=msg.entities,
 obj = tg._message_obj(m)
 assert obj["text"] == text
 assert obj["topic_id"] == 99 and obj["reply_to_id"] == 7
-assert obj["entities"][0]["type"] == "bold"
+assert any(e["type"] == "bold" for e in obj["entities"])
 
 # --- dialog obj: pinned main-list vs archived ---
 def dialog(folder_id, pinned):
@@ -103,6 +105,75 @@ assert buttons[0][0]["data_b64"] == "AQI="
 assert buttons[0][1] == {"text": "Open", "type": "url",
                          "url": "https://x.test", "data_b64": ""}
 assert kb == []
+
+# --- long catalog: bold/mono/link/emoji, UTF-16 offsets ---
+# Emoji = 2 UTF-16 units; entities after it must not shift.
+lines = []
+catalog_ents = []
+pos = 0  # UTF-16 units
+for i in range(60):
+    head = "\U0001F525 Item {} ".format(i)
+    price = "`{}$`".format(i)
+    link = "buy"
+    line = head + price + " " + link + "\n"
+    catalog_ents.append(entity(
+        "MessageEntityBold", pos, tg._u16len(head)))
+    catalog_ents.append(entity(
+        "MessageEntityCode",
+        pos + tg._u16len(head), tg._u16len(price)))
+    catalog_ents.append(entity(
+        "MessageEntityTextUrl",
+        pos + tg._u16len(head + price + " "), 3,
+        url="https://x.test/{}".format(i)))
+    # Nested: bold over the whole line too (overlap kept).
+    catalog_ents.append(entity(
+        "MessageEntityBold", pos, tg._u16len(line) - 1))
+    lines.append(line)
+    pos += tg._u16len(line)
+catalog = "".join(lines)
+cmsg = cls("Message", id=99, message=catalog,
+           entities=catalog_ents, out=False, date=None,
+           sender_id=1, reply_to=None, reply_to_msg_id=0,
+           media=None, reply_markup=None, reactions=None,
+           fwd_from=None, views=0, post_author=None)
+cobj = tg._message_obj(cmsg)
+assert cobj["text"] == catalog and len(cobj["text"]) > 500
+assert len(cobj["entities"]) == 240, len(cobj["entities"])
+for e in cobj["entities"]:
+    assert 0 <= e["offset"] < tg._u16len(catalog)
+    assert e["offset"] + e["length"] <= tg._u16len(catalog)
+code = [e for e in cobj["entities"]
+        if e["type"] == "code"][1]
+assert tg._u16slice(catalog, code["offset"],
+                    code["length"]) == "`1$`"
+# Out-of-range entity dropped, text never emptied.
+bad = cls("Message", message="hello", entities=[
+    entity("MessageEntityBold", 999, 10),
+    entity("MessageEntityBold", 0, 999)])
+bents = tg._entities_obj(bad, "hello")
+assert len(bents) == 1 and bents[0]["length"] == 5, bents
+
+# --- pinned main dialog in archive page is NOT archived ---
+_d = dialog(folder_id=0, pinned=True)
+_d.archived = True  # archive-page marking
+pin_arch = tg._dialog_obj(_d, archived_hint=True)
+assert pin_arch["archived"] is False, pin_arch
+assert pin_arch["pinned"] is True
+# Muted forever / unmuted.
+d = dialog(folder_id=0, pinned=False)
+d.dialog.notify_settings = cls(
+    "PeerNotifySettings", mute_until=2147483647)
+assert tg._dialog_obj(d)["muted"] is True
+d.dialog.notify_settings = cls(
+    "PeerNotifySettings", mute_until=0)
+assert tg._dialog_obj(d)["muted"] is False
+
+# --- reply keyboard + switch button shapes ---
+kb_btn = cls("KeyboardButton", text="Menu")
+kb = cls("ReplyKeyboardMarkup", rows=[
+    cls("KeyboardButtonRow", buttons=[kb_btn])])
+_, reply_kb = tg._buttons_obj(cls("Message", reply_markup=kb))
+assert reply_kb == [[{"text": "Menu"}]], reply_kb
 
 print("telegram_fixture: OK")
 sys.exit(0)

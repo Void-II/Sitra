@@ -465,100 +465,106 @@ private val Geist = FontFamily(
 
 val GeistMono = FontFamily(Font(R.font.geist_mono))
 
-private val GNetTypography = Typography(
+private fun gnetTypography(persian: Boolean): Typography {
+    // Geist carries no Arabic-script glyphs. In Persian the
+    // platform default family (Roboto + system Naskh fallback)
+    // renders fa text correctly instead of tofu/fallback mix.
+    val family = if (persian) FontFamily.Default else Geist
+    return Typography(
     displayLarge = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.Normal,
         fontSize = 44.sp,
         lineHeight = 50.sp,
     ),
     displayMedium = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.Normal,
         fontSize = 36.sp,
         lineHeight = 42.sp,
     ),
     displaySmall = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.Normal,
         fontSize = 32.sp,
         lineHeight = 38.sp,
     ),
     headlineLarge = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.Normal,
         fontSize = 36.sp,
         lineHeight = 42.sp,
     ),
     headlineMedium = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.SemiBold,
         fontSize = 28.sp,
         lineHeight = 34.sp,
     ),
     headlineSmall = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.SemiBold,
         fontSize = 24.sp,
         lineHeight = 30.sp,
     ),
     titleLarge = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.SemiBold,
         fontSize = 20.sp,
         lineHeight = 26.sp,
     ),
     titleMedium = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.SemiBold,
         fontSize = 16.sp,
         lineHeight = 22.sp,
     ),
     titleSmall = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 20.sp,
     ),
     bodyLarge = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.Normal,
         fontSize = 16.sp,
         lineHeight = 24.sp,
     ),
     bodyMedium = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.Normal,
         fontSize = 14.sp,
         lineHeight = 20.sp,
     ),
     bodySmall = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
         lineHeight = 16.sp,
     ),
     labelLarge = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.SemiBold,
         fontSize = 14.sp,
         lineHeight = 20.sp,
     ),
     labelMedium = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.SemiBold,
         fontSize = 12.sp,
         lineHeight = 16.sp,
         letterSpacing = 0.5.sp,
     ),
     labelSmall = TextStyle(
-        fontFamily = Geist,
+        fontFamily = family,
         fontWeight = FontWeight.Bold,
         fontSize = 11.sp,
         lineHeight = 16.sp,
         letterSpacing = 0.8.sp,
     ),
 )
+}
 
 /** Figma radii: fields/chips 8-12, selectors 16, cards 24, hero/dialogs 28. */
 private val GNetShapes = Shapes(
@@ -650,6 +656,7 @@ fun GNetTheme(
     dynamicColor: Boolean = false,
     amoled: Boolean = false,
     accentSeed: String = "",
+    persian: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val useDynamic = dynamicColor && Build.VERSION.SDK_INT >= 31
@@ -683,7 +690,7 @@ fun GNetTheme(
         colorScheme = remember(lightScheme, darkScheme, progress) {
             lerpScheme(lightScheme, darkScheme, progress)
         },
-        typography = GNetTypography,
+        typography = remember(persian) { gnetTypography(persian) },
         shapes = GNetShapes,
         content = content,
     )

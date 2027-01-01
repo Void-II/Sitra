@@ -222,15 +222,15 @@ fun ScriptsScreen(
                 }
                 OutlinedTextField(
                     newId, { newId = it },
-                    label = { Text("Deployment ID") },
-                    placeholder = { Text("Paste a deployment ID") },
+                    label = { Text(t("Deployment ID")) },
+                    placeholder = { Text(t("Paste a deployment ID")) },
                     singleLine = true, shape = FieldShape,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     authKey, { authKey = it },
-                    label = { Text("Auth key") },
-                    placeholder = { Text("Enter auth key") },
+                    label = { Text(t("Auth key")) },
+                    placeholder = { Text(t("Enter auth key")) },
                     singleLine = true, shape = FieldShape,
                     visualTransformation = if (authVisible) {
                         VisualTransformation.None
@@ -276,12 +276,12 @@ fun ScriptsScreen(
                     ) {
                         Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
                         Spacer(Modifier.size(6.dp))
-                        Text("Add", fontWeight = FontWeight.SemiBold)
+                        Text(t("Add"), fontWeight = FontWeight.SemiBold)
                     }
                 }
             }
         }
-        SectionLabel("Saved deployments")
+        SectionLabel(t("Saved deployments"))
         if (settings.scriptIds.isEmpty()) {
             EmptyState("No deployment IDs yet")
         }
@@ -342,7 +342,7 @@ fun ScriptsScreen(
                             onDismissRequest = { menu = false },
                         ) {
                             DropdownMenuItem(
-                                text = { Text("Test") },
+                                text = { Text(t("Test")) },
                                 leadingIcon = {
                                     Icon(
                                         Icons.Outlined.PlayArrow, null,
@@ -355,7 +355,7 @@ fun ScriptsScreen(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("Copy deployment ID") },
+                                text = { Text(t("Copy deployment ID")) },
                                 leadingIcon = {
                                     Icon(
                                         Icons.Outlined.ContentCopy, null,
@@ -368,7 +368,7 @@ fun ScriptsScreen(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("Rename") },
+                                text = { Text(t("Rename")) },
                                 leadingIcon = {
                                     Icon(
                                         Icons.Outlined.Edit, null,
@@ -382,7 +382,7 @@ fun ScriptsScreen(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("Delete") },
+                                text = { Text(t("Delete")) },
                                 leadingIcon = {
                                     Icon(
                                         Icons.Outlined.Delete, null,
@@ -414,7 +414,7 @@ fun ScriptsScreen(
         }
 
         if (!embedded) {
-            SectionLabel("Daily quota")
+            SectionLabel(t("Daily quota"))
             QuotaCard(settings)
         }
 
@@ -424,11 +424,11 @@ fun ScriptsScreen(
     renamingId?.let { id ->
         AlertDialog(
             onDismissRequest = { renamingId = null },
-            title = { Text("Rename account") },
+            title = { Text(t("Rename account")) },
             text = {
                 OutlinedTextField(
                     renameText, { renameText = it },
-                    label = { Text("Name (blank = Account NN)") },
+                    label = { Text(t("Name (blank = Account NN)")) },
                     singleLine = true, shape = FieldShape,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -449,11 +449,11 @@ fun ScriptsScreen(
                         }
                         renamingId = null
                     },
-                ) { Text("Save") }
+                ) { Text(t("Save")) }
             },
             dismissButton = {
                 TextButton(onClick = { renamingId = null }) {
-                    Text("Cancel")
+                    Text(t("Cancel"))
                 }
             },
         )
@@ -502,8 +502,42 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
     ) {
         // No in-page header: the top bar already shows
         // "Sitra ● Settings".
+        // Language: English / Persian (RTL). Applies instantly:
+        // MainActivity re-provides direction + strings + font.
+        SectionLabel(t("Language"))
+        RelayCard {
+            Column(
+                Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                    listOf("en" to "English", "fa" to "Persian")
+                        .forEachIndexed { index, (code, label) ->
+                            SegmentedButton(
+                                selected = settings.language == code,
+                                onClick = {
+                                    vm.update {
+                                        it.copy(language = code)
+                                    }
+                                },
+                                shape = SegmentedButtonDefaults
+                                    .itemShape(index, 2),
+                                icon = {
+                                    if (settings.language == code) {
+                                        Icon(
+                                            Icons.Outlined.Check,
+                                            null,
+                                            Modifier.size(16.dp),
+                                        )
+                                    }
+                                },
+                            ) { Text(t(label), maxLines = 1) }
+                        }
+                }
+            }
+        }
         // Appearance: theme (incl. AMOLED), dynamic color, accent.
-        SectionLabel("Appearance")
+        SectionLabel(t("Appearance"))
         RelayCard {
             Column(
                 Modifier.padding(18.dp),
@@ -571,7 +605,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
                 SwitchRow(
-                    "Dynamic color (Material You)",
+                    t("Dynamic color (Material You)"),
                     "Use colors from your wallpaper (Android 12+). " +
                         "Takes precedence over the accent color " +
                         "below.",
@@ -758,7 +792,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 digits.take(8)
                             }
                         },
-                        label = { Text("Custom hex") },
+                        label = { Text(t("Custom hex")) },
                         placeholder = { Text("#RRGGBB") },
                         singleLine = true, shape = FieldShape,
                         isError = customAccent.isNotBlank() && !customValid,
@@ -784,7 +818,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 it.copy(accentSeed = normalizedCustom)
                             }
                         },
-                    ) { Text("Apply", fontWeight = FontWeight.SemiBold) }
+                    ) { Text(t("Apply"), fontWeight = FontWeight.SemiBold) }
                 }
             }
         }
@@ -794,7 +828,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         UpdateSection(settings)
 
         // Connection.
-        SectionLabel("Connection")
+        SectionLabel(t("Connection"))
         // Connection mode.
         RelayCard {
             Column(
@@ -830,7 +864,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 )
                             }
                         },
-                    ) { Text("Proxy") }
+                    ) { Text(t("Proxy")) }
                     SegmentedButton(
                         selected = settings.vpnMode,
                         onClick = { vm.update { it.copy(vpnMode = true) } },
@@ -865,7 +899,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             if (v) PythonPreload.schedule(context, immediate = true)
         }
         // Local proxy ports.
-        SectionLabel("Local proxy ports")
+        SectionLabel(t("Local proxy ports"))
         RelayCard {
             Column(
                 Modifier.padding(18.dp),
@@ -916,13 +950,13 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 )
                             }
                         },
-                    ) { Text("Save", fontWeight = FontWeight.SemiBold) }
+                    ) { Text(t("Save"), fontWeight = FontWeight.SemiBold) }
                 }
             }
         }
 
         // Hotspot sharing.
-        SectionLabel("Sharing")
+        SectionLabel(t("Sharing"))
         // Network-interface enumeration can block; keep it off the
         // main thread (it ran inline during Settings composition).
         val lanIp by produceState<String?>(initialValue = null) {
@@ -939,7 +973,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         ) { v -> vm.update { it.copy(listenAll = v) } }
 
         // Upstream SOCKS5.
-        SectionLabel("Upstream SOCKS5 (raw TCP)")
+        SectionLabel(t("Upstream SOCKS5 (raw TCP)"))
         RelayCard {
             Column(
                 Modifier.padding(18.dp),
@@ -964,19 +998,19 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     onClick = { vm.update { it.copy(upstreamSocks = upstream.trim()) } },
                     shape = PillShape,
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Save upstream") }
+                ) { Text(t("Save upstream")) }
             }
         }
 
         // Relay options.
-        SectionLabel("Relay options")
+        SectionLabel(t("Relay options"))
         RelayCard {
             Column(
                 Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 SwitchRow(
-                    "Parallel relay",
+                    t("Parallel relay"),
                     "Fan each request out to all scripts, first " +
                         "answer wins (uses more quota).",
                     settings.parallelRelay,
@@ -985,7 +1019,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
                 SwitchRow(
-                    "Fallback to Apps Script direct",
+                    t("Fallback to Apps Script direct"),
                     "If the Worker outbound fails or times out, " +
                         "retry GET/HEAD once with Apps Script " +
                         "fetching directly (no Worker).",
@@ -1008,7 +1042,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                 .take(3)
                         },
                         label = {
-                            Text("Web request timeout (seconds)")
+                            Text(t("Web request timeout (seconds)"))
                         },
                         singleLine = true, shape = FieldShape,
                         keyboardOptions = KeyboardOptions(
@@ -1040,15 +1074,15 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                     }
                                 }
                         },
-                    ) { Text("Save") }
+                    ) { Text(t("Save")) }
                 }
             }
         }
 
         // Traffic shaping.
-        SectionLabel("Traffic shaping")
+        SectionLabel(t("Traffic shaping"))
         SwitchCard(
-            "Google domains: direct pipe (no MITM)",
+            t("Google domains: direct pipe (no MITM)"),
             "Android apps don't trust user CAs, so intercepting Google " +
                 "domains only breaks them. Their SNI passes directly, " +
                 "so pipe them untouched to the pinned Google IP.",
@@ -1060,7 +1094,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 SwitchRow(
-                    "Block DNS-over-HTTPS (DoH)",
+                    t("Block DNS-over-HTTPS (DoH)"),
                     "Reject known DoH hosts so browsers use Sitra's " +
                         "DNS instead of leaking queries around it.",
                     settings.blockDoh,
@@ -1069,7 +1103,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
                 SwitchRow(
-                    "Block QUIC (UDP/443)",
+                    t("Block QUIC (UDP/443)"),
                     "Drop QUIC in VPN mode; apps fall back to " +
                         "TCP/443, which Sitra can route.",
                     settings.blockQuic,
@@ -1078,7 +1112,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
                 SwitchRow(
-                    "Block STUN/TURN (WebRTC UDP)",
+                    t("Block STUN/TURN (WebRTC UDP)"),
                     "Drop STUN/TURN UDP ports; WebRTC falls back " +
                         "to TCP TURN instead of leaking your IP.",
                     settings.blockStun,
@@ -1087,7 +1121,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
                 SwitchRow(
-                    "YouTube via relay",
+                    t("YouTube via relay"),
                     "Route YouTube through MITM + relay instead of " +
                         "the direct Google pipe (helps restricted " +
                         "mode). Quota-heavy: video burns Apps Script " +
@@ -1098,7 +1132,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
                 SwitchRow(
-                    "Answer CORS preflights locally",
+                    t("Answer CORS preflights locally"),
                     "Reply 204 to OPTIONS preflights on-device " +
                         "instead of spending a relay call on each.",
                     settings.corsPreflightLocal,
@@ -1107,7 +1141,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
                 SwitchRow(
-                    "Envelope padding",
+                    t("Envelope padding"),
                     "Add a random padding field to relay envelopes " +
                         "so request lengths don't fingerprint them. " +
                         "Costs extra bandwidth on every call.",
@@ -1117,7 +1151,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     color = MaterialTheme.colorScheme.outlineVariant,
                 )
                 SwitchRow(
-                    "Normalize X/Twitter GraphQL URLs",
+                    t("Normalize X/Twitter GraphQL URLs"),
                     "Canonicalize GraphQL query URLs so the response " +
                         "cache hits instead of re-relaying.",
                     settings.normalizeXGraphql,
@@ -1126,10 +1160,10 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         }
 
         // Routing rules.
-        SectionLabel("Routing rules")
+        SectionLabel(t("Routing rules"))
         // Per-domain rules (single home: Settings).
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SectionLabel("Per-domain rules", Modifier.weight(1f))
+            SectionLabel(t("Per-domain rules"), Modifier.weight(1f))
             InfoButton(
                 "Per-domain rules",
                 "First matching rule wins over the current outbound.",
@@ -1189,7 +1223,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                         onDismissRequest = { menu = false },
                                     ) {
                                         DropdownMenuItem(
-                                            text = { Text("Delete") },
+                                            text = { Text(t("Delete")) },
                                             leadingIcon = {
                                                 Icon(
                                                     Icons.Outlined.Delete,
@@ -1230,11 +1264,11 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         ) {
             Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
             Spacer(Modifier.size(6.dp))
-            Text("Add domain rule", fontWeight = FontWeight.SemiBold)
+            Text(t("Add domain rule"), fontWeight = FontWeight.SemiBold)
         }
 
         // Passthrough hosts.
-        SectionLabel("Passthrough hosts")
+        SectionLabel(t("Passthrough hosts"))
         RelayCard {
             Row(
                 Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
@@ -1270,13 +1304,13 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 Button(
                     onClick = { showPassthrough = true },
                     shape = PillShape,
-                ) { Text("Edit", fontWeight = FontWeight.SemiBold) }
+                ) { Text(t("Edit"), fontWeight = FontWeight.SemiBold) }
             }
         }
 
         // Fronting groups (P3).
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SectionLabel("Fronting groups", Modifier.weight(1f))
+            SectionLabel(t("Fronting groups"), Modifier.weight(1f))
             InfoButton(
                 "Fronting groups",
                 "Direct-mode domain fronting: member domains connect " +
@@ -1396,16 +1430,16 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                             TextButton(
                                 onClick = { vm.testFrontingGroup(group) },
                                 enabled = group.name !in frontingTesting,
-                            ) { Text("Test") }
+                            ) { Text(t("Test")) }
                             TextButton(
                                 onClick = {
                                     vm.reResolveFrontingGroup(group)
                                 },
                                 enabled = group.name !in frontingTesting,
-                            ) { Text("Re-resolve") }
+                            ) { Text(t("Re-resolve")) }
                             TextButton(
                                 onClick = { editingFronting = index },
-                            ) { Text("Edit") }
+                            ) { Text(t("Edit")) }
                         }
                     }
                 }
@@ -1419,7 +1453,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             ) {
                 Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
                 Spacer(Modifier.size(6.dp))
-                Text("Add group", fontWeight = FontWeight.SemiBold)
+                Text(t("Add group"), fontWeight = FontWeight.SemiBold)
             }
             OutlinedButton(
                 onClick = {
@@ -1437,12 +1471,12 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 },
                 shape = PillShape,
                 modifier = Modifier.weight(1f),
-            ) { Text("Add catalog groups") }
+            ) { Text(t("Add catalog groups")) }
         }
 
         // Diagnostics (cache, SNI, self-test, tunnel).
         // Diagnostics and cache.
-        SectionLabel("Diagnostics and cache")
+        SectionLabel(t("Diagnostics and cache"))
         RelayCard {
             Row(
                 Modifier.padding(horizontal = 18.dp, vertical = 14.dp),
@@ -1467,7 +1501,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 Button(
                     onClick = { showSniEditor = true },
                     shape = PillShape,
-                ) { Text("Edit list", fontWeight = FontWeight.SemiBold) }
+                ) { Text(t("Edit list"), fontWeight = FontWeight.SemiBold) }
             }
         }
         RelayCard {
@@ -1501,7 +1535,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         )
                         Spacer(Modifier.size(6.dp))
                     }
-                    Text("Test relay", fontWeight = FontWeight.SemiBold)
+                    Text(t("Test relay"), fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -1512,7 +1546,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         ) { v -> vm.update { it.copy(cacheEnabled = v) } }
 
         // Tunnel (experimental).
-        SectionLabel("Tunnel (experimental)")
+        SectionLabel(t("Tunnel (experimental)"))
         SwitchCard(
             "Full tunnel via Worker Durable Objects",
             "Experimental: tunnel raw TCP through the Worker's " +
@@ -1528,7 +1562,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         ) { v -> vm.update { it.copy(tunnelEnabled = v) } }
 
         // Quota (P4).
-        SectionLabel("Quota")
+        SectionLabel(t("Quota"))
         QuotaCard(settings)
         RelayCard {
             Column(
@@ -1545,7 +1579,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     OutlinedTextField(
                         quotaText,
                         { quotaText = it.filter(Char::isDigit) },
-                        label = { Text("Quota items / day / account") },
+                        label = { Text(t("Quota items / day / account")) },
                         singleLine = true, shape = FieldShape,
                         keyboardOptions = KeyboardOptions(
                             keyboardType = KeyboardType.Number,
@@ -1568,14 +1602,14 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                                     }
                                 }
                         },
-                    ) { Text("Save") }
+                    ) { Text(t("Save")) }
                 }
             }
         }
 
         // Config.
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SectionLabel("Config", Modifier.weight(1f))
+            SectionLabel(t("Config"), Modifier.weight(1f))
             InfoButton(
                 "Config",
                 "Download saves the config JSON to a file " +
@@ -1625,7 +1659,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
 
         BackupSection()
 
-        SectionLabel("Reset")
+        SectionLabel(t("Reset"))
         // Reset (About moved to its own tab in v0.7).
         var confirmReset by remember { mutableStateOf(false) }
         OutlinedButton(
@@ -1635,7 +1669,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 contentColor = MaterialTheme.colorScheme.error,
             ),
             modifier = Modifier.fillMaxWidth().height(48.dp),
-        ) { Text("Reset settings (keeps accounts & keys)") }
+        ) { Text(t("Reset settings (keeps accounts & keys)")) }
         if (confirmReset) {
             AlertDialog(
                 onDismissRequest = { confirmReset = false },
@@ -1672,11 +1706,11 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                             }
                             confirmReset = false
                         },
-                    ) { Text("Reset") }
+                    ) { Text(t("Reset")) }
                 },
                 dismissButton = {
                     TextButton(onClick = { confirmReset = false }) {
-                        Text("Cancel")
+                        Text(t("Cancel"))
                     }
                 },
             )
@@ -1697,7 +1731,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         }
         AlertDialog(
             onDismissRequest = { vm.dismissRelaySelfTest() },
-            title = { Text("Relay self-test") },
+            title = { Text(t("Relay self-test")) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     results.forEach { r ->
@@ -1721,7 +1755,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             },
             confirmButton = {
                 TextButton(onClick = { vm.dismissRelaySelfTest() }) {
-                    Text("Close")
+                    Text(t("Close"))
                 }
             },
         )
@@ -1794,11 +1828,11 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
         var text by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showImport = false },
-            title = { Text("Upload config JSON") },
+            title = { Text(t("Upload config JSON")) },
             text = {
                 OutlinedTextField(
                     text, { text = it },
-                    label = { Text("Paste config JSON") },
+                    label = { Text(t("Paste config JSON")) },
                     shape = FieldShape,
                     modifier = Modifier.fillMaxWidth(), minLines = 5,
                 )
@@ -1808,10 +1842,10 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                     shape = PillShape,
                     enabled = text.isNotBlank(),
                     onClick = { vm.importConfig(text); showImport = false },
-                ) { Text("Upload") }
+                ) { Text(t("Upload")) }
             },
             dismissButton = {
-                TextButton(onClick = { showImport = false }) { Text("Cancel") }
+                TextButton(onClick = { showImport = false }) { Text(t("Cancel")) }
             },
         )
     }
@@ -1841,7 +1875,7 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         pattern, { pattern = it },
-                        label = { Text("Domain (e.g. chatgpt.com)") },
+                        label = { Text(t("Domain (e.g. chatgpt.com)")) },
                         singleLine = true, shape = FieldShape,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -1915,11 +1949,11 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                         }
                         showDomainRule = false
                     },
-                ) { Text("Add") }
+                ) { Text(t("Add")) }
             },
             dismissButton = {
                 TextButton(onClick = { showDomainRule = false }) {
-                    Text("Cancel")
+                    Text(t("Cancel"))
                 }
             },
         )
@@ -1994,7 +2028,7 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
             ) {
                 OutlinedTextField(
                     googleIp, { googleIp = it },
-                    label = { Text("Current Google IP") },
+                    label = { Text(t("Current Google IP")) },
                     singleLine = true, shape = FieldShape,
                     modifier = Modifier.weight(1f),
                 )
@@ -2003,7 +2037,7 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                     onClick = {
                         vm.update { it.copy(googleIp = googleIp.trim()) }
                     },
-                ) { Text("Save") }
+                ) { Text(t("Save")) }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
@@ -2022,14 +2056,14 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                         )
                         Spacer(Modifier.size(6.dp))
                     }
-                    Text("Scan IPs", fontWeight = FontWeight.SemiBold)
+                    Text(t("Scan IPs"), fontWeight = FontWeight.SemiBold)
                 }
                 OutlinedButton(
                     onClick = { vm.autoDetectGoogleIp() },
                     enabled = ipScanProgress == null && busy == null,
                     shape = PillShape,
                     modifier = Modifier.weight(1f),
-                ) { Text("Auto-detect") }
+                ) { Text(t("Auto-detect")) }
                 OutlinedButton(
                     onClick = {
                         sniResultsHidden = false
@@ -2046,7 +2080,7 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                         )
                         Spacer(Modifier.size(6.dp))
                     }
-                    Text("Test SNI pool")
+                    Text(t("Test SNI pool"))
                 }
             }
             if (googleIpMessage != null &&
@@ -2111,7 +2145,7 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                             ipResultsHidden = true
                             vm.clearIpScanResults()
                         },
-                    ) { Text("Clear") }
+                    ) { Text(t("Clear")) }
                 }
             }
             if (!ipResultsHidden) ipScanResults.forEachIndexed { index, r ->
@@ -2142,7 +2176,7 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                             TextButton(onClick = {
                                 googleIp = r.target
                                 vm.update { it.copy(googleIp = r.target) }
-                            }) { Text("Use") }
+                            }) { Text(t("Use")) }
                         }
                         LatencyChip(r.ok, r.latencyMs)
                     }
@@ -2165,7 +2199,7 @@ fun GoogleIpScanCard(vm: GNetViewModel) {
                             sniResultsHidden = true
                             vm.clearSniResults()
                         },
-                    ) { Text("Clear") }
+                    ) { Text(t("Clear")) }
                 }
                 val fastest = sniResults.values.filter { it.ok }
                     .minByOrNull { it.latencyMs }
@@ -2248,7 +2282,7 @@ private fun SniEditorDialog(
         onDismissRequest = onDismiss,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("SNI list", modifier = Modifier.weight(1f))
+                Text(t("SNI list"), modifier = Modifier.weight(1f))
                 InfoButton(
                     "SNI list",
                     "Domains rotated per connection. Paste a whole " +
@@ -2338,7 +2372,7 @@ private fun SniEditorDialog(
                 ) {
                     Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
                     Spacer(Modifier.size(6.dp))
-                    Text("Add SNI", fontWeight = FontWeight.SemiBold)
+                    Text(t("Add SNI"), fontWeight = FontWeight.SemiBold)
                 }
                 Button(
                     onClick = { vm.testSniList(cleanedRows()) },
@@ -2359,7 +2393,7 @@ private fun SniEditorDialog(
                         )
                         Spacer(Modifier.size(6.dp))
                     }
-                    Text("Test all", fontWeight = FontWeight.SemiBold)
+                    Text(t("Test all"), fontWeight = FontWeight.SemiBold)
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(
@@ -2384,7 +2418,7 @@ private fun SniEditorDialog(
                         enabled = hasResults,
                         shape = PillShape,
                         modifier = Modifier.weight(1f),
-                    ) { Text("Sort by latency") }
+                    ) { Text(t("Sort by latency")) }
                     OutlinedButton(
                         onClick = {
                             rows = rows.filter {
@@ -2394,7 +2428,7 @@ private fun SniEditorDialog(
                         enabled = hasResults,
                         shape = PillShape,
                         modifier = Modifier.weight(1f),
-                    ) { Text("Remove failed") }
+                    ) { Text(t("Remove failed")) }
                 }
                 OutlinedButton(
                     onClick = {
@@ -2405,11 +2439,11 @@ private fun SniEditorDialog(
                     },
                     shape = PillShape,
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Add Google defaults") }
+                ) { Text(t("Add Google defaults")) }
                 TextButton(
                     onClick = { rows = GNetSettings.DEFAULT_SNI_POOL },
                     modifier = Modifier.fillMaxWidth(),
-                ) { Text("Reset defaults") }
+                ) { Text(t("Reset defaults")) }
                 AnimatedVisibility(
                     visible = invalidCount > 0,
                     enter = fadeIn(tween(durationMillis = 250)) +
@@ -2434,10 +2468,10 @@ private fun SniEditorDialog(
                             .ifEmpty { GNetSettings.DEFAULT_SNI_POOL },
                     )
                 },
-            ) { Text("Save") }
+            ) { Text(t("Save")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(t("Cancel")) }
         },
     )
 }
@@ -2516,7 +2550,7 @@ fun LogsScreen(showHeader: Boolean = true) {
 
         OutlinedTextField(
             query, { query = it },
-            label = { Text("Search logs") },
+            label = { Text(t("Search logs")) },
             placeholder = { Text("relay, error, outbound…") },
             leadingIcon = { Icon(Icons.Outlined.Search, null) },
             singleLine = true, shape = FieldShape,
@@ -2559,8 +2593,8 @@ fun LogsScreen(showHeader: Boolean = true) {
             }) { Icon(Icons.Outlined.Share, "Share logs") }
             TextButton(onClick = {
                 clipboard.setText(AnnotatedString(lines.joinToString("\n")))
-            }) { Text("Copy") }
-            TextButton(onClick = { LogStore.clear() }) { Text("Clear") }
+            }) { Text(t("Copy")) }
+            TextButton(onClick = { LogStore.clear() }) { Text(t("Clear")) }
         }
 
         if (visible.isEmpty()) {
@@ -2816,10 +2850,10 @@ private fun HostListEditorDialog(
             Button(
                 shape = PillShape,
                 onClick = { onSave(cleanedHostRows(rows)) },
-            ) { Text("Save") }
+            ) { Text(t("Save")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(t("Cancel")) }
         },
     )
 }
@@ -2886,19 +2920,19 @@ private fun FrontingGroupEditorDialog(
             ) {
                 OutlinedTextField(
                     name, { name = it },
-                    label = { Text("Name") },
+                    label = { Text(t("Name")) },
                     placeholder = { Text("e.g. Fastly") },
                     singleLine = true, shape = FieldShape,
                     modifier = Modifier.fillMaxWidth(),
                 )
                 OutlinedTextField(
                     frontSni, { frontSni = it },
-                    label = { Text("Front SNI") },
+                    label = { Text(t("Front SNI")) },
                     placeholder = { Text("www.google.com") },
                     supportingText = if (
                         frontSni.isNotBlank() && !sniValid
                     ) {
-                        { Text("Invalid domain") }
+                        { Text(t("Invalid domain")) }
                     } else {
                         null
                     },
@@ -2908,10 +2942,10 @@ private fun FrontingGroupEditorDialog(
                 )
                 OutlinedTextField(
                     frontIp, { frontIp = it },
-                    label = { Text("Front IP (optional)") },
+                    label = { Text(t("Front IP (optional)")) },
                     placeholder = { Text("Blank = auto-resolve front SNI") },
                     supportingText = if (!ipValid) {
-                        { Text("Invalid IPv4 address") }
+                        { Text(t("Invalid IPv4 address")) }
                     } else {
                         null
                     },
@@ -2950,7 +2984,7 @@ private fun FrontingGroupEditorDialog(
                             Modifier.size(18.dp),
                         )
                         Spacer(Modifier.size(6.dp))
-                        Text("Delete group")
+                        Text(t("Delete group"))
                     }
                 }
             }
@@ -2970,10 +3004,10 @@ private fun FrontingGroupEditorDialog(
                         ),
                     )
                 },
-            ) { Text("Save") }
+            ) { Text(t("Save")) }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
+            TextButton(onClick = onDismiss) { Text(t("Cancel")) }
         },
     )
 }

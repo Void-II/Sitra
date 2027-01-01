@@ -510,24 +510,11 @@ fun TelegramScreen(vm: GNetViewModel) {
                 "Chats direct from the app (Use Sitra off)."
             },
         ) {
+            // Refresh lives in the Telegram header row with
+            // account/search/new/contacts/settings (below),
+            // not alone on the title row.
             if (auth == TgAuth.READY || chats.isNotEmpty()) {
                 LastFetchTag()
-                IconButton(
-                    onClick = { TelegramManager.loadChats() },
-                    enabled = !loadingChats,
-                ) {
-                    if (loadingChats) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                        )
-                    } else {
-                        Icon(
-                            Icons.Outlined.Refresh,
-                            "Refresh chats",
-                        )
-                    }
-                }
             }
         }
         }
@@ -806,37 +793,6 @@ fun TelegramScreen(vm: GNetViewModel) {
                     },
                 )
             }
-            if (chatsReady) {
-                Row(
-                    horizontalArrangement =
-                        Arrangement.spacedBy(8.dp),
-                ) {
-                    OutlinedButton(
-                        onClick = { extraPage = "contacts" },
-                        shape = PillShape,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            Icons.Outlined.People, null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.size(8.dp))
-                        Text("Contacts", maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { extraPage = "settings" },
-                        shape = PillShape,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        Icon(
-                            Icons.Outlined.Settings, null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(Modifier.size(8.dp))
-                        Text("Settings", maxLines = 1)
-                    }
-                }
-            }
           }
         }
         }
@@ -912,6 +868,14 @@ fun TelegramScreen(vm: GNetViewModel) {
                 chats, Modifier.weight(1f),
                 onOpenContacts = { extraPage = "contacts" },
                 onOpenSettings = { extraPage = "settings" },
+                onRefresh = { TelegramManager.loadChats() },
+                refreshing = loadingChats,
+                onOpenOwnProfile = {
+                    TelegramManager.openOwnProfile()
+                },
+                onToggleAccount = {
+                    accountExpanded = !accountExpanded
+                },
                 accounts = tgAccounts.tgAccounts.map { account ->
                     TgAccountOption(
                         id = account.id,
@@ -1231,6 +1195,10 @@ private fun TelegramChatList(
     modifier: Modifier = Modifier,
     onOpenContacts: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    onRefresh: () -> Unit = {},
+    refreshing: Boolean = false,
+    onOpenOwnProfile: () -> Unit = {},
+    onToggleAccount: () -> Unit = {},
     accounts: List<TgAccountOption> = emptyList(),
     onSwitchAccount: (String) -> Unit = {},
 ) {
@@ -1612,6 +1580,15 @@ private fun TelegramChatList(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier.weight(1f),
                     )
+                    IconButton(
+                        onClick = onRefresh,
+                        enabled = !refreshing,
+                    ) {
+                        Icon(
+                            Icons.Outlined.Refresh,
+                            "Refresh chats",
+                        )
+                    }
                 }
                 searchOpen -> {
                     IconButton(onClick = {
@@ -1663,6 +1640,20 @@ private fun TelegramChatList(
                                 accountMenu = false
                             },
                         ) {
+                            DropdownMenuItem(
+                                text = { Text("My profile") },
+                                onClick = {
+                                    accountMenu = false
+                                    onOpenOwnProfile()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Account panel") },
+                                onClick = {
+                                    accountMenu = false
+                                    onToggleAccount()
+                                },
+                            )
                             if (accounts.isEmpty()) {
                                 DropdownMenuItem(
                                     text = { Text("Account") },
@@ -1716,6 +1707,22 @@ private fun TelegramChatList(
                             Icons.Outlined.Settings,
                             "Telegram settings",
                         )
+                    }
+                    IconButton(
+                        onClick = onRefresh,
+                        enabled = !refreshing,
+                    ) {
+                        if (refreshing) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(18.dp),
+                                strokeWidth = 2.dp,
+                            )
+                        } else {
+                            Icon(
+                                Icons.Outlined.Refresh,
+                                "Refresh chats",
+                            )
+                        }
                     }
                 }
             }
@@ -2032,14 +2039,16 @@ private fun CountBadge(count: Int, muted: Boolean) {
         shape = PillShape,
         // Muted unread counter is gray, never accent-colored.
         color = if (muted) {
-            Color(0xFF8A8D93)
+            Color(0xFF757A80)
         } else MaterialTheme.colorScheme.primary,
     ) {
         Text(
             if (count > 999) "999+" else "$count",
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.Bold,
-            color = MaterialTheme.colorScheme.onPrimary,
+            color = if (muted) {
+                Color.White
+            } else MaterialTheme.colorScheme.onPrimary,
             modifier = Modifier.padding(
                 horizontal = 6.dp, vertical = 1.dp,
             ),
@@ -2190,7 +2199,7 @@ private fun ChatListRow(
                     Surface(
                         shape = CircleShape,
                         color = if (chat.muted) {
-                            Color(0xFF8A8D93)
+                            Color(0xFF757A80)
                         } else scheme.primary,
                     ) {
                         Text(
@@ -2393,7 +2402,7 @@ private fun TelegramChatView(chat: TgChat) {
     var showCommands by remember { mutableStateOf(false) }
 
     LaunchedEffect(chat.id) {
-        if (chat.kind == "bot") {
+        if (chat.kind == "bot" || chat.kind.isBlank()) {
             TelegramManager.loadBotCommands(chat.id)
         }
     }
@@ -3035,7 +3044,7 @@ private fun TelegramChatView(chat: TgChat) {
                     )
                 }
             }
-            if (chat.kind == "bot") {
+            if (chat.kind == "bot" || botCommands.isNotEmpty()) {
                 IconButton(onClick = { showCommands = true }) {
                     Icon(
                         Icons.Outlined.Terminal,
@@ -3257,13 +3266,21 @@ private fun TelegramChatView(chat: TgChat) {
         var lastNewestId by remember(
             chat.id, openTopic?.id,
         ) { mutableStateOf(0L) }
-        LaunchedEffect(messages) {
-            val newest = messages.lastOrNull() ?: return@LaunchedEffect
+        LaunchedEffect(messages, loadingHistory) {
+            val newest = messages.lastOrNull()
+                ?: return@LaunchedEffect
             val atBottom = listState.firstVisibleItemIndex <= 1
             if (!openedAtBottom) {
-                openedAtBottom = true
                 lastNewestId = newest.id
                 listState.scrollToItem(0)
+                // Cache renders first, fetch replaces it: only
+                // latch once history landed, and re-scroll
+                // after layout (tall last item / media).
+                if (!loadingHistory) {
+                    delay(60)
+                    listState.scrollToItem(0)
+                    openedAtBottom = true
+                }
             } else if (newest.id != lastNewestId) {
                 val wasMine = newest.outgoing
                 lastNewestId = newest.id
@@ -4462,8 +4479,14 @@ private fun MessageBubble(
                 // a changed button set or a callback answer.
                 val callbackAnswer by TelegramManager
                     .callbackAnswer.collectAsState()
-                LaunchedEffect(message.buttons, callbackAnswer) {
-                    if (callbackAnswer != null) {
+                val callbackTick by TelegramManager
+                    .callbackTick.collectAsState()
+                LaunchedEffect(
+                    message.buttons, callbackAnswer, callbackTick,
+                ) {
+                    if (callbackAnswer != null ||
+                        callbackTick > 0
+                    ) {
                         pendingButton = null
                     }
                 }
@@ -5552,7 +5575,7 @@ private fun FormattedText(
         message.id, message.text, message.entities,
         spoilerRevealed, linkColor, quoteBg, spoilerBg,
     ) {
-        if (message.entities.isNotEmpty()) {
+        val built = if (message.entities.isNotEmpty()) {
             tgAnnotated(
                 message.text, message.entities,
                 linkColor = linkColor,
@@ -5568,6 +5591,11 @@ private fun FormattedText(
             parseMarkdownMarkers(message.text, linkColor)
                 ?: AnnotatedString(message.text)
         }
+        // NEVER empty when the message text is not: any
+        // entity/annotation failure falls back to plain text.
+        if (built.text.isEmpty() && message.text.isNotEmpty()) {
+            AnnotatedString(message.text)
+        } else built
     }
     val direction = remember(message.text) {
         firstStrongDirection(message.text)
@@ -5870,16 +5898,11 @@ private fun TelegramProfileView(
                             modifier = Modifier.size(72.dp)
                                 .clip(CircleShape)
                                 .clickable {
-                                    avatarPath?.let { path ->
-                                        TelegramManager.openViewer(
-                                            TelegramManager.Viewer(
-                                                path = path,
-                                                kind = "photo",
-                                                mime = "image/jpeg",
-                                                name = current.title,
-                                            ),
-                                        )
-                                    }
+                                    // Current profile photo,
+                                    // as video when it is one
+                                    // (avatar file is a poster).
+                                    TelegramManager
+                                        .showCurrentProfilePhoto()
                                 },
                             contentScale = ContentScale.Crop,
                         )
@@ -5965,6 +5988,25 @@ private fun TelegramProfileView(
                     .profilePhotosLoading.collectAsState()
                 var photoIndex by remember(current.id) {
                     mutableStateOf(0)
+                }
+                // Browse without extra taps: load the list on
+                // open and download each selected photo/video
+                // for inline preview (no viewer forced).
+                LaunchedEffect(current.id) {
+                    TelegramManager.loadProfilePhotos()
+                }
+                LaunchedEffect(
+                    profilePhotos.getOrNull(photoIndex)?.id,
+                ) {
+                    val selected =
+                        profilePhotos.getOrNull(photoIndex)
+                    if (selected != null &&
+                        selected.localPath == null
+                    ) {
+                        TelegramManager.downloadProfilePhoto(
+                            selected, openViewer = false,
+                        )
+                    }
                 }
                 Row(
                     horizontalArrangement =
@@ -7740,6 +7782,33 @@ private fun PrivacyRow(
     }
 }
 
+/** Dropdown section header (privacy/sessions/blocked). */
+@Composable
+private fun TgDropdownSection(
+    title: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().clickable { onToggle() }
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            title,
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f),
+        )
+        Icon(
+            if (expanded) {
+                Icons.Outlined.KeyboardArrowUp
+            } else Icons.Outlined.KeyboardArrowDown,
+            if (expanded) "Collapse $title" else "Expand $title",
+        )
+    }
+}
+
 @Composable
 private fun TgSettingsPage(onBack: () -> Unit) {
     val own by TelegramManager.ownProfile.collectAsState()
@@ -7759,11 +7828,21 @@ private fun TgSettingsPage(onBack: () -> Unit) {
             TelegramManager.setProfilePhoto(uri, photoPublic)
         }
     }
+    // Privacy / sessions / blocked live under dropdown
+    // sections and load lazily on first expand (was: three
+    // relay RPCs + three expanded cards on every open).
+    var expandedSection by remember {
+        mutableStateOf<String?>(null)
+    }
     LaunchedEffect(Unit) {
         TelegramManager.loadOwnProfile()
-        TelegramManager.loadPrivacy()
-        TelegramManager.loadSessions()
-        TelegramManager.loadBlocked()
+    }
+    LaunchedEffect(expandedSection) {
+        when (expandedSection) {
+            "privacy" -> TelegramManager.loadPrivacy()
+            "sessions" -> TelegramManager.loadSessions()
+            "blocked" -> TelegramManager.loadBlocked()
+        }
     }
     if (confirmTerminateOthers) {
         AlertDialog(
@@ -8053,8 +8132,13 @@ private fun TgSettingsPage(onBack: () -> Unit) {
                 }
             }
         }
-        SectionLabel("Privacy")
-        RelayCard {
+        TgDropdownSection(
+            "Privacy", expandedSection == "privacy",
+        ) {
+            expandedSection =
+                if (expandedSection == "privacy") null else "privacy"
+        }
+        if (expandedSection == "privacy") RelayCard {
             Column(
                 Modifier.padding(
                     horizontal = 18.dp, vertical = 8.dp,
@@ -8086,8 +8170,13 @@ private fun TgSettingsPage(onBack: () -> Unit) {
                 )
             }
         }
-        SectionLabel("Active sessions")
-        RelayCard {
+        TgDropdownSection(
+            "Active sessions", expandedSection == "sessions",
+        ) {
+            expandedSection =
+                if (expandedSection == "sessions") null else "sessions"
+        }
+        if (expandedSection == "sessions") RelayCard {
             Column(
                 Modifier.padding(
                     horizontal = 18.dp, vertical = 8.dp,
@@ -8176,8 +8265,13 @@ private fun TgSettingsPage(onBack: () -> Unit) {
                 }
             }
         }
-        SectionLabel("Blocked users")
-        RelayCard {
+        TgDropdownSection(
+            "Blocked users", expandedSection == "blocked",
+        ) {
+            expandedSection =
+                if (expandedSection == "blocked") null else "blocked"
+        }
+        if (expandedSection == "blocked") RelayCard {
             Column(
                 Modifier.padding(
                     horizontal = 18.dp, vertical = 8.dp,

@@ -62,6 +62,7 @@ import com.gnet.app.ui.GNetViewModel
 import com.gnet.app.ui.RelayCard
 import com.gnet.app.ui.SectionLabel
 import com.gnet.app.ui.SmallChip
+import com.gnet.app.ui.t
 import com.gnet.app.ui.UtilityPageHeader
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -77,18 +78,16 @@ import java.util.Locale
  * RSS reader (Utilities -> RSS). Persian defaults, add/remove
  * feeds, article list + reader, disk cache, Use Sitra switch.
  *
- * Default feed URLs (checked 2027-01-01):
+ * Default feed URLs (fetched live 2027-01-02, all HTTP 200
+ * RSS 2.0 with fresh items):
  *  - BBC Persian: https://feeds.bbci.co.uk/persian/rss.xml
- *    (canonical BBC Persian feed; corroborated by current
- *    feed catalogs — direct fetch was blocked from the build
- *    environment, so first on-device load is the real test).
- *  - ISNA: https://www.isna.ir/rss (ISNA's /rss pattern, e.g.
- *    /rss/tp/20 category feeds are live in feed readers; same
- *    build-environment fetch block as BBC).
- *  - Zoomit: https://www.zoomit.ir/feed/ (fetched live).
- *  - Varzesh3: https://www.varzesh3.ir/rss/all (fetched live;
- *    the old varzesh3.com domain no longer resolves).
- * No Euronews. RSS 2.0 and Atom are both parsed.
+ *  - Iran International: https://www.iranintl.com/feed
+ *    (the /rss path serves HTML, not a feed).
+ *  - VOA Persian (top stories, from ir.voanews.com/rssfeeds):
+ *    https://ir.voanews.com/api/zbtpil-vomx-tpeqiyp
+ * ISNA/Zoomit/Varzesh3 were the pre-1.0 defaults and are
+ * migrated out of saved lists (see RssStore). No Euronews.
+ * RSS 2.0 and Atom are both parsed.
  */
 
 private const val RSS_ID = "rss"
@@ -107,25 +106,50 @@ private data class Article(
 
 private val DEFAULT_FEEDS = listOf(
     Feed("BBC Persian", "https://feeds.bbci.co.uk/persian/rss.xml"),
-    Feed("ISNA", "https://www.isna.ir/rss"),
-    Feed("Zoomit", "https://www.zoomit.ir/feed/"),
-    Feed("Varzesh3", "https://www.varzesh3.ir/rss/all"),
+    Feed("Iran International", "https://www.iranintl.com/feed"),
+    Feed(
+        "VOA Persian",
+        "https://ir.voanews.com/api/zbtpil-vomx-tpeqiyp",
+    ),
+)
+
+/** Pre-1.0 default URLs, removed from saved lists on migration.
+ *  A user-added feed with one of these exact URLs is treated as
+ *  the old default (it can be re-added after migration). */
+private val LEGACY_DEFAULT_URLS = setOf(
+    "https://www.isna.ir/rss",
+    "https://www.zoomit.ir/feed/",
+    "https://www.varzesh3.ir/rss/all",
+    "https://www.varzesh3.com/rss/all",
 )
 
 private object RssStore {
     private const val PREFS = "sitra_rss"
 
     fun feeds(context: Context): List<Feed> {
-        val raw = context.getSharedPreferences(
+        val prefs = context.getSharedPreferences(
             PREFS, Context.MODE_PRIVATE,
-        ).getString("feeds", null) ?: return DEFAULT_FEEDS
-        return runCatching {
+        )
+        val raw = prefs.getString("feeds", null)
+            ?: return DEFAULT_FEEDS
+        val saved = runCatching {
             val arr = JSONArray(raw)
             List(arr.length()) { i ->
                 val o = arr.getJSONObject(i)
                 Feed(o.optString("name"), o.optString("url"))
             }.filter { it.url.isNotBlank() }
         }.getOrDefault(DEFAULT_FEEDS)
+        // v1.0 migration (once): drop the old ISNA/Zoomit/
+        // Varzesh3 defaults and add any missing new defaults.
+        // Custom feeds and their order are kept.
+        if (prefs.getBoolean("defaultsV2", false)) return saved
+        val kept = saved.filter { it.url !in LEGACY_DEFAULT_URLS }
+        val migrated = kept + DEFAULT_FEEDS.filter { d ->
+            kept.none { it.url == d.url }
+        }
+        save(context, migrated)
+        prefs.edit().putBoolean("defaultsV2", true).apply()
+        return migrated
     }
 
     fun save(context: Context, feeds: List<Feed>) {
@@ -505,7 +529,8 @@ fun RssScreen(vm: GNetViewModel) {
         UtilityPageHeader(
             title = "RSS",
             info = "Persian feeds by default: BBC Persian, " +
-                "ISNA, Zoomit and Varzesh3. Add any RSS 2.0 " +
+                "Iran International and VOA Persian. Add any " +
+                "RSS 2.0 " +
                 "or Atom feed URL. Use Sitra on routes " +
                 "requests through the relay and selected " +
                 "outbound; off is direct. Feeds are cached " +
@@ -530,7 +555,7 @@ fun RssScreen(vm: GNetViewModel) {
         }
 
         if (managing) {
-            SectionLabel("Feeds")
+            SectionLabel(t("Feeds"))
             feeds.forEach { feed ->
                 RelayCard {
                     Row(
@@ -584,7 +609,7 @@ fun RssScreen(vm: GNetViewModel) {
             OutlinedTextField(
                 value = newName,
                 onValueChange = { newName = it },
-                label = { Text("Feed name") },
+                label = { Text(t("Feed name")) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
             )
@@ -623,7 +648,7 @@ fun RssScreen(vm: GNetViewModel) {
                     },
                     modifier = Modifier.weight(1f),
                 ) {
-                    Text("Add feed")
+                    Text(t("Add feed"))
                 }
                 OutlinedButton(
                     onClick = {
@@ -633,7 +658,7 @@ fun RssScreen(vm: GNetViewModel) {
                         status = "Default feeds restored."
                     },
                 ) {
-                    Text("Reset defaults")
+                    Text(t("Reset defaults"))
                 }
             }
         }
@@ -646,7 +671,7 @@ fun RssScreen(vm: GNetViewModel) {
             FilterChip(
                 selected = selected == null,
                 onClick = { selected = null },
-                label = { Text("All") },
+                label = { Text(t("All")) },
             )
             feeds.forEach { feed ->
                 FilterChip(
@@ -659,7 +684,7 @@ fun RssScreen(vm: GNetViewModel) {
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            label = { Text("Search articles") },
+            label = { Text(t("Search articles")) },
             leadingIcon = {
                 Icon(Icons.Outlined.Search, contentDescription = null)
             },

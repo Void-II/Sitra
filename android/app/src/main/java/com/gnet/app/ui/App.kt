@@ -323,8 +323,8 @@ fun GNetRoot(vm: GNetViewModel) {
                     Icon(
                         Icons.Outlined.PowerSettingsNew,
                         contentDescription =
-                            if (running) "Disconnect"
-                            else "Connect",
+                            if (running) t("Disconnect")
+                            else t("Connect"),
                         modifier = Modifier.size(24.dp),
                     )
                 }
@@ -349,7 +349,7 @@ fun GNetRoot(vm: GNetViewModel) {
                         selected = tab == item,
                         onClick = { vm.onTabSelected(item.label); tab = item },
                         icon = { Icon(item.icon, null) },
-                        label = { Text(item.label) },
+                        label = { Text(t(item.label)) },
                         colors = NavigationBarItemDefaults.colors(
                             selectedIconColor = MaterialTheme.colorScheme.onSurface,
                             selectedTextColor = MaterialTheme.colorScheme.onSurface,
@@ -433,7 +433,7 @@ fun GNetRoot(vm: GNetViewModel) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "Logs",
+                        t("Logs"),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f),
@@ -441,7 +441,7 @@ fun GNetRoot(vm: GNetViewModel) {
                     androidx.compose.material3.IconButton(
                         onClick = { showLogs = false },
                     ) {
-                        Icon(Icons.Outlined.Close, "Close logs")
+                        Icon(Icons.Outlined.Close, t("Close logs"))
                     }
                 }
                 Box(Modifier.weight(1f)) { LogsScreen(showHeader = false) }
@@ -466,7 +466,7 @@ private fun GNetTopBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "Sitra  \u25CF  ${tab.label}",
+                "Sitra  \u25CF  " + t(tab.label),
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
@@ -484,7 +484,7 @@ private fun GNetTopBar(
                     label = "modeChip",
                 ) { vpn ->
                     Text(
-                        if (vpn) "VPN mode" else "Proxy mode",
+                        if (vpn) t("VPN mode") else t("Proxy mode"),
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -498,7 +498,7 @@ private fun GNetTopBar(
             androidx.compose.material3.IconButton(onClick = onOpenLogs) {
                 Icon(
                     Icons.Outlined.Article,
-                    contentDescription = "Open logs",
+                    contentDescription = t("Open logs"),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -533,12 +533,12 @@ private fun SetupInfoCard(
                 )
                 Spacer(Modifier.size(8.dp))
                 Text(
-                    "First-time setup",
+                    t("First-time setup"),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
-                TextButton(onClick = onDismiss) { Text("Dismiss") }
+                TextButton(onClick = onDismiss) { Text(t("Dismiss")) }
             }
             Text(
                 "Deploy Code.gs (and the Worker, unless you only " +
@@ -592,7 +592,7 @@ private fun SetupInfoCard(
                 )
             }
             TextButton(onClick = { expanded = !expanded }) {
-                Text(if (expanded) "Hide steps" else "Show steps")
+                Text(if (expanded) t("Hide steps") else t("Show steps"))
             }
         }
     }

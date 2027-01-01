@@ -180,9 +180,20 @@ fun tgEntitySpans(
     text: String,
     entities: List<TgEntity>,
 ): List<TgSpan> = entities.mapNotNull { entity ->
-    val start = entity.offset.coerceIn(0, text.length)
-    val end = (entity.offset + entity.length)
+    var start = entity.offset.coerceIn(0, text.length)
+    var end = (entity.offset + entity.length)
         .coerceIn(start, text.length)
+    // Never split a surrogate pair (emoji) at a boundary:
+    // a span starting/ending mid-pair renders as replacement
+    // glyphs and can blank the styled run.
+    if (start in 1 until text.length &&
+        text[start].isLowSurrogate() &&
+        text[start - 1].isHighSurrogate()
+    ) start -= 1
+    if (end in 1 until text.length &&
+        text[end].isLowSurrogate() &&
+        text[end - 1].isHighSurrogate()
+    ) end += 1
     if (end <= start) {
         null
     } else {
@@ -490,7 +501,8 @@ private fun JSONObject.flexInt(key: String): Int {
 private fun JSONObject.toEntities(key: String): List<TgEntity> =
     optJSONArray(key)?.let { arr ->
         List(arr.length()) { i ->
-            val e = arr.getJSONObject(i)
+            val e = arr.optJSONObject(i)
+                ?: return@List TgEntity("", 0, 0)
             TgEntity(
                 type = tgNormalizeEntityType(e.optString("type")),
                 offset = e.optInt("offset"),
@@ -648,7 +660,15 @@ private fun JSONObject.toMessage(): TgMessage {
     val mediaObj = optJSONObject("media")
     return TgMessage(
         id = optLong("id"),
-        text = optString("text"),
+        // Fallback keys: a contract drift here rendered a
+        // long formatted message as an empty bubble.
+        text = optString("text").ifBlank {
+            optString("message").ifBlank {
+                optString("raw_text").ifBlank {
+                    optString("caption")
+                }
+            }
+        },
         outgoing = optBoolean("outgoing"),
         date = optInt("date"),
         senderId = optLong("sender_id"),
@@ -874,7 +894,10 @@ class RelayBridge(
         // (unbatched) envelope, and no script blacklisting from
         // Telegram timeouts.
         val dc = url.substringAfter("://").substringBefore('/')
-        val selected = settings.selectedOutboundId.ifBlank { "direct" }
+        // Default Telegram outbound is script-direct (not
+        // Worker direct) when none is selected.
+        val selected = settings.selectedOutboundId
+            .ifBlank { "script-direct" }
         val skipSelected = synchronized(this) { selectedSkipped }
         val outbounds = buildList {
             if (!skipSelected) {
@@ -1103,6 +1126,10 @@ object TelegramManager {
         MutableStateFlow<String?>(null)
     val callbackAnswer: StateFlow<String?> = _callbackAnswer
     fun clearCallbackAnswer() { _callbackAnswer.value = null }
+    /** Bumped when a callback finishes (any outcome), so the
+     *  button spinner clears even on a blank answer. */
+    private val _callbackTick = MutableStateFlow(0)
+    val callbackTick: StateFlow<Int> = _callbackTick
 
     /** Profile page sits one level above chat/dialogs; App.kt's
      *  back stack steps profile -> chat/dialogs via [closeProfile],
@@ -2936,6 +2963,10 @@ object TelegramManager {
                         }
                     }
                 }
+                LogStore.log(
+                    "telegram",
+                    "topics chat=$chatId count=${_topics.value.size}",
+                )
             }.onFailure { fail(it, keepAuth = true) }
             _topicsLoading.value = false
         }
@@ -3034,6 +3065,17 @@ object TelegramManager {
                         add(arr.getJSONObject(i).toMessage())
                     }
                 }
+                fetched.filter { it.text.length > 500 }
+                    .forEach { msg ->
+                        LogStore.log(
+                            "telegram",
+                            "rich msg id=${msg.id} " +
+                                "textLen=${msg.text.length} " +
+                                "entities=${msg.entities.size} " +
+                                "types=" + msg.entities
+                                .map { it.type }.distinct(),
+                        )
+                    }
                 mergeMessages(fetched)
                 _hasMore.value = if (result.has("has_more")) {
                     result.optBoolean("has_more")
@@ -3487,6 +3529,12 @@ object TelegramManager {
                         }
                     }
                 }
+                LogStore.log(
+                    "telegram",
+                    "profile photos chat=$chatId count=" +
+                        "${_profilePhotos.value.size} video=" +
+                        _profilePhotos.value.count { it.hasVideo },
+                )
             }.onFailure { fail(it, keepAuth = true) }
             _profilePhotosLoading.value = false
         }
@@ -3503,12 +3551,16 @@ object TelegramManager {
 
     /** Download one profile photo (video photos as MP4) and
      *  open it in the viewer, which plays video. */
-    fun downloadProfilePhoto(photo: TgProfilePhoto) {
+    fun downloadProfilePhoto(
+        photo: TgProfilePhoto,
+        openViewer: Boolean = true,
+    ) {
         val chatId = profileChatId ?: return
         val mod = module ?: return
         val context = appContext ?: return
         val existing = photo.localPath
         if (existing != null && File(existing).isFile) {
+            if (!openViewer) return
             openViewer(
                 Viewer(
                     path = existing,
@@ -3550,7 +3602,13 @@ object TelegramManager {
                         )
                     } else it
                 }
-                openViewer(
+                LogStore.log(
+                    "telegram",
+                    "profile photo chat=$chatId id=${photo.id} " +
+                        "video=$isVideo bytes=" +
+                        File(path).length(),
+                )
+                if (openViewer) openViewer(
                     Viewer(
                         path = path,
                         kind = if (isVideo) "video" else "photo",
@@ -3566,6 +3624,27 @@ object TelegramManager {
                 )
             }.onFailure { fail(it, keepAuth = true) }
             _profilePhotosLoading.value = false
+        }
+    }
+
+    /** Own profile view (header account menu). */
+    fun openOwnProfile() {
+        val id = _me.value?.id ?: _ownProfile.value?.id ?: 0L
+        if (id != 0L) {
+            openProfile(id)
+        } else {
+            loadOwnProfile()
+            _notice.value = "Loading your profile..."
+            scope.launch {
+                repeat(40) {
+                    val loaded = _ownProfile.value?.id ?: 0L
+                    if (loaded != 0L) {
+                        openProfile(loaded)
+                        return@launch
+                    }
+                    delay(500)
+                }
+            }
         }
     }
 
@@ -3667,6 +3746,10 @@ object TelegramManager {
         val chatId = _openChatId.value ?: return
         val mod = module ?: return
         val context = appContext ?: return
+        LogStore.log(
+            "telegram",
+            "callback tap chat=$chatId msg=$messageId",
+        )
         scope.launch {
             runCatching {
                 val result = JSONObject(
@@ -3685,10 +3768,35 @@ object TelegramManager {
                         _notice.value = answer
                     }
                 }
-                result.optString("url").takeIf {
-                    it.isNotBlank()
-                }?.let { _openUrl.value = it }
-            }.onFailure { fail(it, keepAuth = true) }
+                val url = result.optString("url")
+                if (url.isNotBlank()) _openUrl.value = url
+                if (result.optString("answer").isBlank() &&
+                    url.isBlank()
+                ) {
+                    // Blank answer is still feedback: the bot
+                    // usually edits the message instead.
+                    _notice.value = "Done"
+                }
+                LogStore.log(
+                    "telegram",
+                    "callback ok chat=$chatId msg=$messageId " +
+                        "answerLen=" +
+                        result.optString("answer").length,
+                )
+                // Pick up the bot's message edit promptly.
+                if (chatId == _openChatId.value) {
+                    fetchHistory(chatId, offsetId = 0L,
+                        older = false)
+                }
+            }.onFailure {
+                LogStore.log(
+                    "telegram",
+                    "callback failed chat=$chatId " +
+                        "msg=$messageId: ${it.message}",
+                )
+                fail(it, keepAuth = true)
+            }
+            _callbackTick.value += 1
         }
     }
 

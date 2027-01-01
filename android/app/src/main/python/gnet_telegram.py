@@ -680,6 +680,14 @@ def _entities_obj(message, text):
             continue
         if length <= 0 or offset < 0:
             continue
+        # Clamp into the text (UTF-16 units): a stale/oversized
+        # span must never style past the end or split a
+        # surrogate pair at the boundary.
+        limit = _u16len(text or "")
+        if limit and offset >= limit:
+            continue
+        if limit:
+            length = min(length, limit - offset)
         url = getattr(e, "url", "") or ""
         if _cls(e) == "MessageEntityUrl" and not url and text:
             try:
@@ -693,6 +701,7 @@ def _entities_obj(message, text):
             "url": url,
             "user_id": _entity_user_id(e),
         })
+    out.sort(key=lambda e: (e["offset"], -e["length"]))
     return out
 
 
@@ -1124,11 +1133,15 @@ def _dialog_field(dialog, name, default=None):
 
 def _dialog_muted(dialog):
     settings = _dialog_field(dialog, "notify_settings")
-    mute_until = getattr(settings, "mute_until", None)
-    if mute_until is None:
+    if settings is None:
         return False
-    # int epoch (2147483647 = forever) or datetime, by layer.
-    return _epoch(mute_until) > int(time.time())
+    mute_until = getattr(settings, "mute_until", None)
+    if isinstance(mute_until, bool):
+        return mute_until
+    if mute_until is not None:
+        # int epoch (2147483647 = forever) or datetime.
+        return _epoch(mute_until) > int(time.time())
+    return bool(getattr(settings, "silent", False))
 
 
 def _entity_online(entity):
@@ -1155,13 +1168,14 @@ def _dialog_draft(dialog):
     return ""
 
 
-def _dialog_obj(dialog):
+def _dialog_obj(dialog, archived_hint=False):
     entity = getattr(dialog, "entity", None)
     last = getattr(dialog, "message", None)
     last_raw = _raw_text(last) if last is not None else ""
     last_text = last_raw or (
         _media_label(last) if last is not None else "")
-    folder_id = _dialog_field(dialog, "folder_id", 0) or 0
+    folder_raw = _dialog_field(dialog, "folder_id", None)
+    folder_id = int(folder_raw or 0)
     return {
         "id": int(getattr(dialog, "id", 0) or 0)
         or _marked_entity_id(entity),
@@ -1172,9 +1186,14 @@ def _dialog_obj(dialog):
         "kind": _entity_kind(entity),
         "username": getattr(entity, "username", None) or "",
         "pinned": bool(_dialog_field(dialog, "pinned", False)),
-        "archived": bool(
-            getattr(dialog, "archived", False)
-            or int(folder_id) == 1),
+        # Archived iff folder_id == 1. Never trust
+        # dialog.archived: the archive-folder response also
+        # carries pinned main-list dialogs and Telethon marks
+        # the whole page archived, which showed pinned chats
+        # as archived. Hint only when folder_id is unknown.
+        "archived": folder_id == 1 or (
+            folder_raw is None and bool(archived_hint)
+            and not bool(_dialog_field(dialog, "pinned", False))),
         "muted": _dialog_muted(dialog),
         "verified": bool(getattr(entity, "verified", False)),
         "online": _entity_online(entity),
@@ -1813,6 +1832,15 @@ class _Client:
             if name:
                 for obj, field in slots:
                     obj[field] = name
+        for obj in objs:
+            if len(obj["text"] or "") > 500:
+                self._log(
+                    "rich msg id={} text_len={} entities={} "
+                    "types={}".format(
+                        obj["id"], len(obj["text"]),
+                        len(obj["entities"]),
+                        sorted({e["type"]
+                                for e in obj["entities"]})))
         with_entities = sum(
             1 for obj in objs if obj["entities"])
         if with_entities:
@@ -1957,7 +1985,7 @@ class _Client:
         try:
             async for dialog in self.client.iter_dialogs(
                     limit=limit, archived=True):
-                obj = _dialog_obj(dialog)
+                obj = _dialog_obj(dialog, archived_hint=True)
                 if not obj["id"]:
                     continue
                 # Only folder_id==1 dialogs are archived. The
@@ -1980,6 +2008,12 @@ class _Client:
         # fetch succeeded (possibly empty), so Kotlin can tell
         # "none" from "failed" and keep its cached copy on
         # failure instead of wiping the tray/folder tabs.
+        self._log(
+            "dialogs {} archived={} pinned={} muted={}".format(
+                len(out),
+                sum(1 for o in out if o["archived"]),
+                sum(1 for o in out if o["pinned"]),
+                sum(1 for o in out if o["muted"])))
         result = {"dialogs": out, "session": self._session()}
         try:
             result["folders"] = await self._folders(out)
@@ -2010,8 +2044,8 @@ class _Client:
                 continue
             folder_id = int(
                 getattr(dialog_filter, "id", 0) or 0)
-            if not folder_id:
-                continue
+            if not folder_id or folder_id == 1:
+                continue  # 1 = Archive, not a folder tab
             title = getattr(dialog_filter, "title", "")
             if not isinstance(title, str):
                 # TextWithEntities in newer layers.
@@ -2900,8 +2934,20 @@ class _Client:
         profile photos are Photo objects with video_sizes; the
         still sizes are only the poster frame."""
         entity = await self.client.get_entity(int(chat_id))
-        photos = await self.client.get_profile_photos(
-            entity, limit=max(1, min(int(limit or 100), 100)))
+        try:
+            photos = await self.client.get_profile_photos(
+                entity,
+                limit=max(1, min(int(limit or 100), 100)))
+        except Exception as e:
+            # get_profile_photos is user-only (GetUserPhotos);
+            # channels/groups expose only the current photo.
+            self._log("profile_photos {}: {}: {}".format(
+                _cls(entity), type(e).__name__, e))
+            photos = []
+            photo = getattr(entity, "photo", None)
+            if photo is not None and not _cls(photo).endswith(
+                    "Empty"):
+                photos = [photo]
         out = []
         for index, photo in enumerate(photos or []):
             width = height = 0
@@ -2919,6 +2965,9 @@ class _Client:
                 "height": height,
                 "current": index == 0,
             })
+        self._log("profile_photos chat={} count={} video={}"
+                  .format(chat_id, len(out),
+                          sum(1 for o in out if o["has_video"])))
         return {"photos": out, "session": self._session()}
 
     async def _download_profile_photo(self, chat_id, photo_id,
@@ -2938,6 +2987,8 @@ class _Client:
                     getattr(candidate, "id", 0) or 0)) == wanted:
                 photo = candidate
                 break
+        if photo is None and len(photos or []) == 1:
+            photo = photos[0]  # channel/group current photo
         if photo is None:
             raise ValueError("Profile photo not found")
         parent = os.path.dirname(os.path.abspath(path))
@@ -2970,7 +3021,16 @@ class _Client:
                             break
                         handle.write(chunk)
                         offset += len(chunk)
-                if offset > 0 and os.path.getsize(path) > 0:
+                # Validate MP4 magic: a poster JPEG saved as
+                # .mp4 played as a static/black video.
+                head = b""
+                if os.path.exists(path):
+                    with open(path, "rb") as fh:
+                        head = fh.read(12)
+                if offset > 0 and head[4:8] == b"ftyp":
+                    self._log(
+                        "profile video chat={} bytes={}/{}"
+                        .format(chat_id, offset, total))
                     return {
                         "path": path,
                         "size": os.path.getsize(path),
@@ -3002,18 +3062,45 @@ class _Client:
         activity (server order is already that; keep it)."""
         functions = _tl["functions"]
         peer = await self.client.get_input_entity(int(chat_id))
-        result = await self.client(
-            functions.messages.GetForumTopicsRequest(
-                peer=peer, offset_date=0, offset_id=0,
-                offset_topic=0,
-                limit=max(1, min(int(limit or 100), 100))))
+        page_limit = max(1, min(int(limit or 100), 100))
+        raw_topics = []
         top_messages = {}
-        for message in getattr(result, "messages", None) or []:
-            if message is not None:
-                top_messages[int(getattr(message, "id", 0)
-                                 or 0)] = message
+        offset_date = offset_id = offset_topic = 0
+        seen_topics = set()
+        for _page in range(3):
+            result = await self.client(
+                functions.messages.GetForumTopicsRequest(
+                    peer=peer, offset_date=offset_date,
+                    offset_id=offset_id,
+                    offset_topic=offset_topic,
+                    limit=page_limit))
+            for message in getattr(result, "messages", None) \
+                    or []:
+                if message is not None:
+                    top_messages[int(getattr(message, "id", 0)
+                                     or 0)] = message
+            page_topics = [
+                t for t in getattr(result, "topics", None) or []
+                if _cls(t) == "ForumTopic"
+                and int(getattr(t, "id", 0) or 0)
+                not in seen_topics]
+            for t in page_topics:
+                seen_topics.add(int(getattr(t, "id", 0) or 0))
+            raw_topics.extend(page_topics)
+            if len(page_topics) < page_limit or not page_topics:
+                break
+            last = page_topics[-1]
+            offset_topic = int(getattr(last, "id", 0) or 0)
+            offset_id = int(getattr(last, "top_message", 0) or 0)
+            top = top_messages.get(offset_id)
+            offset_date = _epoch(getattr(top, "date", None)) \
+                if top is not None else 0
+            if not offset_topic:
+                break
+        self._log("topics chat={} count={}".format(
+            chat_id, len(raw_topics)))
         out = []
-        for topic in getattr(result, "topics", None) or []:
+        for topic in raw_topics:
             if _cls(topic) != "ForumTopic":
                 continue
             top = top_messages.get(int(
@@ -3088,9 +3175,19 @@ class _Client:
     async def _callback(self, chat_id, msg_id, data_b64):
         functions = _tl["functions"]
         data = base64.b64decode(data_b64 or "")
+        # peer must be an InputPeer: a raw marked int is not
+        # resolved by the request and the callback silently
+        # failed for bots/channels.
+        peer = await self.client.get_input_entity(int(chat_id))
         result = await self.client(
             functions.messages.GetBotCallbackAnswerRequest(
-                peer=int(chat_id), msg_id=int(msg_id), data=data))
+                peer=peer, msg_id=int(msg_id), data=data))
+        self._log("callback chat={} msg={} answer_len={} "
+                  "alert={} url={}".format(
+                      chat_id, msg_id,
+                      len(getattr(result, "message", None) or ""),
+                      bool(getattr(result, "alert", False)),
+                      bool(getattr(result, "url", None))))
         return {
             "answer": getattr(result, "message", None) or "",
             # alert=True wants a modal, not a toast.

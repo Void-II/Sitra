@@ -42,7 +42,10 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -153,9 +156,9 @@ private val UTILITIES = listOf(
     UtilityEntry(
         "rss", "RSS", Icons.Outlined.RssFeed,
         UtilityPage.RSS,
-        "Persian feeds by default (BBC Persian, ISNA, " +
-            "Zoomit, Varzesh3); add or remove any RSS/Atom " +
-            "feed. Articles cached on device.",
+        "Persian feeds by default (BBC Persian, Iran " +
+            "International, VOA Persian); add or remove any " +
+            "RSS/Atom feed. Articles cached on device.",
     ),
     UtilityEntry(
         "mahsa", "Mahsa Alert", Icons.Outlined.CrisisAlert,
@@ -295,7 +298,7 @@ fun UtilitiesScreen(
                         }
                         Column(Modifier.weight(1f)) {
                             Text(
-                                entry.label,
+                                t(entry.label),
                                 style = MaterialTheme.typography
                                     .titleMedium,
                                 fontWeight = FontWeight.Medium,
@@ -304,7 +307,7 @@ fun UtilitiesScreen(
                             )
                             if (entry.page == null) {
                                 Text(
-                                    "Coming soon",
+                                    t("Coming soon"),
                                     style = MaterialTheme.typography
                                         .bodySmall,
                                     color = MaterialTheme.colorScheme
@@ -363,7 +366,7 @@ fun UtilitiesScreen(
                                 enabled = entry.page != null,
                             )
                             Text(
-                                "Use Sitra",
+                                t("Use Sitra"),
                                 style = MaterialTheme.typography
                                     .labelSmall,
                                 color = MaterialTheme.colorScheme
@@ -385,7 +388,12 @@ fun UtilitiesScreen(
             DownloaderScreen(settings)
         }
         UtilityPage.TELEGRAM -> UtilityLockGate("telegram") {
-            TelegramScreen(vm)
+            // Chat UI does its own bidi; keep it LTR in fa mode.
+            CompositionLocalProvider(
+                LocalLayoutDirection provides LayoutDirection.Ltr,
+            ) {
+                TelegramScreen(vm)
+            }
         }
         UtilityPage.CLOUDFLARE -> UtilityLockGate("cloudflare") {
             CloudflareScreen(vm) { onPage(UtilityPage.LIST) }

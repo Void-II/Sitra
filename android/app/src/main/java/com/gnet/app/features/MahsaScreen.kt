@@ -3,7 +3,9 @@ package com.gnet.app.features
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -43,6 +45,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
@@ -60,6 +65,7 @@ import com.gnet.app.ui.RelayCard
 import com.gnet.app.ui.SectionLabel
 import com.gnet.app.ui.SmallChip
 import com.gnet.app.ui.UtilityPageHeader
+import com.gnet.app.ui.t
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -85,12 +91,25 @@ import java.util.Locale
  * publicId (opens at mahsaalert.app/fa/<publicId>).
  *
  * Credit: Mahsa Alert (mahsaalert.app), data under CC BY 4.0.
+ *
+ * v1.0.0 map fix: layer URLs verified live 2027-01-02
+ * (state.json: 43 layers; targets/hospital/earthquake/40/
+ * newTargets/protestPoint all HTTP 200 FeatureCollections).
+ * The screen previously rendered lists only — no map. It now
+ * draws an offline scatter map (lon/lat -> canvas, no tiles,
+ * so it works through the relay/restricted network) with
+ * tap-to-open, and falls back to the jsDelivr GitHub mirror
+ * when raw.githubusercontent.com fails (large layers such as
+ * hospital.geojson, ~5 MB, are the usual relay failure).
  */
 
 private const val MAHSA_ID = "mahsa"
 private const val MAHSA_BASE =
     "https://raw.githubusercontent.com/mahsanet/" +
         "mahsa-alert-layers/main"
+private const val MAHSA_MIRROR =
+    "https://cdn.jsdelivr.net/gh/mahsanet/" +
+        "mahsa-alert-layers@main"
 private const val MANIFEST_TTL_MS = 6 * 60 * 60_000L
 private const val LAYER_TTL_MS = 24 * 60 * 60_000L
 private const val MAX_RENDERED = 200
@@ -191,6 +210,9 @@ private fun parseEpochMs(raw: Any?): Pair<Long, String> {
 
 private fun firstCoordinate(geometry: JSONObject?): Pair<Double?, Double?> {
     if (geometry == null) return null to null
+    // GeometryCollection: descend into the first sub-geometry.
+    geometry.optJSONArray("geometries")?.optJSONObject(0)
+        ?.let { return firstCoordinate(it) }
     var coords: Any? = geometry.opt("coordinates")
     // Descend nested arrays (Polygon/MultiPolygon) to [lon, lat].
     while (coords is JSONArray && coords.length() > 0 &&
@@ -245,7 +267,10 @@ private fun parseFeatures(text: String): List<MahsaFeature> {
         }
         out.add(
             MahsaFeature(
-                nameFa = str("name:fa").ifBlank { str("name") },
+                // ~13% of targets have no name:fa; city is the
+                // next best label instead of "Unnamed".
+                nameFa = str("name:fa").ifBlank { str("name") }
+                    .ifBlank { str("city") },
                 nameEn = str("name:en"),
                 city = str("city").ifBlank { str("city:en") },
                 province = str("province")
@@ -262,6 +287,116 @@ private fun parseFeatures(text: String): List<MahsaFeature> {
         )
     }
     return out.sortedByDescending { it.dateMs }
+}
+
+
+/**
+ * Offline scatter map: feature lon/lat projected onto a canvas
+ * (equirectangular, bbox fit). No tiles — nothing extra to
+ * fetch through the relay, and it renders identically direct
+ * or relayed. Tap selects the nearest point within 48px.
+ */
+@Composable
+private fun MahsaMap(
+    features: List<MahsaFeature>,
+    highlight: MahsaFeature? = null,
+    onPick: ((MahsaFeature) -> Unit)? = null,
+) {
+    val points = remember(features) {
+        features.filter { it.lat != null && it.lon != null }
+    }
+    if (points.isEmpty()) return
+    val dotColor = MaterialTheme.colorScheme.primary
+    val gridColor = MaterialTheme.colorScheme.outlineVariant
+    val hiColor = MaterialTheme.colorScheme.error
+    // Bbox fit with padding; a single point gets a ~55 km span.
+    val minLon = points.minOf { it.lon!! }
+    val maxLon = points.maxOf { it.lon!! }
+    val minLat = points.minOf { it.lat!! }
+    val maxLat = points.maxOf { it.lat!! }
+    val padLon = maxOf((maxLon - minLon) * 0.08, 0.25)
+    val padLat = maxOf((maxLat - minLat) * 0.08, 0.25)
+    val lo = minLon - padLon; val hi = maxLon + padLon
+    val bo = minLat - padLat; val to = maxLat + padLat
+    RelayCard {
+        Column(
+            Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Canvas(
+                Modifier.fillMaxWidth().height(260.dp)
+                    .then(
+                        if (onPick != null) {
+                            Modifier.pointerInput(points) {
+                                detectTapGestures { tap ->
+                                    var best: MahsaFeature? = null
+                                    var bestDist = 48f * 48f
+                                    points.forEach { f ->
+                                        val x = ((f.lon!! - lo) /
+                                            (hi - lo) * size.width)
+                                            .toFloat()
+                                        val y = ((to - f.lat!!) /
+                                            (to - bo) * size.height)
+                                            .toFloat()
+                                        val dx = x - tap.x
+                                        val dy = y - tap.y
+                                        val d = dx * dx + dy * dy
+                                        if (d < bestDist) {
+                                            bestDist = d; best = f
+                                        }
+                                    }
+                                    best?.let(onPick)
+                                }
+                            }
+                        } else Modifier,
+                    ),
+            ) {
+                // 4x4 graticule.
+                for (i in 0..4) {
+                    val x = size.width * i / 4f
+                    val y = size.height * i / 4f
+                    drawLine(
+                        gridColor, Offset(x, 0f),
+                        Offset(x, size.height), 1f,
+                    )
+                    drawLine(
+                        gridColor, Offset(0f, y),
+                        Offset(size.width, y), 1f,
+                    )
+                }
+                // Cap drawn dots; the list below stays complete.
+                points.take(4000).forEach { f ->
+                    val x = ((f.lon!! - lo) / (hi - lo) *
+                        size.width).toFloat()
+                    val y = ((to - f.lat!!) / (to - bo) *
+                        size.height).toFloat()
+                    drawCircle(dotColor, 4f, Offset(x, y))
+                }
+                highlight?.let { f ->
+                    if (f.lat != null && f.lon != null) {
+                        val x = ((f.lon - lo) / (hi - lo) *
+                            size.width).toFloat()
+                        val y = ((to - f.lat) / (to - bo) *
+                            size.height).toFloat()
+                        drawCircle(hiColor, 7f, Offset(x, y))
+                        drawCircle(
+                            hiColor, 16f, Offset(x, y),
+                            style = Stroke(2f),
+                        )
+                    }
+                }
+            }
+            Text(
+                t("Map") + " · " + points.size + " · " +
+                    "%.2f..%.2f, %.2f..%.2f".format(
+                        Locale.US, bo, to, lo, hi,
+                    ),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme
+                    .onSurfaceVariant,
+            )
+        }
+    }
 }
 
 @Composable
@@ -312,21 +447,35 @@ fun MahsaScreen(vm: GNetViewModel) {
         if (!force && cached != null && cached.fresh(ttlMs)) {
             return cached.text
         }
-        return try {
+        suspend fun fetch(u: String): String {
             val r = UtilityNet.get(
-                settings, useGnet, MAHSA_ID, url,
+                settings, useGnet, MAHSA_ID, u,
                 accept = "application/json, application/geo+json",
             ).ok()
             UtilityCache.write(context, key, r.body)
-            r.text
+            return r.text
+        }
+        return try {
+            fetch(url)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
-            if (cached != null) {
-                status = "Refresh failed (${e.message}); " +
-                    "cache from " +
-                    utilityTimeLabel(cached.fetchedAtMs) + "."
-                cached.text
-            } else throw e
+            // Mirror fallback: same repo file via jsDelivr.
+            // raw.githubusercontent.com through the relay is
+            // the usual failure for multi-MB layers.
+            val mirror = url.replace(MAHSA_BASE, MAHSA_MIRROR)
+            val mirrored = if (mirror != url) {
+                runCatching { fetch(mirror) }.getOrNull()
+            } else null
+            when {
+                mirrored != null -> mirrored
+                cached != null -> {
+                    status = "Refresh failed (${e.message}); " +
+                        "cache from " +
+                        utilityTimeLabel(cached.fetchedAtMs) + "."
+                    cached.text
+                }
+                else -> throw e
+            }
         }
     }
 
@@ -528,6 +677,7 @@ fun MahsaScreen(vm: GNetViewModel) {
                     }
                 }
             }
+            MahsaMap(listOf(feature), highlight = feature)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (feature.publicId.isNotBlank()) {
                     Button(
@@ -580,7 +730,7 @@ fun MahsaScreen(vm: GNetViewModel) {
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.size(6.dp))
-                        Text("Map")
+                        Text(t("Map"))
                     }
                     OutlinedButton(
                         onClick = {
@@ -684,7 +834,7 @@ fun MahsaScreen(vm: GNetViewModel) {
                     FilterChip(
                         selected = statusFilter == null,
                         onClick = { statusFilter = null },
-                        label = { Text("All statuses") },
+                        label = { Text(t("All statuses")) },
                     )
                     statuses.forEach { s ->
                         FilterChip(
@@ -702,6 +852,9 @@ fun MahsaScreen(vm: GNetViewModel) {
                     color = MaterialTheme.colorScheme
                         .onSurfaceVariant,
                 )
+            }
+            if (features.isNotEmpty()) {
+                MahsaMap(features) { openFeature = it }
             }
             val q = featureQuery.trim().lowercase()
             val filtered = features.filter { f ->
@@ -820,7 +973,7 @@ fun MahsaScreen(vm: GNetViewModel) {
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            label = { Text("Search layers") },
+            label = { Text(t("Search layers")) },
             leadingIcon = {
                 Icon(Icons.Outlined.Search, contentDescription = null)
             },
@@ -838,7 +991,7 @@ fun MahsaScreen(vm: GNetViewModel) {
                 FilterChip(
                     selected = category == c,
                     onClick = { category = c },
-                    label = { Text(c) },
+                    label = { Text(t(c)) },
                 )
             }
         }
@@ -867,7 +1020,7 @@ fun MahsaScreen(vm: GNetViewModel) {
         shown.forEach { l ->
             if (l.category != lastCategory) {
                 lastCategory = l.category
-                SectionLabel(l.category)
+                SectionLabel(t(l.category))
             }
             RelayCard {
                 Row(
@@ -898,7 +1051,7 @@ fun MahsaScreen(vm: GNetViewModel) {
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    SmallChip(l.category)
+                    SmallChip(t(l.category))
                 }
             }
         }

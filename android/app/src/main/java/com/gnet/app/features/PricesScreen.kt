@@ -50,6 +50,7 @@ import com.gnet.app.ui.RelayCard
 import com.gnet.app.ui.SectionLabel
 import com.gnet.app.ui.SmallChip
 import com.gnet.app.ui.UtilityPageHeader
+import com.gnet.app.ui.t
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -69,8 +70,14 @@ import java.util.Locale
  *  - Binance public market data (data-api.binance.vision):
  *    /api/v3/ticker/24hr — fallback / alternate crypto source.
  *  - Frankfurter (ECB): /v1/latest — major currencies, no IRR/AED.
- *  - ExchangeRate-API open endpoint: /v6/latest/USD — fills IRR,
- *    AED, AFN, IQD, PKR etc. (daily, free-market IRR).
+ *  - TGJU (tgju.org): /v1/market/indicator/summary-table-data/
+ *    price_dollar_rl?length=1 — free-market USD in rial, the
+ *    headline dollar price (verified live 2027-01-02:
+ *    2,938,100 rial). Shown in toman (rial / 10) and rial.
+ *  - ExchangeRate-API open endpoint: /v6/latest/USD — fills AED,
+ *    AFN, IQD, PKR etc.; its IRR (2,038,031 on 2027-01-02) lags
+ *    the free market badly, so it is only the dollar fallback
+ *    when TGJU is unreachable, and is labelled as such.
  *  - gold-api.com: /price/XAU and /price/XAG (spot, per troy oz).
  * Everything is disk-cached; stale cache is shown (labelled) when
  * a refresh fails instead of an empty screen.
@@ -80,6 +87,7 @@ private const val PRICES_ID = "prices"
 private const val CRYPTO_TTL_MS = 5 * 60_000L
 private const val CURRENCY_TTL_MS = 6 * 60 * 60_000L
 private const val GOLD_TTL_MS = 15 * 60_000L
+private const val DOLLAR_TTL_MS = 15 * 60_000L
 private const val TROY_OZ_GRAMS = 31.1034768
 
 private data class Coin(
@@ -94,6 +102,14 @@ private data class Coin(
 private data class FxRate(
     val code: String,
     val perUsd: Double,
+    val source: String,
+)
+
+/** Free-market dollar: [rial] per 1 USD; toman = rial / 10. */
+private data class DollarQuote(
+    val rial: Double,
+    val changePct: Double?,
+    val dateLabel: String,
     val source: String,
 )
 
@@ -199,6 +215,7 @@ fun PricesScreen(vm: GNetViewModel) {
     var cryptoSource by remember { mutableStateOf("coingecko") }
     var coins by remember { mutableStateOf<List<Coin>>(emptyList()) }
     var fx by remember { mutableStateOf<List<FxRate>>(emptyList()) }
+    var dollar by remember { mutableStateOf<DollarQuote?>(null) }
     var gold by remember { mutableStateOf<List<GoldQuote>>(emptyList()) }
     var watch by remember {
         mutableStateOf(PricesStore.watchlist(context))
@@ -213,8 +230,8 @@ fun PricesScreen(vm: GNetViewModel) {
     var busy by remember { mutableStateOf(false) }
     var job by remember { mutableStateOf<Job?>(null) }
 
-    fun irrPerUsd(): Double? =
-        fx.firstOrNull { it.code == "IRR" }?.perUsd
+    fun irrPerUsd(): Double? = dollar?.rial
+        ?: fx.firstOrNull { it.code == "IRR" }?.perUsd
 
     fun parseMarkets(text: String): List<Coin> {
         val arr = JSONArray(text)
@@ -364,6 +381,10 @@ fun PricesScreen(vm: GNetViewModel) {
                 )
             }
         }
+        // Free-market TGJU dollar beats er-api's stale IRR.
+        dollar?.let {
+            merged["IRR"] = FxRate("IRR", it.rial, "TGJU")
+        }
         fx = merged.values.filter { it.perUsd > 0 }.sortedWith(
             compareBy(
                 { r ->
@@ -374,6 +395,40 @@ fun PricesScreen(vm: GNetViewModel) {
             ),
         )
         status = "Currency · " + utilityTimeLabel(at)
+    }
+
+    suspend fun loadDollar(force: Boolean) {
+        // TGJU free-market dollar (rial). Row shape:
+        // [price, low, high, open, change, "pct%", date, jalali]
+        // with HTML spans around change/pct.
+        val (text, _) = fetchCached(
+            "prices-tgju-dollar", DOLLAR_TTL_MS,
+            "https://api.tgju.org/v1/market/indicator/" +
+                "summary-table-data/price_dollar_rl?length=1",
+            force,
+        )
+        val row = JSONObject(text).optJSONArray("data")
+            ?.optJSONArray(0)
+            ?: throw IllegalStateException("TGJU: no data row")
+        val rial = row.optString(0).replace(",", "")
+            .toDoubleOrNull()
+            ?: throw IllegalStateException("TGJU: bad price")
+        val pct = row.optString(5)
+            .replace(Regex("<[^>]+>"), "").replace("%", "")
+            .trim().toDoubleOrNull()
+        // Sign lives in the span class ("high"/"low") when the
+        // number itself is unsigned.
+        val signedPct = when {
+            pct == null -> null
+            row.optString(5).contains("low") && pct > 0 -> -pct
+            else -> pct
+        }
+        dollar = DollarQuote(
+            rial = rial,
+            changePct = signedPct,
+            dateLabel = row.optString(6),
+            source = "TGJU (tgju.org)",
+        )
     }
 
     suspend fun loadGold(force: Boolean) {
@@ -417,15 +472,18 @@ fun PricesScreen(vm: GNetViewModel) {
         busy = true
         job = scope.launch {
             try {
+                // Dollar hero + IRR override on every tab; a TGJU
+                // failure falls back to er-api IRR in loadFx.
+                runCatching { loadDollar(force) }
                 when (tab) {
-                    "crypto" -> loadCrypto(force)
                     "currency" -> loadFx(force)
-                    else -> {
+                    "gold" -> {
                         if (fx.isEmpty()) {
                             runCatching { loadFx(force) }
                         }
                         loadGold(force)
                     }
+                    else -> loadCrypto(force)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -458,16 +516,17 @@ fun PricesScreen(vm: GNetViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         UtilityPageHeader(
-            title = "Prices",
-            info = "Crypto (CoinGecko, or Binance public data), " +
-                "currency (Frankfurter/ECB plus ExchangeRate-API " +
-                "for IRR and others) and gold/silver spot " +
-                "(gold-api.com). Free, no API key. Use Sitra on " +
-                "routes requests through the relay and selected " +
-                "outbound; off is direct. Results are cached on " +
-                "the device and stale cache is shown if a " +
-                "refresh fails. IRR is the free-market rate; " +
-                "toman = IRR / 10.",
+            title = t("Prices"),
+            info = "Dollar: TGJU free-market price in toman " +
+                "and rial (1 toman = 10 rial); ExchangeRate-API " +
+                "IRR is only a labelled fallback. Crypto " +
+                "(CoinGecko, or Binance public data), currency " +
+                "(Frankfurter/ECB plus ExchangeRate-API) and " +
+                "gold/silver spot (gold-api.com). Free, no API " +
+                "key. Use Sitra on routes requests through the " +
+                "relay and selected outbound; off is direct. " +
+                "Results are cached on the device and stale " +
+                "cache is shown if a refresh fails.",
         ) {
             IconButton(
                 onClick = { load(true) },
@@ -479,6 +538,97 @@ fun PricesScreen(vm: GNetViewModel) {
                 )
             }
         }
+        // Dollar hero: always visible, whatever the tab.
+        RelayCard {
+            Column(
+                Modifier.fillMaxWidth().padding(
+                    horizontal = 16.dp, vertical = 12.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        t("US dollar (free market)"),
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    SmallChip("USD/IRR")
+                }
+                val d = dollar
+                val fallbackIrr = fx.firstOrNull {
+                    it.code == "IRR"
+                }?.perUsd
+                when {
+                    d != null -> {
+                        Text(
+                            fmtRate(d.rial / 10) + " " +
+                                t("toman"),
+                            style = MaterialTheme.typography
+                                .headlineSmall.copy(
+                                    fontFamily = GeistMono,
+                                ),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "1 USD = " + fmtRate(d.rial) + " " +
+                                t("rial") + " (IRR)" +
+                                (d.changePct?.let { pct ->
+                                    " · " +
+                                        (if (pct >= 0) "+" else "") +
+                                        "%.2f%%".format(
+                                            Locale.US, pct,
+                                        )
+                                } ?: ""),
+                            style = MaterialTheme.typography
+                                .bodyMedium,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                        Text(
+                            t("Source") + ": " + d.source +
+                                if (d.dateLabel.isNotBlank()) {
+                                    " · " + d.dateLabel
+                                } else "",
+                            style = MaterialTheme.typography
+                                .bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    fallbackIrr != null -> {
+                        Text(
+                            fmtRate(fallbackIrr / 10) + " " +
+                                t("toman"),
+                            style = MaterialTheme.typography
+                                .headlineSmall.copy(
+                                    fontFamily = GeistMono,
+                                ),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "1 USD = " + fmtRate(fallbackIrr) +
+                                " " + t("rial") + " (IRR) · " +
+                                t("Source") +
+                                ": ExchangeRate-API " +
+                                "(TGJU unreachable; may lag " +
+                                "the free market)",
+                            style = MaterialTheme.typography
+                                .bodySmall,
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                        )
+                    }
+                    else -> Text(
+                        if (busy) "…" else "—",
+                        style = MaterialTheme.typography
+                            .headlineSmall,
+                        color = MaterialTheme.colorScheme
+                            .onSurfaceVariant,
+                    )
+                }
+            }
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(
                 "crypto" to "Crypto",
@@ -488,14 +638,14 @@ fun PricesScreen(vm: GNetViewModel) {
                 FilterChip(
                     selected = tab == id,
                     onClick = { tab = id },
-                    label = { Text(label) },
+                    label = { Text(t(label)) },
                 )
             }
         }
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
-            label = { Text("Search") },
+            label = { Text(t("Search")) },
             leadingIcon = {
                 Icon(Icons.Outlined.Search, contentDescription = null)
             },
@@ -520,7 +670,7 @@ fun PricesScreen(vm: GNetViewModel) {
                     FilterChip(
                         selected = watchOnly,
                         onClick = { watchOnly = !watchOnly },
-                        label = { Text("Watchlist") },
+                        label = { Text(t("Watchlist")) },
                     )
                     FilterChip(
                         selected = cryptoSource == "coingecko",
@@ -760,7 +910,7 @@ fun PricesScreen(vm: GNetViewModel) {
                 OutlinedTextField(
                     value = amountText,
                     onValueChange = { amountText = it },
-                    label = { Text("Amount in USD") },
+                    label = { Text(t("Amount in USD")) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -800,7 +950,11 @@ fun PricesScreen(vm: GNetViewModel) {
                                         ),
                                 )
                                 Text(
-                                    FX_NAMES[rate.code] ?: rate.source,
+                                    (FX_NAMES[rate.code]
+                                        ?: rate.source) +
+                                        if (rate.code == "IRR") {
+                                            " · " + rate.source
+                                        } else "",
                                     style = MaterialTheme.typography
                                         .bodySmall,
                                     color = MaterialTheme.colorScheme
@@ -913,7 +1067,7 @@ fun PricesScreen(vm: GNetViewModel) {
                         }
                     }
                 }
-                SectionLabel("Sources")
+                SectionLabel(t("Sources"))
                 Text(
                     "Spot: gold-api.com. Tokenised gold " +
                         "(XAUT/PAXG) via CoinGecko as a " +

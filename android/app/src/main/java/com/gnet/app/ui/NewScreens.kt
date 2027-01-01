@@ -314,7 +314,7 @@ fun AboutScreen(settings: GNetSettings) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "Sitra 0.22.0",
+                    "Sitra 1.0.0",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -356,13 +356,26 @@ fun AboutScreen(settings: GNetSettings) {
         // Same checker as Settings > Updates (release check,
         // download, install), reachable from About too.
         UpdateSection(settings)
-        SectionLabel("Telegram")
+        // Backend code, embedded verbatim from the repo root
+        // files (assets/code/Code.gs + worker.js; keep in sync
+        // on every backend change). Cards are lazy: nothing is
+        // read until View/Copy/Save is tapped.
+        SectionLabel(t("Backend code"))
+        CodeAssetCard(
+            title = "Code.gs (Apps Script relay)",
+            assetName = "code/Code.gs",
+        )
+        CodeAssetCard(
+            title = "worker.js (Cloudflare Worker)",
+            assetName = "code/worker.js",
+        )
+        SectionLabel(t("Telegram"))
         CodeAssetCard(
             title = "termux_telegram_session.py (Termux session)",
             assetName = "code/termux_telegram_session.py",
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
-            SectionLabel("Credits", Modifier.weight(1f))
+            SectionLabel(t("Credits"), Modifier.weight(1f))
             InfoButton(
                 "Credits",
                 "Inspired by MasterHttpRelayVPN / mhrv-rs " +
@@ -376,9 +389,8 @@ fun AboutScreen(settings: GNetSettings) {
 }
 
 /**
- * Process-wide cache for the About tab's embedded code asset
- * (Termux session script; the build/deployment code previews and
- * their assets were removed — the GitHub repo carries those).
+ * Process-wide cache for the About tab's embedded code assets
+ * (Code.gs, worker.js, Termux session script).
  * Nothing is read until the user taps View/Copy/Save on the card,
  * and a loaded file stays cached for the process.
  */
@@ -491,7 +503,7 @@ private fun CodeAssetCard(title: String, assetName: String) {
                 loading -> CircularProgressIndicator(
                     Modifier.size(16.dp),
                 )
-                loadFailed -> SmallChip("Could not load — tap to retry")
+                loadFailed -> SmallChip(t("Could not load — tap to retry"))
                 meta != null -> SmallChip(meta)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -511,7 +523,7 @@ private fun CodeAssetCard(title: String, assetName: String) {
                         Modifier.size(16.dp),
                     )
                     Spacer(Modifier.size(6.dp))
-                    Text(if (copied) "Copied" else "Copy code")
+                    Text(if (copied) t("Copied") else t("Copy code"))
                 }
                 OutlinedButton(
                     shape = PillShape,
@@ -524,7 +536,7 @@ private fun CodeAssetCard(title: String, assetName: String) {
                         }
                     },
                     modifier = Modifier.weight(1f),
-                ) { Text(if (expanded) "Hide" else "View") }
+                ) { Text(if (expanded) t("Hide") else t("View")) }
             }
             OutlinedButton(
                 shape = PillShape,
@@ -539,7 +551,7 @@ private fun CodeAssetCard(title: String, assetName: String) {
                     Modifier.size(16.dp),
                 )
                 Spacer(Modifier.size(6.dp))
-                Text(if (saved) "Saved" else "Save file")
+                Text(if (saved) t("Saved") else t("Save file"))
             }
             AnimatedVisibility(
                 visible = expanded && code != null,
@@ -551,6 +563,11 @@ private fun CodeAssetCard(title: String, assetName: String) {
                 // Lazy lines: a single Text of the whole file
                 // (worker.js is ~3k lines) lays out every line up
                 // front; only visible lines compose here.
+                androidx.compose.runtime.CompositionLocalProvider(
+                    androidx.compose.ui.platform.LocalLayoutDirection
+                        provides androidx.compose.ui.unit
+                            .LayoutDirection.Ltr,
+                ) {
                 LazyColumn(
                     Modifier.fillMaxWidth().heightIn(max = 420.dp),
                 ) {
@@ -561,6 +578,7 @@ private fun CodeAssetCard(title: String, assetName: String) {
                             fontFamily = FontFamily.Monospace,
                         )
                     }
+                }
                 }
             }
         }

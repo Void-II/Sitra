@@ -201,6 +201,9 @@ data class GNetSettings(
     /** One-time VPN-tab setup card discarded; never shown again
      *  once true (hot/plain persisted flag). */
     val setupCardDismissed: Boolean = false,
+    /** UI language: "en" or "fa" (Persian, RTL). Default English;
+     *  a stored choice is kept across updates. */
+    val language: String = "en",
 ) {
     fun useGnetFor(utility: String): Boolean =
         utilityUseGnet[utility] ?: true
@@ -284,6 +287,7 @@ data class GNetSettings(
         })
         put("pythonPreload", pythonPreload)
         put("setupCardDismissed", setupCardDismissed)
+        put("language", language)
         put("scriptLabels", JSONObject().apply {
             scriptLabels.forEach { (k, v) -> put(k, v) }
         })
@@ -423,6 +427,8 @@ data class GNetSettings(
                 pythonPreload = json.optBoolean("pythonPreload", true),
                 setupCardDismissed =
                     json.optBoolean("setupCardDismissed", false),
+                language = json.optString("language")
+                    .takeIf { it == "fa" || it == "en" } ?: "en",
                 scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
                     obj.keys().asSequence()
                         .map { it to obj.optString(it) }
