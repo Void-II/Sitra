@@ -41,6 +41,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -75,12 +78,14 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -107,6 +112,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
@@ -129,6 +135,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.airbnb.lottie.compose.LottieAnimation
 import com.airbnb.lottie.compose.LottieCompositionSpec
@@ -143,6 +150,8 @@ import com.gnet.app.telegram.TgAuth
 import com.gnet.app.telegram.TgChat
 import com.gnet.app.telegram.TgMedia
 import com.gnet.app.telegram.TgMessage
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import java.io.File
 import java.util.zip.GZIPInputStream
 import java.text.SimpleDateFormat
@@ -1146,8 +1155,30 @@ fun TelegramScreen(vm: GNetViewModel) {
 
 // ── Chat view ────────────────────────────────────────────────────
 
-private val CommonReactions =
-    listOf("👍", "❤️", "🔥", "😁", "😢", "🙏", "👎", "🎉")
+/**
+ * Telegram's full standard reaction set (the 73 emoji of
+ * ReactionTypeEmoji, in Telegram's order). Display forms carry
+ * U+FE0F where the bare codepoint would render as text; the
+ * canonical form sent to Telegram strips it (see
+ * [canonicalReaction]). Chats may restrict reactions further —
+ * the server then rejects, same as before.
+ */
+private val TelegramReactions = listOf(
+    "❤️", "👍", "👎", "🔥", "🥰", "👏", "😁", "🤔",
+    "🤯", "😱", "🤬", "😢", "🎉", "🤩", "🤮", "💩",
+    "🙏", "👌", "🕊️", "🤡", "🥱", "🥴", "😍", "🐳",
+    "❤️‍🔥", "🌚", "🌭", "💯", "🤣", "⚡️", "🍌", "🏆",
+    "💔", "🤨", "😐", "🍓", "🍾", "💋", "🖕", "😈",
+    "😴", "😭", "🤓", "👻", "👨‍💻", "👀", "🎃", "🙈",
+    "😇", "😨", "🤝", "✍️", "🤗", "🫡", "🎅", "🎄",
+    "☃️", "💅", "🤪", "🗿", "🆒", "💘", "🙉", "🦄",
+    "😘", "💊", "🙊", "😎", "👾", "🤷‍♂️", "🤷", "🤷‍♀️",
+    "😡",
+)
+
+/** Canonical reaction string: no variation selectors. */
+private fun canonicalReaction(emoji: String): String =
+    emoji.replace("\uFE0F", "")
 
 @Composable
 private fun TelegramChatView(chat: TgChat) {
@@ -1301,6 +1332,9 @@ private fun TelegramChatView(chat: TgChat) {
                 }
             }
         }
+        val reversedMessages = remember(messages) {
+            messages.asReversed()
+        }
         Box(Modifier.weight(1f)) {
             LazyColumn(
                 state = listState,
@@ -1310,7 +1344,7 @@ private fun TelegramChatView(chat: TgChat) {
                 contentPadding = PaddingValues(vertical = 6.dp),
             ) {
                 items(
-                    messages.asReversed(),
+                    reversedMessages,
                     key = { it.id },
                 ) { message ->
                     MessageBubble(
@@ -1543,6 +1577,83 @@ private fun ChatAvatar(
     }
 }
 
+/**
+ * Bubble colors with guaranteed-readable text. The outgoing bubble
+ * sits on primaryContainer but used to draw text/time/links in
+ * onSurface/onSurfaceVariant/primary — none of them the container's
+ * on-color — so with a white (or yellow/green) accent own messages
+ * washed out (time as low as 1.6:1, links 1.3:1 in the worst hue).
+ * Every foreground here is [readableOn]-adjusted against the exact
+ * background it sits on, so text, muted/time, links, quote and
+ * reaction labels all reach WCAG AA 4.5:1 for any accent in
+ * light/dark/AMOLED (verified by sweeping all hues in a script).
+ */
+private data class BubblePalette(
+    val background: Color,
+    val text: Color,
+    val muted: Color,
+    val link: Color,
+    val quoteBackground: Color,
+    val quoteText: Color,
+    val quoteSender: Color,
+    val reactionBackground: Color,
+    val reactionText: Color,
+    val chosenReactionBackground: Color,
+    val chosenReactionText: Color,
+)
+
+@Composable
+private fun rememberBubblePalette(outgoing: Boolean): BubblePalette {
+    val scheme = MaterialTheme.colorScheme
+    return remember(scheme, outgoing) {
+        val background = if (outgoing) {
+            scheme.primaryContainer
+        } else {
+            scheme.surface
+        }
+        val text = readableOn(
+            background,
+            if (outgoing) {
+                scheme.onPrimaryContainer
+            } else {
+                scheme.onSurface
+            },
+        )
+        val muted = readableOn(
+            background,
+            lerp(
+                if (outgoing) {
+                    scheme.onPrimaryContainer
+                } else {
+                    scheme.onSurfaceVariant
+                },
+                background,
+                0.15f,
+            ),
+        )
+        val link = readableOn(background, scheme.primary)
+        val quoteBackground = lerp(background, text, 0.08f)
+        val reactionBackground = lerp(background, text, 0.10f)
+        BubblePalette(
+            background = background,
+            text = text,
+            muted = muted,
+            link = link,
+            quoteBackground = quoteBackground,
+            quoteText = readableOn(quoteBackground, muted),
+            quoteSender = readableOn(quoteBackground, link),
+            reactionBackground = reactionBackground,
+            reactionText = readableOn(
+                reactionBackground, scheme.onSurfaceVariant,
+            ),
+            chosenReactionBackground = scheme.primary,
+            chosenReactionText = readableOn(
+                scheme.primary, scheme.onPrimary,
+            ),
+        )
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageBubble(
@@ -1553,7 +1664,15 @@ private fun MessageBubble(
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val downloading by TelegramManager.downloading.collectAsState()
+    // Only this message's downloading flag: collecting the whole
+    // set recomposed every visible bubble on any download change.
+    val downloading by remember(message.id) {
+        TelegramManager.downloading
+            .map { message.id in it }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = message.id in TelegramManager.downloading.value,
+    )
     var showActions by remember(message.id) { mutableStateOf(false) }
     var showQuote by remember(message.id) { mutableStateOf(false) }
     var showForward by remember(message.id) { mutableStateOf(false) }
@@ -1567,26 +1686,58 @@ private fun MessageBubble(
                 Column(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
+                    // Full standard reaction set, scrollable grid.
+                    // Tapping my current reaction removes it
+                    // (toggle, same as the reaction chips on the
+                    // bubble); tapping another switches to it.
+                    val chosenReaction = message.reactions
+                        .firstOrNull { it.chosen }?.emoji
+                        ?.let(::canonicalReaction)
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(8),
+                        modifier = Modifier.fillMaxWidth()
+                            .height(200.dp),
                         horizontalArrangement =
-                            Arrangement.SpaceBetween,
+                            Arrangement.spacedBy(2.dp),
+                        verticalArrangement =
+                            Arrangement.spacedBy(2.dp),
                     ) {
-                        CommonReactions.forEach { emoji ->
-                            Text(
-                                emoji,
-                                style = MaterialTheme.typography
-                                    .titleLarge,
-                                modifier = Modifier
-                                    .clip(PillShape)
+                        gridItems(TelegramReactions) { emoji ->
+                            val chosen = chosenReaction ==
+                                canonicalReaction(emoji)
+                            Box(
+                                Modifier.clip(CircleShape)
+                                    .background(
+                                        if (chosen) {
+                                            MaterialTheme.colorScheme
+                                                .primaryContainer
+                                        } else {
+                                            Color.Transparent
+                                        },
+                                    )
                                     .clickable {
                                         showActions = false
                                         TelegramManager.react(
-                                            message.id, emoji,
+                                            message.id,
+                                            if (chosen) {
+                                                ""
+                                            } else {
+                                                canonicalReaction(
+                                                    emoji,
+                                                )
+                                            },
                                         )
                                     }
-                                    .padding(6.dp),
-                            )
+                                    .padding(vertical = 6.dp),
+                                contentAlignment =
+                                    Alignment.Center,
+                            ) {
+                                Text(
+                                    emoji,
+                                    fontSize = 22.sp,
+                                    maxLines = 1,
+                                )
+                            }
                         }
                     }
                     if (message.reactions.any { it.chosen }) {
@@ -1818,18 +1969,18 @@ private fun MessageBubble(
             Arrangement.Start
         },
     ) {
+        val palette = rememberBubblePalette(message.outgoing)
         RelayCard(
             modifier = Modifier.fillMaxWidth(0.88f)
                 .combinedClickable(
                     onClick = {},
                     onLongClick = { showActions = true },
                 ),
-            containerColor = if (message.outgoing) {
-                MaterialTheme.colorScheme.primaryContainer
-            } else {
-                MaterialTheme.colorScheme.surface
-            },
+            containerColor = palette.background,
         ) {
+          CompositionLocalProvider(
+            LocalContentColor provides palette.text,
+          ) {
             Column(
                 Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1841,7 +1992,7 @@ private fun MessageBubble(
                         message.senderName,
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = palette.link,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth()
@@ -1858,8 +2009,7 @@ private fun MessageBubble(
                     Text(
                         "Forwarded from ${message.forwardFrom}",
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
+                        color = palette.muted,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -1868,10 +2018,7 @@ private fun MessageBubble(
                     Row(
                         Modifier.fillMaxWidth()
                             .clip(CardShape)
-                            .background(
-                                MaterialTheme.colorScheme
-                                    .surfaceVariant,
-                            )
+                            .background(palette.quoteBackground)
                             .padding(
                                 horizontal = 8.dp, vertical = 6.dp,
                             ),
@@ -1881,10 +2028,7 @@ private fun MessageBubble(
                         Box(
                             Modifier.width(3.dp).height(34.dp)
                                 .clip(PillShape)
-                                .background(
-                                    MaterialTheme.colorScheme
-                                        .primary,
-                                ),
+                                .background(palette.quoteSender),
                         )
                         Column(Modifier.weight(1f)) {
                             Text(
@@ -1893,8 +2037,7 @@ private fun MessageBubble(
                                 style = MaterialTheme.typography
                                     .labelMedium,
                                 fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme
-                                    .primary,
+                                color = palette.quoteSender,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
@@ -1904,8 +2047,7 @@ private fun MessageBubble(
                                 },
                                 style = MaterialTheme.typography
                                     .bodySmall,
-                                color = MaterialTheme.colorScheme
-                                    .onSurfaceVariant,
+                                color = palette.quoteText,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.fillMaxWidth(),
@@ -1917,11 +2059,12 @@ private fun MessageBubble(
                     MediaContent(
                         message = message,
                         media = media,
-                        downloading = message.id in downloading,
+                        downloading = downloading,
+                        palette = palette,
                     )
                 }
                 if (message.text.isNotBlank()) {
-                    FormattedText(message) {
+                    FormattedText(message, palette) {
                         showActions = true
                     }
                 }
@@ -1934,16 +2077,13 @@ private fun MessageBubble(
                             Surface(
                                 shape = PillShape,
                                 color = if (reaction.chosen) {
-                                    MaterialTheme.colorScheme
-                                        .primary
+                                    palette.chosenReactionBackground
                                 } else {
-                                    MaterialTheme.colorScheme
-                                        .surfaceVariant
+                                    palette.reactionBackground
                                 },
                                 border = BorderStroke(
                                     1.dp,
-                                    MaterialTheme.colorScheme
-                                        .outlineVariant,
+                                    palette.muted.copy(alpha = 0.4f),
                                 ),
                                 modifier = Modifier.clickable {
                                     TelegramManager.react(
@@ -1960,11 +2100,9 @@ private fun MessageBubble(
                                     style = MaterialTheme.typography
                                         .labelMedium,
                                     color = if (reaction.chosen) {
-                                        MaterialTheme.colorScheme
-                                            .onPrimary
+                                        palette.chosenReactionText
                                     } else {
-                                        MaterialTheme.colorScheme
-                                            .onSurfaceVariant
+                                        palette.reactionText
                                     },
                                     modifier = Modifier.padding(
                                         horizontal = 8.dp,
@@ -1999,6 +2137,10 @@ private fun MessageBubble(
                                     }
                                 },
                                 shape = PillShape,
+                                colors = ButtonDefaults
+                                    .outlinedButtonColors(
+                                        contentColor = palette.link,
+                                    ),
                                 modifier = Modifier.weight(1f),
                                 contentPadding = PaddingValues(
                                     horizontal = 6.dp,
@@ -2024,26 +2166,24 @@ private fun MessageBubble(
                         Icon(
                             Icons.Outlined.Visibility, "Views",
                             modifier = Modifier.size(13.dp),
-                            tint = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
+                            tint = palette.muted,
                         )
                         Text(
                             "${message.views}",
                             style = MaterialTheme.typography
                                 .labelSmall,
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
+                            color = palette.muted,
                         )
                     }
                     Spacer(Modifier.weight(1f))
                     Text(
                         formatTime(message.date),
                         style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
+                        color = palette.muted,
                     )
                 }
             }
+          }
         }
     }
 }
@@ -2064,10 +2204,19 @@ private fun MediaContent(
     message: TgMessage,
     media: TgMedia,
     downloading: Boolean,
+    palette: BubblePalette,
 ) {
     val context = LocalContext.current
-    val downloadProgress by TelegramManager.downloadProgress
-        .collectAsState()
+    // Only this message's progress entry: collecting the whole map
+    // recomposed every media bubble on each progress tick.
+    val progressState by remember(message.id) {
+        TelegramManager.downloadProgress
+            .map { it[message.id] }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = TelegramManager.downloadProgress.value[message.id],
+    )
+    val progress = progressState
     val localPath = message.localPath
     val isTgs = media.kind == "sticker_tgs" ||
         localPath?.endsWith(".tgs", true) == true
@@ -2173,8 +2322,7 @@ private fun MediaContent(
                     } else {
                         Text(
                             "Preview unavailable",
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
+                            color = palette.muted,
                             modifier = Modifier.padding(16.dp),
                         )
                     }
@@ -2188,7 +2336,7 @@ private fun MediaContent(
             Text(
                 displayName,
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = palette.muted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f),
@@ -2251,7 +2399,6 @@ private fun MediaContent(
         }
         if (media.emoji.isNotBlank()) add(media.emoji)
     }.joinToString(" · ")
-    val progress = downloadProgress[message.id]
     val playingThis = localPath != null &&
         TgAudioPlayer.current?.path == localPath &&
         TgAudioPlayer.isPlaying
@@ -2291,8 +2438,7 @@ private fun MediaContent(
                     Text(
                         details,
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme
-                            .onSurfaceVariant,
+                        color = palette.muted,
                         maxLines = 1,
                     )
                 }
@@ -2309,8 +2455,7 @@ private fun MediaContent(
                                 .labelMedium.copy(
                                     fontFamily = GeistMono,
                                 ),
-                            color = MaterialTheme.colorScheme
-                                .onSurfaceVariant,
+                            color = palette.muted,
                         )
                     } else {
                         // No progress entry yet: indeterminate.
@@ -2393,17 +2538,15 @@ private fun MediaContent(
                     },
                     modifier = Modifier.fillMaxWidth()
                         .height(4.dp).clip(PillShape),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme
-                        .surfaceVariant,
+                    color = palette.link,
+                    trackColor = palette.quoteBackground,
                 )
             } else {
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxWidth()
                         .height(4.dp).clip(PillShape),
-                    color = MaterialTheme.colorScheme.primary,
-                    trackColor = MaterialTheme.colorScheme
-                        .surfaceVariant,
+                    color = palette.link,
+                    trackColor = palette.quoteBackground,
                 )
             }
             Text(
@@ -2427,7 +2570,7 @@ private fun MediaContent(
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontFamily = GeistMono,
                 ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = palette.muted,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -2779,6 +2922,7 @@ private fun MediaViewer(viewer: TelegramManager.Viewer) {
 @Composable
 private fun FormattedText(
     message: TgMessage,
+    palette: BubblePalette,
     onLongPress: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -2789,9 +2933,9 @@ private fun FormattedText(
     var linkMenu by remember(message.id) {
         mutableStateOf<String?>(null)
     }
-    val linkColor = MaterialTheme.colorScheme.primary
-    val quoteBg = MaterialTheme.colorScheme.surfaceVariant
-    val spoilerBg = MaterialTheme.colorScheme.onSurfaceVariant
+    val linkColor = palette.link
+    val quoteBg = palette.quoteBackground
+    val spoilerBg = palette.muted
     // No entities arrived (e.g. an echo of our own formatted
     // send): render the composer markers ourselves instead of
     // showing them raw. Its link/code spans carry the same
@@ -2913,7 +3057,7 @@ private fun FormattedText(
         firstStrongDirection(message.text)
     }
     val style = MaterialTheme.typography.bodyMedium.copy(
-        color = MaterialTheme.colorScheme.onSurface,
+        color = palette.text,
         textAlign = TextAlign.Start,
     )
     var layoutResult by remember(message.id) {

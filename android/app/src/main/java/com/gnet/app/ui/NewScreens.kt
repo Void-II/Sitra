@@ -18,6 +18,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -43,7 +45,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,7 +60,9 @@ import androidx.compose.ui.unit.dp
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 
 private val NewFieldShape = RoundedCornerShape(14.dp)
 
@@ -155,7 +159,7 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
                     false -> SmallChip("Not installed yet")
                     null -> SmallChip("Checking…")
                 }
-                TextButton(onClick = { vm.refreshCaInstalled() }) {
+                TextButton(onClick = { vm.refreshCaInstalled(force = true) }) {
                     Text("Check again")
                 }
             }
@@ -306,7 +310,7 @@ fun AboutScreen(settings: GNetSettings) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "Sitra 0.18.2",
+                    "Sitra 0.19.0",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -344,7 +348,7 @@ fun AboutScreen(settings: GNetSettings) {
                     "under VPN, then Setup, then Deployments. Save " +
                     "and install the CA under Setup, then CA " +
                     "Certificate.\n\n" +
-                    "Codes below are as of this app version (0.18.2).",
+                    "Codes below are as of this app version (0.19.0).",
             )
         }
         SectionLabel("Related codes")
@@ -397,13 +401,51 @@ fun AboutScreen(settings: GNetSettings) {
     }
 }
 
+/**
+ * Process-wide cache for the About tab's embedded code assets.
+ * Nothing is read until the user taps View/Copy/Save on a card:
+ * eagerly reading all eight files (188 KB, worker.js alone 122 KB)
+ * on About entry — and re-deriving line/byte counts from the full
+ * text on every recomposition — made the tab jank for content most
+ * visits never open. A loaded file stays cached for the process, so
+ * repeat taps and tab revisits are instant.
+ */
+private object CodeAssetCache {
+    private val cache = ConcurrentHashMap<String, String>()
+
+    fun peek(assetName: String): String? = cache[assetName]
+
+    suspend fun load(
+        assets: android.content.res.AssetManager,
+        assetName: String,
+    ): String? {
+        cache[assetName]?.let { return it }
+        val text = withContext(Dispatchers.IO) {
+            runCatching {
+                assets.open(assetName).bufferedReader()
+                    .use { it.readText() }
+            }.getOrNull()
+        }
+        if (text != null) cache[assetName] = text
+        return text
+    }
+}
+
 @Composable
 private fun CodeAssetCard(title: String, assetName: String) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
     var expanded by remember { mutableStateOf(false) }
     var copied by remember { mutableStateOf(false) }
     var saved by remember { mutableStateOf(false) }
+    // Null until first View/Copy/Save tap (or a cache hit from an
+    // earlier visit); composing the card reads nothing.
+    var code by remember(assetName) {
+        mutableStateOf(CodeAssetCache.peek(assetName))
+    }
+    var loading by remember(assetName) { mutableStateOf(false) }
+    var loadFailed by remember(assetName) { mutableStateOf(false) }
     val fileName = assetName.substringAfterLast('/')
     val mimeType = when {
         fileName.endsWith(".yml") || fileName.endsWith(".yaml") ->
@@ -416,24 +458,51 @@ private fun CodeAssetCard(title: String, assetName: String) {
             "text/javascript"
         else -> "text/plain"
     }
-    val code by produceState<String?>(initialValue = null, assetName) {
-        value = withContext(Dispatchers.IO) {
-            runCatching {
-                context.assets.open(assetName).bufferedReader()
-                    .use { it.readText() }
-            }.getOrNull()
+    // Load on demand (IO + cache), then run the tap's action with
+    // the text. A failed load leaves the buttons enabled to retry.
+    fun withCode(action: (String) -> Unit) {
+        code?.let { action(it); return }
+        if (loading) return
+        loading = true
+        loadFailed = false
+        scope.launch {
+            val loaded = CodeAssetCache.load(context.assets, assetName)
+            loading = false
+            if (loaded == null) {
+                loadFailed = true
+            } else {
+                code = loaded
+                action(loaded)
+            }
         }
     }
     val saveLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument(mimeType),
     ) { uri ->
         if (uri != null) {
-            saved = runCatching {
-                context.contentResolver.openOutputStream(uri)?.use {
-                    it.write((code ?: "").toByteArray())
-                } != null
-            }.getOrDefault(false)
+            val text = code
+            if (text != null) {
+                scope.launch {
+                    saved = withContext(Dispatchers.IO) {
+                        runCatching {
+                            context.contentResolver
+                                .openOutputStream(uri)?.use {
+                                    it.write(text.toByteArray())
+                                } != null
+                        }.getOrDefault(false)
+                    }
+                }
+            }
         }
+    }
+    // Line/byte counts and preview lines derived once per loaded
+    // text, not from the full string on every recomposition.
+    val meta = remember(code) {
+        code?.let { "${it.count { ch -> ch == '\n' } + 1} lines · " +
+            "${it.toByteArray().size / 1024} KB" }
+    }
+    val previewLines = remember(code, expanded) {
+        if (expanded) code?.lines() ?: emptyList() else emptyList()
     }
     RelayCard {
         Column(
@@ -446,19 +515,19 @@ private fun CodeAssetCard(title: String, assetName: String) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            when (val c = code) {
-                null -> CircularProgressIndicator(Modifier.size(16.dp))
-                else -> SmallChip(
-                    "${c.lines().size} lines · " +
-                        "${c.toByteArray().size / 1024} KB",
+            when {
+                loading -> CircularProgressIndicator(
+                    Modifier.size(16.dp),
                 )
+                loadFailed -> SmallChip("Could not load — tap to retry")
+                meta != null -> SmallChip(meta)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     shape = PillShape,
-                    enabled = code != null,
+                    enabled = !loading,
                     onClick = {
-                        code?.let {
+                        withCode {
                             clipboard.setText(AnnotatedString(it))
                             copied = true
                         }
@@ -474,15 +543,23 @@ private fun CodeAssetCard(title: String, assetName: String) {
                 }
                 OutlinedButton(
                     shape = PillShape,
-                    enabled = code != null,
-                    onClick = { expanded = !expanded },
+                    enabled = !loading,
+                    onClick = {
+                        if (expanded) {
+                            expanded = false
+                        } else {
+                            withCode { expanded = true }
+                        }
+                    },
                     modifier = Modifier.weight(1f),
                 ) { Text(if (expanded) "Hide" else "View") }
             }
             OutlinedButton(
                 shape = PillShape,
-                enabled = code != null,
-                onClick = { saveLauncher.launch(fileName) },
+                enabled = !loading,
+                onClick = {
+                    withCode { saveLauncher.launch(fileName) }
+                },
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 androidx.compose.material3.Icon(
@@ -499,14 +576,20 @@ private fun CodeAssetCard(title: String, assetName: String) {
                 exit = fadeOut(tween(durationMillis = 180)) +
                     shrinkVertically(tween(durationMillis = 180)),
             ) {
-                Text(
-                    code ?: "",
-                    style = MaterialTheme.typography.bodySmall,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.fillMaxWidth()
-                        .heightIn(max = 420.dp)
-                        .verticalScroll(rememberScrollState()),
-                )
+                // Lazy lines: a single Text of the whole file
+                // (worker.js is ~3k lines) lays out every line up
+                // front; only visible lines compose here.
+                LazyColumn(
+                    Modifier.fillMaxWidth().heightIn(max = 420.dp),
+                ) {
+                    items(previewLines) { line ->
+                        Text(
+                            line.ifEmpty { " " },
+                            style = MaterialTheme.typography.bodySmall,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                    }
+                }
             }
         }
     }

@@ -107,12 +107,16 @@ import androidx.compose.ui.unit.dp
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.Mode
+import com.gnet.app.data.ScriptStatus
 import com.gnet.app.data.Stats
 import com.gnet.app.data.StatsStore
 import com.gnet.app.data.TrafficTotalsStore
 import com.gnet.app.service.ProxyService
 import com.gnet.app.telegram.TelegramManager
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 
 enum class Tab(val label: String, val icon: ImageVector) {
     VPN("VPN", Icons.Outlined.Shield),
@@ -125,8 +129,24 @@ enum class Tab(val label: String, val icon: ImageVector) {
 @Composable
 fun GNetRoot(vm: GNetViewModel) {
     var tab by remember { mutableStateOf(Tab.VPN) }
-    val settings by vm.settings.collectAsState()
-    val stats by StatsStore.stats.collectAsState()
+    // Root collects only the slices it renders/acts on. Collecting
+    // the full settings/stats objects here recomposed the whole
+    // Scaffold (top bar, nav, active tab) on every settings edit
+    // and on every traffic chunk (StatsStore publishes per pipe
+    // chunk while connected) — even on tabs showing neither. The
+    // tab branches below collect full settings themselves, and the
+    // VPN tab samples the live counters.
+    val rootSettings by remember(vm) {
+        vm.settings.map { it.autoConnect to it.vpnMode }
+            .distinctUntilChanged()
+    }.collectAsState(
+        initial = vm.settings.value.autoConnect to
+            vm.settings.value.vpnMode,
+    )
+    val (autoConnect, vpnMode) = rootSettings
+    val running by remember {
+        StatsStore.stats.map { it.running }.distinctUntilChanged()
+    }.collectAsState(initial = StatsStore.stats.value.running)
     val context = LocalContext.current
 
     val vpnPermission = rememberLauncherForActivityResult(
@@ -139,10 +159,10 @@ fun GNetRoot(vm: GNetViewModel) {
     // Auto-connect once per app start (settings load asynchronously, so
     // key on autoConnect flipping true; the flag prevents loops).
     var autoConnectTried by remember { mutableStateOf(false) }
-    LaunchedEffect(settings.autoConnect, stats.running) {
-        if (settings.autoConnect && !autoConnectTried && !stats.running) {
+    LaunchedEffect(autoConnect, running) {
+        if (autoConnect && !autoConnectTried && !running) {
             autoConnectTried = true
-            if (settings.vpnMode) {
+            if (vpnMode) {
                 val intent = VpnService.prepare(context)
                 if (intent != null) vpnPermission.launch(intent)
                 else ProxyService.start(context)
@@ -162,9 +182,9 @@ fun GNetRoot(vm: GNetViewModel) {
     val haptics = LocalHapticFeedback.current
     fun toggleConnection() {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-        if (stats.running) {
+        if (running) {
             ProxyService.stop(context)
-        } else if (settings.vpnMode) {
+        } else if (vpnMode) {
             val intent = VpnService.prepare(context)
             if (intent != null) vpnPermission.launch(intent)
             else ProxyService.start(context)
@@ -182,18 +202,26 @@ fun GNetRoot(vm: GNetViewModel) {
     // here can step chat -> dialogs before anything else. (A
     // BackHandler inside TelegramScreen would be registered later
     // and would wrongly win over the logs overlay.)
-    val tgOpenChatId by TelegramManager.openChatId.collectAsState()
-    val tgProfileOpen by TelegramManager.profileOpen.collectAsState()
-    val tgViewer by TelegramManager.viewer.collectAsState()
+    // Only the three back-stack booleans, combined+distinct: the
+    // raw chat-id/viewer objects changing must not recompose root.
+    val tgBackState by remember {
+        combine(
+            TelegramManager.openChatId,
+            TelegramManager.profileOpen,
+            TelegramManager.viewer,
+        ) { chatId, profile, viewer ->
+            Triple(chatId != null, profile, viewer != null)
+        }.distinctUntilChanged()
+    }.collectAsState(initial = Triple(false, false, false))
+    val (tgChatOpen, tgProfileOpen, tgViewerOpen) = tgBackState
     val viewerOpen = tab == Tab.UTILITIES &&
-        utilityPage == UtilityPage.TELEGRAM && tgViewer != null
+        utilityPage == UtilityPage.TELEGRAM && tgViewerOpen
     // No READY requirement: a chat restored from cache (app
     // restart, or after Stop) is on screen before the client
     // reconnects, and back must still step chat -> dialogs
     // instead of skipping to the utilities list.
     val chatOpen = tab == Tab.UTILITIES &&
-        utilityPage == UtilityPage.TELEGRAM &&
-        tgOpenChatId != null
+        utilityPage == UtilityPage.TELEGRAM && tgChatOpen
     val profileOpen = tab == Tab.UTILITIES &&
         utilityPage == UtilityPage.TELEGRAM && tgProfileOpen
     // System back steps exactly one level up, never skips and
@@ -238,7 +266,7 @@ fun GNetRoot(vm: GNetViewModel) {
                     Icon(
                         Icons.Outlined.PowerSettingsNew,
                         contentDescription =
-                            if (stats.running) "Disconnect"
+                            if (running) "Disconnect"
                             else "Connect",
                         modifier = Modifier.size(24.dp),
                     )
@@ -248,7 +276,7 @@ fun GNetRoot(vm: GNetViewModel) {
         topBar = {
             GNetTopBar(
                 tab = tab,
-                vpnMode = settings.vpnMode,
+                vpnMode = vpnMode,
                 onOpenLogs = { showLogs = true },
             )
         },
@@ -297,19 +325,41 @@ fun GNetRoot(vm: GNetViewModel) {
                 },
                 label = "tabTransition",
             ) { current ->
+                // Only the active tab composes (plus the outgoing
+                // one during the 260ms transition); each branch
+                // collects settings itself so edits recompose the
+                // tab, not the root Scaffold.
                 when (current) {
-                    Tab.VPN -> VpnScreen(vm, settings, stats) {
-                        scriptCaSignal++
-                        tab = Tab.SCRIPT
+                    Tab.VPN -> {
+                        val settings by vm.settings.collectAsState()
+                        VpnScreen(vm, settings, running) {
+                            scriptCaSignal++
+                            tab = Tab.SCRIPT
+                        }
                     }
-                    Tab.SCRIPT -> ScriptScreen(
-                        vm, settings, stats, scriptCaSignal,
-                    )
+                    Tab.SCRIPT -> {
+                        val settings by vm.settings.collectAsState()
+                        val scripts by remember {
+                            StatsStore.stats.map { it.scripts }
+                                .distinctUntilChanged()
+                        }.collectAsState(
+                            initial = StatsStore.stats.value.scripts,
+                        )
+                        ScriptScreen(
+                            vm, settings, scripts, scriptCaSignal,
+                        )
+                    }
                     Tab.UTILITIES -> UtilitiesScreen(
                         vm, utilityPage,
                     ) { utilityPage = it }
-                    Tab.SETTINGS -> SettingsScreen(vm, settings)
-                    Tab.ABOUT -> AboutScreen(settings)
+                    Tab.SETTINGS -> {
+                        val settings by vm.settings.collectAsState()
+                        SettingsScreen(vm, settings)
+                    }
+                    Tab.ABOUT -> {
+                        val settings by vm.settings.collectAsState()
+                        AboutScreen(settings)
+                    }
                 }
             }
         }
@@ -407,14 +457,34 @@ private fun GNetTopBar(
 private fun VpnScreen(
     vm: GNetViewModel,
     settings: GNetSettings,
-    stats: Stats,
+    running: Boolean,
     onOpenCaSettings: () -> Unit,
 ) {
     val busy by vm.busy.collectAsState()
     val probeResults by vm.probeResults.collectAsState()
     val connectionPing by vm.connectionPing.collectAsState()
     val caInstalled by vm.caInstalled.collectAsState()
-    val lifetime by TrafficTotalsStore.totals.collectAsState()
+    // Live counters sampled at 4 Hz instead of collected: the
+    // stores publish on every traffic chunk, and collecting them
+    // recomposed this whole screen per chunk while connected.
+    // [running] still arrives instantly from the root's distinct
+    // flow, so connect/disconnect state never lags the sample.
+    var sampledStats by remember {
+        mutableStateOf(StatsStore.stats.value)
+    }
+    var lifetime by remember {
+        mutableStateOf(TrafficTotalsStore.totals.value)
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(250)
+            val curStats = StatsStore.stats.value
+            if (curStats != sampledStats) sampledStats = curStats
+            val curLifetime = TrafficTotalsStore.totals.value
+            if (curLifetime != lifetime) lifetime = curLifetime
+        }
+    }
+    val stats = sampledStats.copy(running = running)
     LaunchedEffect(Unit) { vm.refreshCaInstalled() }
     // Probe details (HTTP status, byte counts, failure reason) go to
     // Logs; the hero only shows a status dot/check/cross + ms chip.
@@ -808,7 +878,7 @@ private fun VpnScreen(
 private fun ScriptScreen(
     vm: GNetViewModel,
     settings: GNetSettings,
-    stats: Stats,
+    scripts: List<ScriptStatus>,
     expandCaSignal: Int,
 ) {
     val sniResults by vm.sniResults.collectAsState()
@@ -1079,7 +1149,11 @@ private fun ScriptScreen(
                     deploymentsExpanded = !deploymentsExpanded
                 },
             ) {
-                ScriptsScreen(vm, settings, stats, embedded = true)
+                ScriptsScreen(
+                    vm, settings,
+                    remember(scripts) { Stats(scripts = scripts) },
+                    embedded = true,
+                )
             }
             Accordion(
                 title = "Outbounds",

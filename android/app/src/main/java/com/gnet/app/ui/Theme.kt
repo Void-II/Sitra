@@ -215,10 +215,76 @@ private fun Hsl.tone(
     lightness,
 )
 
+/** WCAG contrast ratio between two opaque colors (1.0..21.0). */
+fun Color.contrastRatio(other: Color): Float {
+    val a = luminance()
+    val b = other.luminance()
+    val hi = maxOf(a, b)
+    val lo = minOf(a, b)
+    return (hi + 0.05f) / (lo + 0.05f)
+}
+
+/**
+ * [preferred] adjusted until it reads on [background] at at least
+ * [minRatio] (WCAG AA for normal text by default): returned as-is
+ * when it already passes, otherwise lerped toward black or white —
+ * whichever endpoint contrasts more with [background] — by the
+ * smallest amount that passes. The better of black/white always
+ * reaches ~4.58 against any background, so the default 4.5 is
+ * always attainable while keeping as much of the preferred hue as
+ * the background allows. Scheme role pairs alone do not guarantee
+ * this for every accent (e.g. a white/yellow seed), so text drawn
+ * on accent-derived fills (Telegram bubbles, filled buttons) goes
+ * through here.
+ */
+fun readableOn(
+    background: Color,
+    preferred: Color,
+    minRatio: Float = 4.5f,
+): Color {
+    if (preferred.contrastRatio(background) >= minRatio) {
+        return preferred
+    }
+    val end = if (
+        Color.Black.contrastRatio(background) >=
+        Color.White.contrastRatio(background)
+    ) {
+        Color.Black
+    } else {
+        Color.White
+    }
+    // Contrast grows monotonically along the lerp toward the better
+    // endpoint, so binary-search the smallest passing fraction.
+    var lo = 0f
+    var hi = 1f
+    repeat(24) {
+        val mid = (lo + hi) / 2f
+        if (lerp(preferred, end, mid).contrastRatio(background) >=
+            minRatio
+        ) {
+            hi = mid
+        } else {
+            lo = mid
+        }
+    }
+    return lerp(preferred, end, hi)
+}
+
 /** White content, unless the fill is luminous (e.g. a yellow seed),
- *  where the dark tone of the same hue reads better. */
-private fun onFill(fill: Color, darkTone: Color): Color =
-    if (fill.luminance() > 0.35f) darkTone else Color.White
+ *  where the dark tone of the same hue reads better; either way the
+ *  result is guaranteed AA-readable on the fill (the old luminance
+ *  threshold alone left white text at ~2.7:1 on luminous fills). */
+private fun onFill(fill: Color, darkTone: Color): Color {
+    val preferred = if (
+        Color.White.contrastRatio(fill) >=
+        darkTone.contrastRatio(fill)
+    ) {
+        Color.White
+    } else {
+        darkTone
+    }
+    return readableOn(fill, preferred)
+}
 
 private fun accentLightScheme(seed: Color): ColorScheme {
     val hsl = seed.toHsl()

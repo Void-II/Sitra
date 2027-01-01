@@ -75,6 +75,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -94,6 +95,8 @@ import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.Stats
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.NetworkInterface
 
@@ -902,7 +905,11 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
 
         // Hotspot sharing.
         SectionLabel("Sharing")
-        val lanIp = remember { localLanIp() }
+        // Network-interface enumeration can block; keep it off the
+        // main thread (it ran inline during Settings composition).
+        val lanIp by produceState<String?>(initialValue = null) {
+            value = withContext(Dispatchers.IO) { localLanIp() }
+        }
         SwitchCard(
             "Hotspot sharing",
             "Listen on 0.0.0.0 so hotspot/LAN devices can use the " +
@@ -1597,6 +1604,8 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
                 )
             }
         }
+
+        BackupSection()
 
         SectionLabel("Reset")
         // Reset (About moved to its own tab in v0.7).
@@ -2458,14 +2467,20 @@ fun LogsScreen(showHeader: Boolean = true) {
     var filter by remember { mutableStateOf(LogFilter.ALL) }
     var query by remember { mutableStateOf("") }
 
-    val visible = lines.asReversed().filter { line ->
-        val matchesFilter = when (filter) {
-            LogFilter.ALL -> true
-            LogFilter.WARNINGS -> isWarning(line)
-            LogFilter.INFO -> !isWarning(line)
+    // Filtered once per lines/filter/query change, not on every
+    // recomposition (the ring holds up to 500 lines and LogStore
+    // publishes on each new entry while the overlay is open).
+    val visible = remember(lines, filter, query) {
+        lines.asReversed().filter { line ->
+            val matchesFilter = when (filter) {
+                LogFilter.ALL -> true
+                LogFilter.WARNINGS -> isWarning(line)
+                LogFilter.INFO -> !isWarning(line)
+            }
+            matchesFilter &&
+                (query.isBlank() ||
+                    line.contains(query.trim(), ignoreCase = true))
         }
-        matchesFilter &&
-            (query.isBlank() || line.contains(query.trim(), ignoreCase = true))
     }
 
     Column(

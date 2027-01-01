@@ -27,6 +27,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -50,6 +51,18 @@ data class ConnectionPingState(
 /** Auto-ping cadence while connected: one lightweight relay request
  *  per interval, counted from the previous ping completing. */
 private const val CONNECTION_PING_INTERVAL_MS = 30_000L
+
+/**
+ * Latest settings as the UI sees them, mirrored by [GNetViewModel]
+ * on every load/edit. Lets process-level consumers (the downloader
+ * engine, wired in GNetApp) read current settings without running
+ * a second DataStore collector that re-parses the settings JSON
+ * and re-decrypts the admin key on every change.
+ */
+object CurrentSettings {
+    @Volatile
+    var value: GNetSettings = GNetSettings()
+}
 
 class GNetViewModel(app: Application) : AndroidViewModel(app) {
 
@@ -173,31 +186,69 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun refreshCaInstalled() {
+    // CA state loads lazily on first need (VPN tab warning / CA
+    // section), not in init: generating/loading the CA and scanning
+    // AndroidCAStore (every system cert, encoded-compared) competed
+    // with first frame, and init + the VPN tab each ran the scan.
+    // Single-flight + a short throttle keep tab revisits cheap;
+    // [force] (the CA section's "Check again") always rechecks.
+    private val caCheckInFlight =
+        java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var caCheckedAtMs = 0L
+    @Volatile private var caFingerprintLoaded = false
+
+    fun refreshCaInstalled(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && _caInstalled.value != null &&
+            now - caCheckedAtMs < 15_000
+        ) {
+            return
+        }
+        if (!caCheckInFlight.compareAndSet(false, true)) return
         viewModelScope.launch(Dispatchers.IO) {
-            _caInstalled.value = runCatching { caManager.isCaInstalled() }
-                .getOrDefault(false)
+            try {
+                if (!caFingerprintLoaded) {
+                    // Never let CA generation crash the app;
+                    // surface the failure in Logs and leave the
+                    // fingerprint unset.
+                    _caFingerprint.value = runCatching {
+                        caManager.caFingerprintSha256()
+                    }.onFailure {
+                        LogStore.log(
+                            "ca",
+                            "CA generation failed: ${it.message}",
+                        )
+                    }.getOrNull()
+                    caFingerprintLoaded = true
+                }
+                _caInstalled.value =
+                    runCatching { caManager.isCaInstalled() }
+                        .getOrDefault(false)
+                caCheckedAtMs = System.currentTimeMillis()
+            } finally {
+                caCheckInFlight.set(false)
+            }
         }
     }
 
     init {
         viewModelScope.launch {
-            store.settings.collect { persisted ->
-                // Don't let a stale persisted emission overwrite a
-                // newer optimistic local edit still being debounced.
-                if (System.currentTimeMillis() - localEditAtMs > 1_000) {
-                    _settings.value = persisted
+            // flowOn(IO): the settings flow's map parses the stored
+            // JSON and KeyStore-decrypts the admin key; collecting
+            // it on the main dispatcher did that work on the UI
+            // thread at startup and on every persisted change.
+            store.settings.flowOn(Dispatchers.IO)
+                .collect { persisted ->
+                    // Don't let a stale persisted emission overwrite
+                    // a newer optimistic local edit still being
+                    // debounced.
+                    if (System.currentTimeMillis() - localEditAtMs >
+                        1_000
+                    ) {
+                        _settings.value = persisted
+                        CurrentSettings.value = persisted
+                    }
                 }
-            }
-        }
-        viewModelScope.launch(Dispatchers.IO) {
-            // Never let CA generation crash the app on launch; surface
-            // the failure in Logs and leave the fingerprint unset.
-            _caFingerprint.value = runCatching { caManager.caFingerprintSha256() }
-                .onFailure { LogStore.log("ca", "CA generation failed: ${it.message}") }
-                .getOrNull()
-            _caInstalled.value = runCatching { caManager.isCaInstalled() }
-                .getOrDefault(false)
         }
         // Connection test on VPN/proxy start, then auto-ping every
         // CONNECTION_PING_INTERVAL_MS until disconnect. Lives in the
@@ -222,6 +273,7 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
         val new = transform(settings.value)
         if (new == settings.value) return
         _settings.value = new
+        CurrentSettings.value = new
         localEditAtMs = System.currentTimeMillis()
         ProxyService.applySettings(new)
         saveJob?.cancel()
@@ -236,6 +288,7 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
             runCatching { store.importJson(json) }
                 .onSuccess {
                     _settings.value = it
+                    CurrentSettings.value = it
                     localEditAtMs = System.currentTimeMillis()
                     ProxyService.applySettings(it)
                     LogStore.log("config", "imported")
@@ -669,7 +722,9 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
                 caManager.caFingerprintSha256()
             }.onSuccess {
                 _caFingerprint.value = it
+                caFingerprintLoaded = true
                 _caInstalled.value = false
+                caCheckedAtMs = System.currentTimeMillis()
                 LogStore.log("ca", "CA regenerated — reinstall the new certificate")
             }.onFailure {
                 _caFingerprint.value = null
