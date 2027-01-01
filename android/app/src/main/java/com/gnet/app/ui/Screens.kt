@@ -92,6 +92,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.gnet.app.data.DomainRule
 import com.gnet.app.features.AppLockSection
+import com.gnet.app.features.PythonPreload
 import com.gnet.app.features.UpdateSection
 import com.gnet.app.data.FrontingGroup
 import com.gnet.app.data.GNetSettings
@@ -852,6 +853,17 @@ fun SettingsScreen(vm: GNetViewModel, settings: GNetSettings) {
             "Start the VPN/proxy as soon as Sitra opens.",
             settings.autoConnect,
         ) { v -> vm.update { it.copy(autoConnect = v) } }
+        SwitchCard(
+            "Preload Python",
+            "Warm up the embedded Python/Telethon once, idle " +
+                "after launch, so Telegram opens faster. Uses " +
+                "some memory even if Telegram is never opened. " +
+                "Turning it off applies on next app start.",
+            settings.pythonPreload,
+        ) { v ->
+            vm.update { it.copy(pythonPreload = v) }
+            if (v) PythonPreload.schedule(context, immediate = true)
+        }
         // Local proxy ports.
         SectionLabel("Local proxy ports")
         RelayCard {

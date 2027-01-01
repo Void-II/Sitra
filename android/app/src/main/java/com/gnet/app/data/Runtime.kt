@@ -110,6 +110,13 @@ object LogStore {
     private val recent = LinkedHashMap<String, Recent>()
 
     fun log(tag: String, message: String) {
+        // Redact at the sink, before dedupe/storage, so no caller
+        // (Kotlin or Python via the bridge) can leak a token, key,
+        // session, password, keyed URL, UUID or phone number into
+        // the Logs tab / shared log text, and the raw secret never
+        // sits in the dedupe map either. See LogRedactor.
+        val tag = LogRedactor.redact(tag)
+        val message = LogRedactor.redact(message)
         synchronized(lock) {
             val now = System.currentTimeMillis()
             val key = "$tag\u0000$message"
@@ -265,8 +272,11 @@ object StatsStore {
         // Details belong in Logs, not in the UI (v0.7.1): every error
         // that used to surface as on-screen debug text is logged here,
         // at the single choke point, even when the caller didn't log.
-        LogStore.log("error", message)
-        latestError = message
+        // Redacted once here too: latestError is UI-visible state,
+        // not just a log line (LogStore re-redacts, which is a no-op).
+        val safe = LogRedactor.redact(message)
+        LogStore.log("error", safe)
+        latestError = safe
         publishNow()
     }
 

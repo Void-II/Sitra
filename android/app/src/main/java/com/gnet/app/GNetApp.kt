@@ -5,6 +5,7 @@ import com.gnet.app.ca.CaManager
 import com.gnet.app.data.QuotaStore
 import com.gnet.app.data.SiteStats
 import com.gnet.app.download.DownloadManager
+import com.gnet.app.features.PythonPreload
 import com.gnet.app.ui.CurrentSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -16,9 +17,11 @@ class GNetApp : Application() {
         // Heavy startup work off the main thread: BouncyCastle
         // provider install, SharedPreferences ledger loads, download
         // store load. All are idempotent/thread-safe and merge
-        // pre-init state. Nothing here blocks first frame, and
-        // Chaquopy/Python is not touched at startup (Telegram starts
-        // it lazily on first use).
+        // pre-init state. Nothing here blocks first frame.
+        // Chaquopy/Python preload (default on, Settings toggle) is
+        // scheduled idle-after-launch, never on the startup path;
+        // with the toggle off Telegram starts it lazily as before.
+        PythonPreload.schedule(this)
         CoroutineScope(Dispatchers.IO).launch {
             CaManager.installBundledBouncyCastle()
             QuotaStore.init(this@GNetApp)

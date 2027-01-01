@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Backspace
+import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Fingerprint
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material3.Button
@@ -303,8 +304,11 @@ fun promptBiometric(
 
 /**
  * PIN pad. [onPin] receives the entered PIN once it reaches
- * [autoSubmitAt] digits (unlock) or when the user taps the confirm
- * key shown for shorter PINs during setup (autoSubmitAt = 0).
+ * [autoSubmitAt] digits, or when the user taps the minimal confirm
+ * key right of 0 (backspace sits left of 0). Every glyph carries an
+ * explicit onBackground tint: the gate/dialog draw on a plain
+ * background Box with no Surface, so LocalContentColor stayed its
+ * default black and the numbers were invisible on the dark theme.
  */
 @Composable
 fun PinPad(
@@ -332,6 +336,7 @@ fun PinPad(
             title,
             style = MaterialTheme.typography.titleLarge,
             fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onBackground,
         )
         Text(
             subtitle,
@@ -345,7 +350,7 @@ fun PinPad(
                     Modifier.size(12.dp).clip(CircleShape)
                         .background(
                             if (i < pin.length) {
-                                MaterialTheme.colorScheme.onSurface
+                                MaterialTheme.colorScheme.onBackground
                             } else {
                                 MaterialTheme.colorScheme
                                     .surfaceVariant
@@ -366,23 +371,32 @@ fun PinPad(
             color = MaterialTheme.colorScheme.error,
         )
         Spacer(Modifier.height(16.dp))
+        val canConfirm = pin.length in 4..8
+        fun submit() {
+            if (!canConfirm) return
+            val entered = pin
+            pin = ""
+            onPin(entered)
+        }
+        // Bottom row: backspace left of 0, minimal confirm right
+        // of 0 (no full-width Continue button).
         val keys = listOf(
             listOf("1", "2", "3"),
             listOf("4", "5", "6"),
             listOf("7", "8", "9"),
-            listOf("bio", "0", "del"),
+            listOf("del", "0", "ok"),
         )
         keys.forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) {
                 row.forEach { key ->
                     Box(
                         Modifier.size(64.dp).clip(CircleShape)
-                            .clickable {
+                            .clickable(
+                                enabled = key != "ok" || canConfirm,
+                            ) {
                                 when (key) {
                                     "del" -> pin = pin.dropLast(1)
-                                    "bio" -> if (showBiometric) {
-                                        onBiometric()
-                                    }
+                                    "ok" -> submit()
                                     else -> if (pin.length < 8) {
                                         pin += key
                                         if (autoSubmitAt > 0 &&
@@ -401,17 +415,27 @@ fun PinPad(
                             "del" -> Icon(
                                 Icons.Outlined.Backspace,
                                 "Delete",
+                                tint = MaterialTheme.colorScheme
+                                    .onBackground,
                             )
-                            "bio" -> if (showBiometric) {
-                                Icon(
-                                    Icons.Outlined.Fingerprint,
-                                    "Biometric unlock",
-                                )
-                            }
+                            "ok" -> Icon(
+                                Icons.Outlined.Check,
+                                "Confirm PIN",
+                                tint = if (canConfirm) {
+                                    MaterialTheme.colorScheme
+                                        .onBackground
+                                } else {
+                                    MaterialTheme.colorScheme
+                                        .onSurfaceVariant
+                                        .copy(alpha = 0.35f)
+                                },
+                            )
                             else -> Text(
                                 key,
                                 style = MaterialTheme.typography
                                     .headlineSmall,
+                                color = MaterialTheme.colorScheme
+                                    .onBackground,
                             )
                         }
                     }
@@ -419,24 +443,27 @@ fun PinPad(
             }
             Spacer(Modifier.height(8.dp))
         }
-        if (autoSubmitAt == 0) {
-            Button(
-                onClick = {
-                    val entered = pin
-                    pin = ""
-                    onPin(entered)
-                },
-                enabled = pin.length in 4..8,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text("Continue") }
+        if (showBiometric) {
+            Spacer(Modifier.height(4.dp))
+            Box(
+                Modifier.size(48.dp).clip(CircleShape)
+                    .clickable { onBiometric() },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Outlined.Fingerprint,
+                    "Biometric unlock",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
         }
     }
 }
 
 /**
  * Full-screen unlock gate. PIN length is unknown (4-8), so submit is
- * the Continue key; a correct PIN unlocks, a wrong one shakes out an
- * error and counts toward the lockout.
+ * the confirm key right of 0; a correct PIN unlocks, a wrong one
+ * shows an error and counts toward the lockout.
  */
 @Composable
 fun AppLockGate(

@@ -1,6 +1,7 @@
 package com.gnet.app.ui
 
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -17,6 +18,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -59,6 +61,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
+import com.gnet.app.features.UpdateChecker
+import com.gnet.app.features.UpdateSection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -295,7 +299,7 @@ fun CaSection(vm: GNetViewModel, settings: GNetSettings) {
     }
 }
 
-/** About tab: version, setup summary, all related codes with copy. */
+/** About tab: version/GitHub, update check, Termux session code. */
 @Composable
 fun AboutScreen(settings: GNetSettings) {
     Column(
@@ -310,7 +314,7 @@ fun AboutScreen(settings: GNetSettings) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
-                    "Sitra 0.21.0",
+                    "Sitra 0.22.0",
                     style = MaterialTheme.typography.titleLarge,
                     fontWeight = FontWeight.Bold,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center,
@@ -327,65 +331,35 @@ fun AboutScreen(settings: GNetSettings) {
                         .TextAlign.Center,
                     modifier = Modifier.fillMaxWidth(),
                 )
+                val context = LocalContext.current
+                Text(
+                    "github.com/Void-II/Sitra",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    textAlign = androidx.compose.ui.text.style
+                        .TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                        .clickable {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(UpdateChecker.REPO_URL),
+                                    ),
+                                )
+                            }
+                        }
+                        .padding(vertical = 4.dp),
+                )
             }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            SectionLabel("Setup summary", Modifier.weight(1f))
-            InfoButton(
-                "Setup summary",
-                "App, then Apps Script, then Cloudflare Worker, " +
-                    "then outbound.\n\n" +
-                    "1. Worker: deploy worker.js, set AUTH_KEY and " +
-                    "ADMIN_KEY secrets, bind KV namespace as " +
-                    "OUTBOUNDS_KV.\n" +
-                    "2. Apps Script: paste Code.gs, set the same " +
-                    "AUTH_KEY and your WORKER_URL (or leave it " +
-                    "empty for script-direct only), deploy as Web " +
-                    "App (execute as you, access: Anyone). Saving " +
-                    "does not update a deployment — create a new " +
-                    "version after edits.\n" +
-                    "3. App: add the deployment ID and auth key " +
-                    "under VPN, then Setup, then Deployments. Save " +
-                    "and install the CA under Setup, then CA " +
-                    "Certificate.\n\n" +
-                    "Codes below are as of this app version (0.21.0).",
-            )
-        }
-        SectionLabel("Related codes")
-        SectionLabel("Backend")
+        // Same checker as Settings > Updates (release check,
+        // download, install), reachable from About too.
+        UpdateSection(settings)
+        SectionLabel("Telegram")
         CodeAssetCard(
-            title = "Code.gs (Apps Script)",
-            assetName = "code/Code.gs",
-        )
-        CodeAssetCard(
-            title = "worker.js (Cloudflare Worker)",
-            assetName = "code/worker.js",
-        )
-        CodeAssetCard(
-            title = "wrangler.toml (Worker config)",
-            assetName = "code/wrangler.toml",
-        )
-        SectionLabel("Downloader pipeline")
-        CodeAssetCard(
-            title = ".github/workflows/gnet-download.yml",
-            assetName = "code/gnet-download.yml",
-        )
-        CodeAssetCard(
-            title = "scripts/download-split-encrypt.sh",
-            assetName = "code/download-split-encrypt.sh",
-        )
-        CodeAssetCard(
-            title = "scripts/gnet_download.py",
-            assetName = "code/gnet_download.py",
-        )
-        SectionLabel("App build")
-        CodeAssetCard(
-            title = ".github/workflows/build-android.yml",
-            assetName = "code/build-android.yml",
-        )
-        CodeAssetCard(
-            title = "logo.svg",
-            assetName = "code/logo.svg",
+            title = "termux_telegram_session.py (Termux session)",
+            assetName = "code/termux_telegram_session.py",
         )
         Row(verticalAlignment = Alignment.CenterVertically) {
             SectionLabel("Credits", Modifier.weight(1f))
@@ -402,13 +376,11 @@ fun AboutScreen(settings: GNetSettings) {
 }
 
 /**
- * Process-wide cache for the About tab's embedded code assets.
- * Nothing is read until the user taps View/Copy/Save on a card:
- * eagerly reading all eight files (188 KB, worker.js alone 122 KB)
- * on About entry — and re-deriving line/byte counts from the full
- * text on every recomposition — made the tab jank for content most
- * visits never open. A loaded file stays cached for the process, so
- * repeat taps and tab revisits are instant.
+ * Process-wide cache for the About tab's embedded code asset
+ * (Termux session script; the build/deployment code previews and
+ * their assets were removed — the GitHub repo carries those).
+ * Nothing is read until the user taps View/Copy/Save on the card,
+ * and a loaded file stays cached for the process.
  */
 private object CodeAssetCache {
     private val cache = ConcurrentHashMap<String, String>()

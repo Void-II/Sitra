@@ -37,6 +37,7 @@ import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Email
+import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.MarkEmailUnread
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Search
@@ -87,6 +88,7 @@ import com.gnet.app.core.MailThread
 import com.gnet.app.core.MailThreadSummary
 import com.gnet.app.data.AiStore
 import com.gnet.app.data.EmailStore
+import com.gnet.app.data.GNetSettings
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.MailAccount
 import com.gnet.app.data.UtilityAccounts
@@ -105,9 +107,13 @@ import java.util.Locale
  * Utilities -> Email: Gmail through the Apps Script GmailApp bridge
  * (Code.gs `mail` ops). One account = one script deployment running
  * as that Gmail account (name + script URL + AUTH_KEY, encrypted).
- * Lists/threads cache on disk for instant open; the header tag shows
- * last-fetch age. Transport follows the Use Sitra switch (relay
- * envelope via the selected outbound, or direct HTTPS).
+ * "Use same script" instead links an account to a relay deployment
+ * (see [RELAY_LINK_PREFIX]): URL + AUTH_KEY resolve live from the
+ * relay settings, so there is no second entry to type or keep in
+ * sync, and renaming/removing the mail account never touches the
+ * relay. Lists/threads cache on disk for instant open; the header
+ * tag shows last-fetch age. Transport follows the Use Sitra switch
+ * (relay envelope via the selected outbound, or direct HTTPS).
  */
 private sealed interface EmailPage {
     data object Home : EmailPage
@@ -135,7 +141,59 @@ private const val EMAIL_SETUP_INFO =
         "attachments 7 MB total, GmailApp daily quotas apply " +
         "(consumer send quota about 100/day). HTML mail renders " +
         "with JavaScript and network loads off, so remote images " +
-        "do not load."
+        "do not load. Shortcut: \"Use same script\" adds your " +
+        "selected relay deployment (the first one under Setup, " +
+        "Deployments) as the mail account in one tap and follows " +
+        "its URL and AUTH_KEY automatically. That only works if " +
+        "the relay script is the current Code.gs including the " +
+        "Gmail section: run authorizeSitra, approve Gmail, and " +
+        "deploy a new version. An older relay-only Code.gs has " +
+        "no mail ops, and unapproved Gmail access makes Google " +
+        "return 403 for mail AND relay. Renaming or removing " +
+        "the mail account never changes the relay deployment."
+
+/**
+ * A "Use same script" account stores this prefix + the relay
+ * deployment ID in [MailAccount.scriptUrl] and no auth key; the
+ * effective URL/key resolve live from settings at use time (see
+ * [resolveMailAccount]). Pinning the deployment ID (not "whatever
+ * is selected now") means switching the selected relay account
+ * never silently points mail — and its cache — at another mailbox.
+ * The sentinel round-trips through UtilityAccounts/backup as a
+ * plain string; only this file interprets it.
+ */
+private const val RELAY_LINK_PREFIX = "sitra-relay:"
+
+/** Relay deployment ID this account is linked to, or null if manual. */
+private fun MailAccount.relayDeploymentId(): String? =
+    scriptUrl.removePrefix(RELAY_LINK_PREFIX)
+        .takeIf { scriptUrl.startsWith(RELAY_LINK_PREFIX) && it.isNotBlank() }
+
+/** Canonical /exec URL an account talks to (linked or manual). */
+private fun MailAccount.mailScriptUrl(): String =
+    EmailApi.normalizeScriptUrl(relayDeploymentId() ?: scriptUrl)
+
+/**
+ * Effective account for [EmailApi]: manual accounts pass through;
+ * linked accounts get the deployment's /exec URL and the relay
+ * AUTH_KEY. Null when the linked deployment was removed from the
+ * relay (or the relay key cleared) — mail pauses, cache still shows.
+ */
+private fun resolveMailAccount(
+    account: MailAccount,
+    settings: GNetSettings,
+): MailAccount? {
+    val deploymentId = account.relayDeploymentId() ?: return account
+    if (settings.scriptIds.none { it.trim() == deploymentId } ||
+        settings.authKey.isBlank()
+    ) {
+        return null
+    }
+    return account.copy(
+        scriptUrl = EmailApi.normalizeScriptUrl(deploymentId),
+        authKey = settings.authKey,
+    )
+}
 
 @Composable
 fun EmailScreen(vm: GNetViewModel) {
@@ -148,10 +206,26 @@ fun EmailScreen(vm: GNetViewModel) {
         mutableStateOf(UtilityAccounts.load(context))
     }
     val account = accounts.activeMail
+    // Linked ("Use same script") accounts resolve URL/key live from
+    // the relay settings; null = deployment removed / key cleared.
+    val effectiveAccount = account?.let { resolveMailAccount(it, settings) }
+    val relayLinked = account?.relayDeploymentId() != null
+    val relayMissing = relayLinked && effectiveAccount == null
+    // Selected relay deployment = first entry (choosing one in the
+    // Account selector moves it to the front of the pool).
+    val relayDeploymentId = settings.scriptIds
+        .firstOrNull { it.isNotBlank() }?.trim()
+    val relayLabel = relayDeploymentId?.let { id ->
+        settings.scriptLabel(
+            id,
+            settings.scriptIds.indexOfFirst { it.trim() == id },
+        )
+    } ?: ""
     val api = remember(
-        account?.id, account?.scriptUrl, account?.authKey, settings,
+        effectiveAccount?.id, effectiveAccount?.scriptUrl,
+        effectiveAccount?.authKey, settings,
     ) {
-        account?.takeIf {
+        effectiveAccount?.takeIf {
             it.scriptUrl.isNotBlank() && it.authKey.isNotBlank()
         }?.let {
             EmailApi(settings, it, useGnet = settings.useGnetFor("email"))
@@ -333,9 +407,66 @@ fun EmailScreen(vm: GNetViewModel) {
         }
     }
 
+    /**
+     * One tap: link Email to the selected relay deployment. No URL
+     * or key is copied — the account resolves both live from the
+     * relay settings, so rotating AUTH_KEY or renaming/removing
+     * this mail account never breaks (or is broken by) the relay.
+     */
+    fun useSameScript() {
+        val deploymentId = relayDeploymentId
+        if (deploymentId == null) {
+            error = "No relay deployment yet. Add one under Setup, " +
+                "then Deployments — or add a mail account manually."
+            return
+        }
+        if (settings.authKey.isBlank()) {
+            error = "The relay AUTH_KEY is empty. Set it under " +
+                "Setup, then Deployments, and try again."
+            return
+        }
+        val relayUrl = EmailApi.normalizeScriptUrl(deploymentId)
+        val existing = accounts.mailAccounts.firstOrNull {
+            it.mailScriptUrl() == relayUrl
+        }
+        if (existing != null) {
+            accounts = UtilityAccounts.update(context) {
+                it.copy(activeMailId = existing.id)
+            }
+            showAccountDialog = false
+            page = EmailPage.Home
+            error = null
+            notice = "That script is already added as \"" +
+                existing.name.ifBlank { "Gmail account" } +
+                "\". Switched to it."
+            return
+        }
+        val created = MailAccount(
+            name = relayLabel,
+            scriptUrl = RELAY_LINK_PREFIX + deploymentId,
+            authKey = "",
+        )
+        accounts = UtilityAccounts.update(context) {
+            it.copy(
+                mailAccounts = it.mailAccounts + created,
+                activeMailId = created.id,
+            )
+        }
+        showAccountDialog = false
+        page = EmailPage.Home
+        error = null
+        notice = "Email now uses your relay script ($relayLabel). " +
+            "Its Code.gs must include the Gmail section: run " +
+            "authorizeSitra, approve Gmail, deploy a new version " +
+            "— until then Google returns 403 for mail and relay."
+    }
+
     // Account switch / first open: cached data instantly, then a
     // background refresh unless Stop halted sync.
-    LaunchedEffect(account?.id, account?.scriptUrl, account?.authKey) {
+    LaunchedEffect(
+        account?.id, effectiveAccount?.scriptUrl,
+        effectiveAccount?.authKey,
+    ) {
         val acct = account ?: return@LaunchedEffect
         threads = emptyList()
         drafts = emptyList()
@@ -540,21 +671,52 @@ fun EmailScreen(vm: GNetViewModel) {
                         )
                     }
                     Text(
-                        "Gmail runs through your own Apps Script: " +
-                            "paste Code.gs, set AUTH_KEY, deploy as " +
-                            "Web App (Execute as Me, access Anyone), " +
-                            "approve Gmail access, then add the " +
-                            "deployment URL and key here. Full steps " +
-                            "behind the info button above.",
+                        when {
+                            relayDeploymentId == null ->
+                                "Gmail runs through your own Apps " +
+                                    "Script. No relay deployment is " +
+                                    "set up yet, so either add one " +
+                                    "under Setup, then Deployments " +
+                                    "and reuse it here, or add a " +
+                                    "mail account manually. Full " +
+                                    "steps behind the info button " +
+                                    "above."
+                            settings.authKey.isBlank() ->
+                                "Your relay deployment " +
+                                    "($relayLabel) has no AUTH_KEY " +
+                                    "set, so it cannot be reused " +
+                                    "yet. Set the key under Setup, " +
+                                    "then Deployments, or add a " +
+                                    "mail account manually."
+                            else ->
+                                "Reuse your relay script " +
+                                    "($relayLabel) as the mail " +
+                                    "account — no URL or key to " +
+                                    "enter again. Its Code.gs must " +
+                                    "include the Gmail section: run " +
+                                    "authorizeSitra, approve Gmail, " +
+                                    "deploy a new version, or " +
+                                    "Google returns 403 for mail " +
+                                    "and relay. Or add a separate " +
+                                    "deployment manually."
+                        },
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    Button(onClick = {
+                    Button(
+                        onClick = { useSameScript() },
+                        enabled = relayDeploymentId != null &&
+                            settings.authKey.isNotBlank(),
+                    ) {
+                        Icon(Icons.Outlined.Link, null, Modifier.size(18.dp))
+                        Text(" Use same script")
+                    }
+                    OutlinedButton(onClick = {
                         editingAccount = null
                         showAccountDialog = true
                     }) {
                         Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
-                        Text(" Add account")
+                        Text(" Add account manually")
                     }
                 }
             }
@@ -563,6 +725,8 @@ fun EmailScreen(vm: GNetViewModel) {
                 EmailPage.Home -> EmailHome(
                     account = account,
                     accounts = accounts.mailAccounts,
+                    relayLinked = relayLinked,
+                    relayMissing = relayMissing,
                     me = me,
                     sendQuota = sendQuota,
                     labels = labels,
@@ -641,7 +805,12 @@ fun EmailScreen(vm: GNetViewModel) {
                         }
                         EmailStore.clearAccount(context, removed.id)
                         page = EmailPage.Home
-                        notice = "Account removed."
+                        notice = if (removed.relayDeploymentId() != null) {
+                            "Account removed. The relay deployment " +
+                                "is untouched."
+                        } else {
+                            "Account removed."
+                        }
                     },
                     onDraftSend = { draft ->
                         run("draft send") {
@@ -823,14 +992,55 @@ fun EmailScreen(vm: GNetViewModel) {
     if (showAccountDialog) {
         EmailAccountDialog(
             existing = editingAccount,
+            relayLabel = relayLabel,
+            relayAvailable = relayDeploymentId != null &&
+                settings.authKey.isNotBlank(),
+            relayHint = when {
+                relayDeploymentId == null ->
+                    "No relay deployment yet — add one under " +
+                        "Setup, then Deployments, to reuse it here."
+                settings.authKey.isBlank() ->
+                    "Relay deployment $relayLabel has no AUTH_KEY " +
+                        "set under Setup, then Deployments."
+                else -> ""
+            },
+            onUseSameScript = { useSameScript() },
             onDismiss = { showAccountDialog = false },
             onSave = { name, scriptUrl, authKey ->
+                val editing = editingAccount
                 val normalized = EmailApi.normalizeScriptUrl(scriptUrl)
-                if (normalized.isBlank()) {
+                val duplicate = accounts.mailAccounts.firstOrNull {
+                    it.id != editing?.id &&
+                        normalized.isNotBlank() &&
+                        it.mailScriptUrl() == normalized
+                }
+                if (editing?.relayDeploymentId() != null) {
+                    // Linked account: rename only. The sentinel link
+                    // (and the relay deployment itself) is untouched.
+                    accounts = UtilityAccounts.update(context) { state ->
+                        state.copy(
+                            mailAccounts = state.mailAccounts.map {
+                                if (it.id == editing.id) {
+                                    it.copy(name = name)
+                                } else {
+                                    it
+                                }
+                            },
+                            activeMailId = editing.id,
+                        )
+                    }
+                    showAccountDialog = false
+                    error = null
+                    notice = "Account renamed. Relay unchanged."
+                } else if (normalized.isBlank()) {
                     error = "Script URL must be an Apps Script " +
                         "/exec URL or deployment ID"
                 } else if (authKey.isBlank()) {
                     error = "Auth key is empty"
+                } else if (duplicate != null) {
+                    error = "That script is already added as \"" +
+                        duplicate.name.ifBlank { "Gmail account" } +
+                        "\". Switch to it instead of adding it twice."
                 } else {
                     val saved = editingAccount?.copy(
                         name = name, scriptUrl = normalized,
@@ -885,6 +1095,8 @@ private fun parseCachedLabels(raw: JSONObject): List<MailLabel> {
 private fun EmailHome(
     account: MailAccount,
     accounts: List<MailAccount>,
+    relayLinked: Boolean,
+    relayMissing: Boolean,
     me: String,
     sendQuota: Int,
     labels: List<MailLabel>,
@@ -937,7 +1149,12 @@ private fun EmailHome(
                             DropdownMenuItem(
                                 text = {
                                     Text(
-                                        a.name.ifBlank { "Gmail account" },
+                                        a.name.ifBlank { "Gmail account" } +
+                                            if (a.relayDeploymentId() != null) {
+                                                " · same script"
+                                            } else {
+                                                ""
+                                            },
                                         maxLines = 1,
                                     )
                                 },
@@ -970,8 +1187,22 @@ private fun EmailHome(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (relayLinked) SmallChip("same script")
                 if (me.isNotBlank()) SmallChip(me)
                 if (sendQuota >= 0) SmallChip("send quota $sendQuota")
+            }
+            if (relayMissing) {
+                Text(
+                    "This account is linked to a relay deployment " +
+                        "that is no longer set up (removed under " +
+                        "Setup, then Deployments, or its AUTH_KEY " +
+                        "cleared), so mail is paused and only " +
+                        "cached mail shows. Re-add that deployment " +
+                        "to resume, or remove this account — " +
+                        "removing it does not touch the relay.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error,
+                )
             }
         }
     }
@@ -1714,28 +1945,91 @@ private fun EmailComposePage(
 @Composable
 private fun EmailAccountDialog(
     existing: MailAccount?,
+    relayLabel: String,
+    relayAvailable: Boolean,
+    relayHint: String,
+    onUseSameScript: () -> Unit,
     onDismiss: () -> Unit,
     onSave: (String, String, String) -> Unit,
 ) {
     var name by remember { mutableStateOf(existing?.name ?: "") }
     var scriptUrl by remember { mutableStateOf(existing?.scriptUrl ?: "") }
     var authKey by remember { mutableStateOf(existing?.authKey ?: "") }
+    val linked = existing?.relayDeploymentId() != null
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
             Text(if (existing == null) "Add mail account" else "Edit account")
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(
-                    "One Apps Script deployment per Gmail account. " +
-                        "Deploy Code.gs as Web App (Execute as Me, " +
-                        "access Anyone), approve Gmail access, then " +
-                        "paste the /exec URL and its AUTH_KEY. " +
-                        "Stored encrypted on this device.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Column(
+                Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (existing == null) {
+                    // One tap, no separate entry: link to the
+                    // selected relay deployment.
+                    Text(
+                        "Use same script",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Text(
+                        if (relayAvailable) {
+                            "Reuse your selected relay deployment " +
+                                "($relayLabel) as the mail account. " +
+                                "URL and AUTH_KEY follow the relay " +
+                                "automatically — nothing to type. " +
+                                "Its Code.gs must include the Gmail " +
+                                "section: run authorizeSitra, " +
+                                "approve Gmail, deploy a new " +
+                                "version, or Google returns 403 " +
+                                "for mail and relay."
+                        } else {
+                            relayHint
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Button(
+                        onClick = onUseSameScript,
+                        enabled = relayAvailable,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Outlined.Link, null, Modifier.size(18.dp))
+                        Text(" Use same script")
+                    }
+                    Text(
+                        "Or add a separate deployment manually:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (linked) {
+                    Text(
+                        "Linked to your relay deployment. Its URL " +
+                            "and AUTH_KEY follow Setup, then " +
+                            "Deployments, automatically — there is " +
+                            "no separate entry to edit. Renaming " +
+                            "or removing this account does not " +
+                            "change the relay. To use a different " +
+                            "script, remove this account and add " +
+                            "one manually.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    Text(
+                        "One Apps Script deployment per Gmail " +
+                            "account. Deploy Code.gs as Web App " +
+                            "(Execute as Me, access Anyone), " +
+                            "approve Gmail access, then paste the " +
+                            "/exec URL and its AUTH_KEY. Stored " +
+                            "encrypted on this device.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -1743,28 +2037,33 @@ private fun EmailAccountDialog(
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = scriptUrl,
-                    onValueChange = { scriptUrl = it },
-                    label = { Text("Script /exec URL or deployment ID") },
-                    singleLine = false,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = authKey,
-                    onValueChange = { authKey = it },
-                    label = { Text("AUTH_KEY") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                if (!linked) {
+                    OutlinedTextField(
+                        value = scriptUrl,
+                        onValueChange = { scriptUrl = it },
+                        label = {
+                            Text("Script /exec URL or deployment ID")
+                        },
+                        singleLine = false,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    OutlinedTextField(
+                        value = authKey,
+                        onValueChange = { authKey = it },
+                        label = { Text("AUTH_KEY") },
+                        singleLine = true,
+                        visualTransformation =
+                            PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
                 onClick = { onSave(name.trim(), scriptUrl, authKey.trim()) },
             ) {
-                Text("Save")
+                Text(if (linked) "Rename" else "Save")
             }
         },
         dismissButton = {

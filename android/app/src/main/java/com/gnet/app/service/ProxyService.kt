@@ -141,9 +141,14 @@ class ProxyService : Service() {
         }
 
         fun stop(context: Context) {
-            context.startService(
-                Intent(context, ProxyService::class.java).setAction(ACTION_STOP),
-            )
+            // startService throws from the background (QS tile /
+            // widget tap with the app backgrounded and no FGS up);
+            // stopService is always allowed and onDestroy runs the
+            // same stopCore cleanup.
+            val intent = Intent(context, ProxyService::class.java)
+                .setAction(ACTION_STOP)
+            runCatching { context.startService(intent) }
+                .onFailure { context.stopService(intent) }
         }
 
         /** Push new settings into the running core (ports need a restart). */

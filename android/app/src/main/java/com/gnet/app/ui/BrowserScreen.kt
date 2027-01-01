@@ -7,7 +7,14 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslError
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -15,6 +22,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -99,7 +107,9 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
@@ -108,6 +118,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebViewFeature
@@ -368,7 +380,19 @@ private fun copyText(context: Context, label: String, text: String) {
     cm.setPrimaryClip(ClipData.newPlainText(label, text))
 }
 
-private class BrowserTab(val id: Int, val webView: WebView) {
+private class BrowserTab(val id: Int, initialWebView: WebView) {
+    // Var, not val: a dead renderer (onRenderProcessGone) or the
+    // software-rendering retry replaces the WebView in place;
+    // webViewGen keys the AndroidView so Compose re-attaches.
+    var webView by mutableStateOf(initialWebView)
+    var webViewGen by mutableIntStateOf(0)
+    var softwareLayer by mutableStateOf(false)
+    // Watchdog: loading far too long, or finished but painted
+    // nothing. Either shows a recovery card instead of leaving
+    // a blank (in dark/AMOLED: black) page area.
+    var stalled by mutableStateOf(false)
+    var blankPage by mutableStateOf(false)
+    var loadAttempt by mutableIntStateOf(0)
     var title by mutableStateOf("Home")
     var url by mutableStateOf("")
     var isHome by mutableStateOf(true)
@@ -383,7 +407,22 @@ private class BrowserTab(val id: Int, val webView: WebView) {
     var error by mutableStateOf<String?>(null)
 }
 
+private class BrowserActions {
+    var recreate: (BrowserTab, Boolean) -> Unit = { _, _ -> }
+    var newTab: () -> BrowserTab? = { null }
+}
+
 private enum class BrowserPanel { NONE, MENU, TABS, HISTORY, BOOKMARKS, REQUESTS, TOOLS, FIND }
+
+/** Detach before destroy: destroying an attached WebView can
+ *  leave a dead surface/black area and is documented unsafe. */
+private fun destroyWebView(wv: WebView) {
+    runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+    runCatching { wv.stopLoading() }
+    runCatching { wv.webChromeClient = null }
+    runCatching { wv.webViewClient = WebViewClient() }
+    runCatching { wv.destroy() }
+}
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -412,6 +451,27 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
     var activeId by remember { mutableIntStateOf(0) }
     var nextTabId by remember { mutableIntStateOf(1) }
     var toolJob by remember { mutableStateOf<Job?>(null) }
+    // False until ProxyController confirms the override (it is
+    // async): loads before that race it and can go direct on a
+    // blocked network, hanging on a blank/black page.
+    var proxyReady by remember { mutableStateOf(false) }
+    // HTML5 fullscreen video view (no handler = black screen).
+    var customView by remember { mutableStateOf<View?>(null) }
+    var customViewCallback by remember {
+        mutableStateOf<WebChromeClient.CustomViewCallback?>(null)
+    }
+    // WebView clients outlive the composition that created them;
+    // read current values through these, not stale captures.
+    val activeIdNow by rememberUpdatedState(activeId)
+    val useGnetNow by rememberUpdatedState(useGnet)
+    val proxyRunningNow by rememberUpdatedState(proxyRunning)
+    val settingsNow by rememberUpdatedState(settings)
+    val desktopNow by rememberUpdatedState(desktop)
+    val themeBg = MaterialTheme.colorScheme.background.toArgb()
+    // Indirection for client callbacks (render-process death,
+    // window.open) into functions defined below. Plain holder,
+    // not snapshot state: assigned during composition.
+    val actions = remember { BrowserActions() }
 
     fun http() = BrowserHttp(settings, useGnet)
     fun activeTab(): BrowserTab? = tabs.firstOrNull { it.id == activeId } ?: tabs.firstOrNull()
@@ -419,18 +479,30 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
     fun applyUa(tab: BrowserTab) {
         val wv = tab.webView
         val def = WebSettings.getDefaultUserAgent(context)
-        wv.getSettings().userAgentString = if (desktop) {
+        wv.getSettings().userAgentString = if (desktopNow) {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
         } else def
-        wv.getSettings().loadWithOverviewMode = desktop
-        wv.getSettings().useWideViewPort = desktop
+        wv.getSettings().loadWithOverviewMode = desktopNow
+        wv.getSettings().useWideViewPort = desktopNow
     }
 
-    fun newTab(url: String? = null): BrowserTab {
-        val id = nextTabId++
-        lateinit var tab: BrowserTab
-        val wv = WebView(context).apply {
+    /**
+     * Build a tab's WebView. [tabRef] because a new tab's client
+     * must exist before the tab object does. Layer: NONE (the
+     * default; Chromium composites its own surface — forcing
+     * LAYER_TYPE_HARDWARE is a known black-screen cause), or
+     * SOFTWARE only as the explicit retry after a blank/dead
+     * render. Background matches the theme so an unpainted page
+     * is the app background, not a transparent hole over the
+     * near-black dark/AMOLED root.
+     */
+    fun buildWebView(tabRef: () -> BrowserTab, softwareLayer: Boolean): WebView {
+        return WebView(context).apply {
+            setBackgroundColor(themeBg)
+            setLayerType(
+                if (softwareLayer) View.LAYER_TYPE_SOFTWARE
+                else View.LAYER_TYPE_NONE, null)
             getSettings().apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -438,41 +510,91 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                 displayZoomControls = false
                 cacheMode = WebSettings.LOAD_DEFAULT
                 mediaPlaybackRequiresUserGesture = true
+                // window.open / target=_blank -> a real new tab
+                // (onCreateWindow below) instead of a silent no-op.
+                setSupportMultipleWindows(true)
+                javaScriptCanOpenWindowsAutomatically = true
             }
             webViewClient = object : WebViewClient() {
                 override fun onPageStarted(view: WebView?, u: String?, favicon: Bitmap?) {
+                    val tab = tabRef()
                     tab.error = null
+                    tab.stalled = false
+                    tab.blankPage = false
+                    tab.loadAttempt++
                     tab.loading = true
                     tab.progress = 0
                     if (u != null) {
                         tab.url = u; tab.isHome = false
-                        if (tab.id == activeId) address = u
+                        if (tab.id == activeIdNow) address = u
                     }
                 }
                 override fun onPageFinished(view: WebView?, u: String?) {
+                    val tab = tabRef()
                     tab.loading = false
+                    tab.stalled = false
                     tab.progress = 100
                     if (u != null) {
                         tab.url = u
                         tab.title = view?.title?.takeIf { it.isNotBlank() } ?: u
                         BrowserStore.addHistory(context, tab.title, u)
                         history = BrowserStore.history(context)
-                        if (tab.id == activeId) address = u
+                        if (tab.id == activeIdNow) address = u
                     }
                     tab.canBack = view?.canGoBack() == true
                     tab.canForward = view?.canGoForward() == true
+                    // Finished but painted nothing (dead surface,
+                    // empty body): the page area would just sit
+                    // blank/black. Check once, shortly after
+                    // finish; SPA content arriving later clears
+                    // it via doUpdateVisitedHistory/dismiss.
+                    val wv = view
+                    if (wv != null && u != null && u.startsWith("http") &&
+                        tab.error == null) {
+                        val gen = tab.webViewGen
+                        scope.launch {
+                            delay(1500)
+                            if (tab.webViewGen != gen || tab.loading ||
+                                tab.error != null || tab.isHome ||
+                                tab.url != u) return@launch
+                            wv.evaluateJavascript(
+                                "(function(){var b=document.body;" +
+                                    "var t=b?b.innerText.trim().length:0;" +
+                                    "var m=document.querySelectorAll(" +
+                                    "'img,canvas,video,svg,iframe,input," +
+                                    "button,a').length;" +
+                                    "return t+'|'+m;})()"
+                            ) { raw ->
+                                val parts = raw?.trim('"')?.split("|")
+                                val text = parts?.getOrNull(0)?.toIntOrNull()
+                                val media = parts?.getOrNull(1)?.toIntOrNull()
+                                if (text == 0 && media == 0 &&
+                                    tab.webViewGen == gen && !tab.loading) {
+                                    tab.blankPage = true
+                                    LogStore.log("browser",
+                                        "page finished but rendered " +
+                                            "nothing: $u")
+                                }
+                            }
+                        }
+                    }
                 }
                 override fun doUpdateVisitedHistory(
                     view: WebView?, u: String?, isReload: Boolean,
                 ) {
+                    val tab = tabRef()
                     if (u != null) {
                         // SPA pushState / redirect history update:
                         // no onPageStarted or progress follows, so
                         // show the bar here; the fallback effect
                         // hides it if no real load is in flight.
-                        if (u != tab.url) tab.loading = true
+                        if (u != tab.url) {
+                            tab.loading = true
+                            tab.blankPage = false
+                            tab.stalled = false
+                        }
                         tab.url = u
-                        if (tab.id == activeId) address = u
+                        if (tab.id == activeIdNow) address = u
                     }
                     tab.canBack = view?.canGoBack() == true
                     tab.canForward = view?.canGoForward() == true
@@ -481,14 +603,16 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                     view: WebView?, request: WebResourceRequest?,
                     err: WebResourceError?,
                 ) {
+                    val tab = tabRef()
                     if (request?.isForMainFrame == true) {
                         tab.loading = false
+                        tab.stalled = false
                         tab.error = when (err?.errorCode) {
                             WebViewClient.ERROR_HOST_LOOKUP ->
                                 "Host not found. Check the address, or the " +
                                     "relay/outbound could not resolve it."
                             WebViewClient.ERROR_CONNECT ->
-                                "Connection failed. " + if (useGnet && !proxyRunning)
+                                "Connection failed. " + if (useGnetNow && !proxyRunningNow)
                                     "Use Sitra is on but the local proxy is not running."
                                     else "The site or outbound refused the connection."
                             WebViewClient.ERROR_TIMEOUT ->
@@ -501,9 +625,50 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                             "load error: ${tab.error} (${request.url})")
                     }
                 }
+                override fun onReceivedHttpError(
+                    view: WebView?, request: WebResourceRequest?,
+                    response: android.webkit.WebResourceResponse?,
+                ) {
+                    // Log only: a 403/502 body (e.g. a challenge
+                    // page) is real content the user may need;
+                    // an empty one trips the blank-page check.
+                    if (request?.isForMainFrame == true) {
+                        LogStore.log("browser",
+                            "HTTP ${response?.statusCode} for ${request.url}")
+                    }
+                }
+                override fun onReceivedSslError(
+                    view: WebView?, handler: SslErrorHandler?,
+                    err: SslError?,
+                ) {
+                    // Default cancel with no message left a blank
+                    // page. Never proceed past a cert error.
+                    val tab = tabRef()
+                    handler?.cancel()
+                    tab.loading = false
+                    tab.stalled = false
+                    tab.error = "TLS certificate error for this site " +
+                        "(code ${err?.primaryError}). Load cancelled."
+                    LogStore.log("browser",
+                        "ssl error ${err?.primaryError} for ${err?.url}")
+                }
+                override fun onRenderProcessGone(
+                    view: WebView?, detail: RenderProcessGoneDetail?,
+                ): Boolean {
+                    // Renderer died (crash/OOM): without this the
+                    // WebView stays blank/black forever and every
+                    // call on it is a no-op. Recreate + reload.
+                    val tab = tabRef()
+                    LogStore.log("browser",
+                        "render process gone (crashed=" +
+                            "${detail?.didCrash()}); recreating tab")
+                    actions.recreate(tab, tab.softwareLayer)
+                    return true
+                }
                 override fun shouldOverrideUrlLoading(
                     view: WebView?, request: WebResourceRequest?,
                 ): Boolean {
+                    val tab = tabRef()
                     val u = request?.url?.toString() ?: return false
                     if (u.startsWith("http://") || u.startsWith("https://")) {
                         // Link tap: bar from the tap, not from the
@@ -521,6 +686,7 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    val tab = tabRef()
                     tab.progress = newProgress
                     // 100 does not hide the bar: onPageFinished (or
                     // the fallback effect) does, so redirects and
@@ -530,7 +696,36 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                     tab.canForward = view?.canGoForward() == true
                 }
                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                    if (!title.isNullOrBlank()) tab.title = title
+                    if (!title.isNullOrBlank()) tabRef().title = title
+                }
+                override fun onCreateWindow(
+                    view: WebView?, isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: android.os.Message?,
+                ): Boolean {
+                    if (!isUserGesture) return false
+                    val t = actions.newTab() ?: return false
+                    val transport = resultMsg?.obj
+                        as? WebView.WebViewTransport ?: return false
+                    transport.webView = t.webView
+                    resultMsg.sendToTarget()
+                    return true
+                }
+                override fun onShowCustomView(
+                    view: View?,
+                    callback: CustomViewCallback?,
+                ) {
+                    if (view == null) {
+                        callback?.onCustomViewHidden(); return
+                    }
+                    customViewCallback?.onCustomViewHidden()
+                    customView = view
+                    customViewCallback = callback
+                }
+                override fun onHideCustomView() {
+                    customView = null
+                    customViewCallback?.onCustomViewHidden()
+                    customViewCallback = null
                 }
             }
             setDownloadListener { downloadUrl, userAgent, contentDisposition, mime, _ ->
@@ -543,7 +738,8 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                             put("User-Agent", userAgent ?: "")
                             if (!cookie.isNullOrBlank()) put("Cookie", cookie)
                         }
-                        val resp = http().request("GET", downloadUrl, headers)
+                        val resp = BrowserHttp(settingsNow, useGnetNow)
+                            .request("GET", downloadUrl, headers)
                         if (resp.status !in 200..299) {
                             error("HTTP ${resp.status}")
                         }
@@ -558,19 +754,52 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                 }
             }
         }
-        tab = BrowserTab(id, wv)
+    }
+
+    fun newTab(url: String? = null): BrowserTab {
+        val id = nextTabId++
+        lateinit var tab: BrowserTab
+        tab = BrowserTab(id, buildWebView({ tab }, softwareLayer = false))
         applyUa(tab)
         tabs.add(tab)
         activeId = id
         address = ""
         if (url != null) {
+            tab.url = url
             tab.isHome = false
             tab.loading = true
             tab.progress = 0
-            wv.loadUrl(url)
+            // Deferred until the proxy override confirms; the
+            // proxy effect loads the active tab then.
+            if (proxyReady) tab.webView.loadUrl(url)
         }
         return tab
     }
+    actions.newTab = { newTab() }
+
+    /** Replace a tab's WebView (dead renderer / software retry)
+     *  and reload its page. History of the old view is lost. */
+    fun recreateTab(tab: BrowserTab, softwareLayer: Boolean) {
+        val old = tab.webView
+        tab.softwareLayer = softwareLayer
+        tab.webView = buildWebView({ tab }, softwareLayer)
+        tab.webViewGen++
+        applyUa(tab)
+        tab.webView.getSettings().textZoom = zoomPct
+        tab.error = null
+        tab.stalled = false
+        tab.blankPage = false
+        tab.loadAttempt++
+        destroyWebView(old)
+        if (!tab.isHome && tab.url.isNotBlank()) {
+            tab.loading = true
+            tab.progress = 0
+            if (proxyReady) tab.webView.loadUrl(tab.url)
+        }
+        LogStore.log("browser",
+            "tab recreated (softwareLayer=$softwareLayer)")
+    }
+    actions.recreate = { t, sw -> recreateTab(t, sw) }
 
     fun saveSession() {
         if (tabs.isEmpty()) return
@@ -608,15 +837,19 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                 activeId = active.id
                 address = if (active.isHome) "" else active.url
                 if (!active.isHome && active.url.isNotBlank()) {
+                    // Not loaded here: the proxy override is
+                    // async and this load used to race it (first
+                    // load direct on a blocked network = blank/
+                    // black hang). The proxy effect below loads
+                    // the active tab once the override confirms.
                     active.loading = true
                     active.progress = 0
-                    active.webView.loadUrl(active.url)
                 }
             }
         }
         onDispose {
             saveSessionState()
-            tabs.forEach { it.webView.stopLoading(); it.webView.destroy() }
+            tabs.forEach { destroyWebView(it.webView) }
             tabs.clear()
             BrowserControl.stop = null
         }
@@ -627,11 +860,50 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
         saveSession()
     }
     DisposableEffect(useGnet, settings.httpPort) {
-        applyBrowserProxy(useGnet, settings.httpPort)
-        activeTab()?.takeIf { !it.isHome && it.webView.url != null }?.let {
-            it.loading = true; it.progress = 0; it.webView.reload()
+        var cancelled = false
+        applyBrowserProxy(useGnet, settings.httpPort) {
+            // Override actually applied now (async): only then
+            // load/reload, never racing it. First entry loads
+            // the restored active tab; a toggle/port change
+            // reloads the current page on the new route.
+            if (!cancelled) {
+                proxyReady = true
+                activeTab()?.takeIf { !it.isHome && it.url.isNotBlank() }
+                    ?.let {
+                        it.error = null; it.stalled = false
+                        it.blankPage = false
+                        it.loading = true; it.progress = 0
+                        if (it.webView.url.isNullOrBlank()) {
+                            it.webView.loadUrl(it.url)
+                        } else it.webView.reload()
+                    }
+            }
         }
-        onDispose { applyBrowserProxy(false, settings.httpPort) }
+        onDispose {
+            cancelled = true
+            applyBrowserProxy(false, settings.httpPort) {}
+        }
+    }
+    // Pause/resume with the activity: returning from background
+    // with a lost Chromium surface otherwise leaves the page
+    // black until a scroll/reload forces a repaint.
+    DisposableEffect(Unit) {
+        val activity = context as? ComponentActivity
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE ->
+                    tabs.forEach { runCatching { it.webView.onPause() } }
+                Lifecycle.Event.ON_RESUME -> tabs.forEach {
+                    runCatching {
+                        it.webView.onResume()
+                        it.webView.invalidate()
+                    }
+                }
+                else -> Unit
+            }
+        }
+        activity?.lifecycle?.addObserver(observer)
+        onDispose { activity?.lifecycle?.removeObserver(observer) }
     }
     DisposableEffect(tabs.size) {
         BrowserControl.stop = {
@@ -653,6 +925,28 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
             if (t.loading && t.progress >= 100) t.loading = false
         }
     }
+    // Stall watchdog: a load that never finishes (dead proxy
+    // path, hung renderer) must surface a recovery card, not
+    // sit blank/black behind a progress bar forever.
+    LaunchedEffect(tab?.id, tab?.webViewGen, tab?.loading,
+        tab?.loadAttempt) {
+        val t = tab ?: return@LaunchedEffect
+        if (t.loading && !t.isHome) {
+            delay(20_000)
+            if (t.loading && !t.isHome) {
+                t.stalled = true
+                LogStore.log("browser",
+                    "load stalled >20s: ${t.url}")
+            }
+        }
+    }
+    // Tab switch / recreate re-attaches the WebView; force a
+    // resume+repaint so a stale surface does not stay black.
+    LaunchedEffect(tab?.id, tab?.webViewGen) {
+        tab?.webView?.let {
+            runCatching { it.onResume(); it.invalidate() }
+        }
+    }
     // Always enabled while the browser is open, and composed inside
     // App.kt's stack handler, so back steps exactly one level here
     // and never falls through to the app-level exit/list jump:
@@ -660,6 +954,11 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
     // page without history -> homepage; homepage -> utilities list.
     BackHandler {
         when {
+            customView != null -> {
+                customView = null
+                customViewCallback?.onCustomViewHidden()
+                customViewCallback = null
+            }
             panel != BrowserPanel.NONE -> {
                 if (panel == BrowserPanel.FIND) tab?.webView?.clearMatches()
                 panel = BrowserPanel.NONE
@@ -678,14 +977,18 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
     fun load(raw: String) {
         val target = normalizeBrowserUrl(raw, engine) ?: return
         val t = tab ?: newTab()
-        t.error = null; t.isHome = false
+        t.error = null; t.stalled = false; t.blankPage = false
+        t.url = target; t.isHome = false
         t.loading = true; t.progress = 0
-        t.webView.loadUrl(target)
+        // Before the proxy override confirms, defer: the proxy
+        // effect loads the active tab on confirmation.
+        if (proxyReady) t.webView.loadUrl(target)
     }
     fun goHome() {
         tab?.let {
             it.webView.stopLoading()
             it.loading = false; it.progress = 0
+            it.error = null; it.stalled = false; it.blankPage = false
             it.isHome = true; it.title = "Home"; address = ""
         }
     }
@@ -817,7 +1120,8 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
             }
         }
 
-        Box(Modifier.fillMaxSize()) {
+        Box(Modifier.fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)) {
             if (tab == null || tab.isHome) {
                 BrowserHome(
                     engine = engine,
@@ -834,9 +1138,116 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                     onOpenPanel = { panel = it },
                 )
             } else {
-                key(tab.id) {
-                    AndroidView(factory = { tab.webView },
+                key(tab.id, tab.webViewGen) {
+                    AndroidView(
+                        factory = {
+                            (tab.webView.parent as? ViewGroup)
+                                ?.removeView(tab.webView)
+                            tab.webView
+                        },
+                        update = { wv ->
+                            if (wv.tag != themeBg) {
+                                wv.tag = themeBg
+                                wv.setBackgroundColor(themeBg)
+                            }
+                        },
                         modifier = Modifier.fillMaxSize())
+                }
+                // Recovery card over a failed/stalled/blank page:
+                // visible error + retry paths instead of a black
+                // rectangle. Dismissible — an error body or a
+                // slow SPA may still be usable underneath.
+                if (panel == BrowserPanel.NONE &&
+                    (tab.error != null || tab.stalled || tab.blankPage)) {
+                    Box(Modifier.fillMaxSize().padding(20.dp),
+                        contentAlignment = Alignment.Center) {
+                        Surface(
+                            shape = RectShape,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp,
+                                MaterialTheme.colorScheme.outlineVariant),
+                        ) {
+                            Column(
+                                Modifier.padding(16.dp),
+                                verticalArrangement =
+                                    Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    when {
+                                        tab.error != null -> "Page failed to load"
+                                        tab.stalled -> "Page is taking too long"
+                                        else -> "Page rendered nothing"
+                                    },
+                                    style = MaterialTheme.typography.titleMedium,
+                                )
+                                Text(
+                                    tab.error ?: if (tab.stalled)
+                                        "No finish after 20 seconds. " +
+                                            "The proxy/relay path may be " +
+                                            "down, or the page hung."
+                                    else "The page finished loading but " +
+                                        "painted no content. A software-" +
+                                        "rendering retry often fixes a " +
+                                        "blank/black page.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                )
+                                Row(
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Button(onClick = {
+                                        tab.error = null
+                                        tab.stalled = false
+                                        tab.blankPage = false
+                                        tab.loadAttempt++
+                                        tab.loading = true
+                                        tab.progress = 0
+                                        if (tab.webView.url.isNullOrBlank()) {
+                                            tab.webView.loadUrl(tab.url)
+                                        } else tab.webView.reload()
+                                    }, shape = RectShape) { Text("Reload") }
+                                    OutlinedButton(onClick = {
+                                        recreateTab(tab,
+                                            softwareLayer = true)
+                                    }, shape = RectShape) {
+                                        Text(if (tab.softwareLayer)
+                                            "Recreate page"
+                                        else "Software rendering")
+                                    }
+                                }
+                                Row(
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(8.dp),
+                                ) {
+                                    TextButton(onClick = { goHome() }) {
+                                        Text("Home")
+                                    }
+                                    TextButton(onClick = {
+                                        tab.error = null
+                                        tab.stalled = false
+                                        tab.blankPage = false
+                                    }) { Text("Dismiss") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // HTML5 fullscreen (video): without hosting this
+            // view the player area is simply black.
+            customView?.let { cv ->
+                Box(Modifier.fillMaxSize().background(Color.Black)) {
+                    key(cv) {
+                        AndroidView(
+                            factory = {
+                                (cv.parent as? ViewGroup)?.removeView(cv)
+                                cv
+                            },
+                            modifier = Modifier.fillMaxSize())
+                    }
                 }
             }
 
@@ -937,13 +1348,13 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                                 if (!t.isHome && t.url.isNotBlank() &&
                                     t.webView.url.isNullOrBlank()) {
                                     t.loading = true; t.progress = 0
-                                    t.webView.loadUrl(t.url)
+                                    if (proxyReady) t.webView.loadUrl(t.url)
                                 }
                                 panel = BrowserPanel.NONE
                             },
                             onNew = { newTab(); panel = BrowserPanel.NONE },
                             onCloseTab = { t ->
-                                t.webView.stopLoading(); t.webView.destroy()
+                                destroyWebView(t.webView)
                                 tabs.remove(t)
                                 if (tabs.isEmpty()) newTab()
                                 else if (activeId == t.id) {
@@ -953,7 +1364,9 @@ fun BrowserScreen(vm: GNetViewModel, onExit: () -> Unit = {}) {
                                     if (!last.isHome && last.url.isNotBlank() &&
                                         last.webView.url.isNullOrBlank()) {
                                         last.loading = true; last.progress = 0
-                                        last.webView.loadUrl(last.url)
+                                        if (proxyReady) {
+                                            last.webView.loadUrl(last.url)
+                                        }
                                     }
                                 }
                             },
@@ -2064,25 +2477,36 @@ private fun ToolButton(label: String, id: String, busyId: String?,
     }
 }
 
-/** Point the (only) WebView at the local HTTP proxy, or clear. */
-private fun applyBrowserProxy(useGnet: Boolean, httpPort: Int) {
+/** Point the (only) WebView at the local HTTP proxy, or clear.
+ *  [onApplied] runs on the main thread only once the override
+ *  is actually in effect — loads must wait for it, the call
+ *  itself is async. Unsupported/failure still calls back (page
+ *  then goes direct, as before) so the browser never wedges. */
+private fun applyBrowserProxy(
+    useGnet: Boolean, httpPort: Int, onApplied: () -> Unit,
+) {
+    val main = Handler(Looper.getMainLooper())
     if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
         LogStore.log("browser", "WebView proxy override unsupported on this device")
+        main.post(onApplied)
         return
     }
-    val executor = Executor { it.run() }
+    val executor = Executor { main.post(it) }
     runCatching {
         if (useGnet) {
             val config = ProxyConfig.Builder()
                 .addProxyRule("127.0.0.1:$httpPort")
                 .build()
-            ProxyController.getInstance().setProxyOverride(config, executor) {}
+            ProxyController.getInstance()
+                .setProxyOverride(config, executor) { onApplied() }
             LogStore.log("browser", "proxy override 127.0.0.1:$httpPort")
         } else {
-            ProxyController.getInstance().clearProxyOverride(executor) {}
+            ProxyController.getInstance()
+                .clearProxyOverride(executor) { onApplied() }
             LogStore.log("browser", "proxy override cleared")
         }
     }.onFailure {
         LogStore.log("browser", "proxy override: ${it.message}")
+        main.post(onApplied)
     }
 }

@@ -48,7 +48,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -69,8 +68,9 @@ import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.PushPin
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Unarchive
-import androidx.compose.material.icons.outlined.ViewAgenda
-import androidx.compose.material.icons.outlined.ViewHeadline
+import androidx.compose.material.icons.outlined.SwapHoriz
+import androidx.compose.material.icons.outlined.KeyboardArrowLeft
+import androidx.compose.material.icons.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Reply
 import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.AttachFile
@@ -109,15 +109,11 @@ import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material.icons.outlined.VisibilityOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.SwipeToDismissBox
-import androidx.compose.material3.SwipeToDismissBoxValue
-import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -192,6 +188,7 @@ import com.gnet.app.telegram.TgSearchHit
 import com.gnet.app.telegram.TgMedia
 import com.gnet.app.telegram.TgMessage
 import com.gnet.app.telegram.outgoingRead
+import com.gnet.app.telegram.tgEntitySpans
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import java.io.File
@@ -450,7 +447,20 @@ fun TelegramScreen(vm: GNetViewModel) {
             "contacts" -> {
                 Column(Modifier.fillMaxSize()) {
                     Box(Modifier.weight(1f)) {
-                        TgContactsPage { extraPage = null }
+                        TgContactsPage(
+                            onBack = { extraPage = null },
+                            onOpenChat = { contact ->
+                                // Clear the contacts page first:
+                                // it renders above the chat, so
+                                // startChatWith alone left the
+                                // user on Contacts.
+                                extraPage = null
+                                TelegramManager.startChatWith(
+                                    contact.id, contact.name,
+                                    contact.username, contact.kind,
+                                )
+                            },
+                        )
                     }
                     TgMiniPlayerBar()
                 }
@@ -902,6 +912,20 @@ fun TelegramScreen(vm: GNetViewModel) {
                 chats, Modifier.weight(1f),
                 onOpenContacts = { extraPage = "contacts" },
                 onOpenSettings = { extraPage = "settings" },
+                accounts = tgAccounts.tgAccounts.map { account ->
+                    TgAccountOption(
+                        id = account.id,
+                        name = account.name.ifBlank { "Account" },
+                        active = account.id ==
+                            tgAccounts.activeTg?.id,
+                    )
+                },
+                onSwitchAccount = { accountId ->
+                    TelegramManager.switchAccount(
+                        context, accountId, settings,
+                    )
+                    tgAccounts = UtilityAccounts.load(context)
+                },
             )
         } else {
             Column(
@@ -1181,16 +1205,24 @@ fun TelegramScreen(vm: GNetViewModel) {
 // ── Chat list (Telegram-style) ───────────────────────────────────
 //
 // Folder tabs, stories row, archived page, pinned/saved first,
-// swipe + long-press actions, search over chats and messages.
+// tap-hold options (no swipe), search over chats/messages.
 // The list is a LazyColumn with stable keys/content types and
 // all filtering/sorting is remembered off the composition path:
 // the old layout composed every chat card eagerly inside a
 // verticalScroll column, which was the main list jank.
 
+private data class TgAccountOption(
+    val id: String,
+    val name: String,
+    val active: Boolean,
+)
+
 private data class TgListTab(
     val key: String,
     val title: String,
     val unread: Int,
+    /** True when every unread chat in the tab is muted. */
+    val unreadMuted: Boolean = false,
 )
 
 @Composable
@@ -1199,6 +1231,8 @@ private fun TelegramChatList(
     modifier: Modifier = Modifier,
     onOpenContacts: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
+    accounts: List<TgAccountOption> = emptyList(),
+    onSwitchAccount: (String) -> Unit = {},
 ) {
     val folders by TelegramManager.folders.collectAsState()
     val stories by TelegramManager.stories.collectAsState()
@@ -1209,8 +1243,7 @@ private fun TelegramChatList(
     var archivedOpen by rememberSaveable { mutableStateOf(false) }
     var searchOpen by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    // Density: two-line preview (Telegram default) or one-line.
-    var twoLine by rememberSaveable { mutableStateOf(true) }
+    var accountMenu by remember { mutableStateOf(false) }
     var menuChatId by remember { mutableStateOf<Long?>(null) }
     // (chatId, "clear" | "delete") awaiting confirmation.
     var confirm by remember {
@@ -1244,8 +1277,13 @@ private fun TelegramChatList(
     val tabs = remember(chats, folders) {
         val active = chats.filter { !it.archived }
         fun unreadOf(list: List<TgChat>) = list.sumOf { it.unread }
+        fun mutedOnly(list: List<TgChat>) =
+            list.any { it.unread > 0 } &&
+                list.none { it.unread > 0 && !it.muted }
         val result = mutableListOf(
-            TgListTab("all", "All", unreadOf(active)),
+            TgListTab(
+                "all", "All", unreadOf(active), mutedOnly(active),
+            ),
         )
         if (folders.isNotEmpty()) {
             folders.forEach { folder ->
@@ -1254,7 +1292,7 @@ private fun TelegramChatList(
                 }
                 result += TgListTab(
                     "folder:${folder.id}", folder.title,
-                    unreadOf(inFolder),
+                    unreadOf(inFolder), mutedOnly(inFolder),
                 )
             }
         } else {
@@ -1280,6 +1318,7 @@ private fun TelegramChatList(
                 if (inTab.isNotEmpty()) {
                     result += TgListTab(
                         key, title, unreadOf(inTab),
+                        mutedOnly(inTab),
                     )
                 }
             }
@@ -1296,6 +1335,11 @@ private fun TelegramChatList(
     }
     val archivedUnread = remember(chats) {
         chats.filter { it.archived }.sumOf { it.unread }
+    }
+    val archivedUnreadMuted = remember(chats) {
+        val archived = chats.filter { it.archived }
+        archived.any { it.unread > 0 } &&
+            archived.none { it.unread > 0 && !it.muted }
     }
     val chatsById = remember(chats) { chats.associateBy { it.id } }
 
@@ -1357,7 +1401,7 @@ private fun TelegramChatList(
         var param by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showJoin = false },
-            title = { Text("Join or start bot") },
+            title = { Text("New chat") },
             text = {
                 Column(
                     verticalArrangement =
@@ -1601,7 +1645,69 @@ private fun TelegramChatList(
                     )
                 }
                 else -> {
+                    // Header icons, in order: account switch,
+                    // search, new chat, contacts, settings.
                     Spacer(Modifier.weight(1f))
+                    Box {
+                        IconButton(
+                            onClick = { accountMenu = true },
+                        ) {
+                            Icon(
+                                Icons.Outlined.SwapHoriz,
+                                "Switch account",
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = accountMenu,
+                            onDismissRequest = {
+                                accountMenu = false
+                            },
+                        ) {
+                            if (accounts.isEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Account") },
+                                    onClick = {
+                                        accountMenu = false
+                                    },
+                                )
+                            }
+                            accounts.forEach { account ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            account.name,
+                                            maxLines = 1,
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        if (account.active) {
+                                            SelectedMark()
+                                        } else {
+                                            Spacer(
+                                                Modifier.size(18.dp),
+                                            )
+                                        }
+                                    },
+                                    onClick = {
+                                        accountMenu = false
+                                        if (!account.active) {
+                                            onSwitchAccount(
+                                                account.id,
+                                            )
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    IconButton(
+                        onClick = { searchOpen = true },
+                    ) {
+                        Icon(Icons.Outlined.Search, "Search")
+                    }
+                    IconButton(onClick = { showJoin = true }) {
+                        Icon(Icons.Outlined.Edit, "New chat")
+                    }
                     IconButton(onClick = onOpenContacts) {
                         Icon(Icons.Outlined.People, "Contacts")
                     }
@@ -1610,29 +1716,6 @@ private fun TelegramChatList(
                             Icons.Outlined.Settings,
                             "Telegram settings",
                         )
-                    }
-                    IconButton(onClick = { showJoin = true }) {
-                        Icon(
-                            Icons.Outlined.PersonAdd,
-                            "Join or start bot",
-                        )
-                    }
-                    IconButton(
-                        onClick = { twoLine = !twoLine },
-                    ) {
-                        Icon(
-                            if (twoLine) {
-                                Icons.Outlined.ViewHeadline
-                            } else Icons.Outlined.ViewAgenda,
-                            if (twoLine) {
-                                "One-line preview"
-                            } else "Two-line preview",
-                        )
-                    }
-                    IconButton(
-                        onClick = { searchOpen = true },
-                    ) {
-                        Icon(Icons.Outlined.Search, "Search")
                     }
                 }
             }
@@ -1747,7 +1830,8 @@ private fun TelegramChatList(
                             )
                             if (tab.unread > 0) {
                                 CountBadge(
-                                    tab.unread, muted = false,
+                                    tab.unread,
+                                    muted = tab.unreadMuted,
                                 )
                             }
                         }
@@ -1810,7 +1894,8 @@ private fun TelegramChatList(
                         }
                         if (archivedUnread > 0) {
                             CountBadge(
-                                archivedUnread, muted = true,
+                                archivedUnread,
+                                muted = archivedUnreadMuted,
                             )
                         }
                     }
@@ -1834,12 +1919,17 @@ private fun TelegramChatList(
                 key = { it.id },
                 contentType = { "chat" },
             ) { chat ->
-                SwipeChatRow(
-                    chat = chat,
-                    twoLine = twoLine,
-                    onClick = onOpenChat,
-                    onLongClick = onLongPressChat,
-                )
+                // No swipe actions: tap opens, tap-hold opens
+                // the options menu (pin/archive/mute/read/
+                // clear/delete).
+                Column {
+                    ChatListRow(chat, onOpenChat, onLongPressChat)
+                    HorizontalDivider(
+                        Modifier.padding(start = 80.dp),
+                        color = MaterialTheme.colorScheme
+                            .outlineVariant.copy(alpha = 0.5f),
+                    )
+                }
             }
             if (visible.isEmpty() &&
                 !(searchOpen && query.isNotBlank())
@@ -1940,9 +2030,9 @@ private fun MenuRow(
 private fun CountBadge(count: Int, muted: Boolean) {
     Surface(
         shape = PillShape,
+        // Muted unread counter is gray, never accent-colored.
         color = if (muted) {
-            MaterialTheme.colorScheme.onSurfaceVariant
-                .copy(alpha = 0.55f)
+            Color(0xFF8A8D93)
         } else MaterialTheme.colorScheme.primary,
     ) {
         Text(
@@ -1957,110 +2047,10 @@ private fun CountBadge(count: Int, muted: Boolean) {
     }
 }
 
-/**
- * Swipe right archives/unarchives, swipe left mutes/unmutes
- * (Telegram's two main swipe actions); the row snaps back and
- * the list reorders from the manager's next chats emission.
- */
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SwipeChatRow(
-    chat: TgChat,
-    twoLine: Boolean,
-    onClick: (Long) -> Unit,
-    onLongClick: (Long) -> Unit,
-) {
-    val state = rememberSwipeToDismissBoxState(
-        confirmValueChange = { value ->
-            when (value) {
-                SwipeToDismissBoxValue.StartToEnd ->
-                    TelegramManager.archiveChat(
-                        chat.id, !chat.archived,
-                    )
-                SwipeToDismissBoxValue.EndToStart ->
-                    TelegramManager.muteChat(
-                        chat.id, !chat.muted,
-                    )
-                SwipeToDismissBoxValue.Settled -> Unit
-            }
-            false
-        },
-        positionalThreshold = { it * 0.4f },
-    )
-    SwipeToDismissBox(
-        state = state,
-        backgroundContent = {
-            val direction = state.dismissDirection
-            val archiveSide =
-                direction == SwipeToDismissBoxValue.StartToEnd
-            Box(
-                Modifier.fillMaxSize().background(
-                    if (archiveSide) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme
-                            .onSurfaceVariant
-                    },
-                ).padding(horizontal = 20.dp),
-                contentAlignment = if (archiveSide) {
-                    Alignment.CenterStart
-                } else Alignment.CenterEnd,
-            ) {
-                Column(
-                    horizontalAlignment =
-                        Alignment.CenterHorizontally,
-                ) {
-                    Icon(
-                        if (archiveSide) {
-                            if (chat.archived) {
-                                Icons.Outlined.Unarchive
-                            } else Icons.Outlined.Archive
-                        } else if (chat.muted) {
-                            Icons.Outlined.Notifications
-                        } else {
-                            Icons.Outlined.NotificationsOff
-                        },
-                        null,
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(22.dp),
-                    )
-                    Text(
-                        when {
-                            archiveSide && chat.archived ->
-                                "Unarchive"
-                            archiveSide -> "Archive"
-                            chat.muted -> "Unmute"
-                            else -> "Mute"
-                        },
-                        style = MaterialTheme.typography
-                            .labelSmall,
-                        color = MaterialTheme.colorScheme
-                            .onPrimary,
-                    )
-                }
-            }
-        },
-    ) {
-        Column(
-            Modifier.background(
-                MaterialTheme.colorScheme.background,
-            ),
-        ) {
-            ChatListRow(chat, twoLine, onClick, onLongClick)
-            HorizontalDivider(
-                Modifier.padding(start = 80.dp),
-                color = MaterialTheme.colorScheme
-                    .outlineVariant.copy(alpha = 0.5f),
-            )
-        }
-    }
-}
-
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatListRow(
     chat: TgChat,
-    twoLine: Boolean,
     onClick: (Long) -> Unit,
     onLongClick: (Long) -> Unit,
 ) {
@@ -2192,14 +2182,16 @@ private fun ChatListRow(
                     preview,
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
-                    maxLines = if (twoLine) 2 else 1,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
                 if (chat.mentionUnread > 0) {
                     Surface(
                         shape = CircleShape,
-                        color = scheme.primary,
+                        color = if (chat.muted) {
+                            Color(0xFF8A8D93)
+                        } else scheme.primary,
                     ) {
                         Text(
                             "@",
@@ -2290,7 +2282,7 @@ private fun SearchHitRow(
                     text,
                     style = MaterialTheme.typography.bodySmall,
                     color = scheme.onSurfaceVariant,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
@@ -2362,6 +2354,26 @@ private fun TelegramChatView(chat: TgChat) {
         .collectAsState()
     val botCommands by TelegramManager.botCommands.collectAsState()
     val uploading by TelegramManager.uploading.collectAsState()
+    val topics by TelegramManager.topics.collectAsState()
+    val topicsLoading by TelegramManager.topicsLoading
+        .collectAsState()
+    val openTopic by TelegramManager.openTopic.collectAsState()
+    val callbackAnswer by TelegramManager.callbackAnswer
+        .collectAsState()
+    // Bot callback with alert=True: modal answer.
+    callbackAnswer?.let { answer ->
+        AlertDialog(
+            onDismissRequest = {
+                TelegramManager.clearCallbackAnswer()
+            },
+            text = { Text(answer) },
+            confirmButton = {
+                TextButton(onClick = {
+                    TelegramManager.clearCallbackAnswer()
+                }) { Text("OK") }
+            },
+        )
+    }
     var draft by remember(chat.id) {
         mutableStateOf(chat.draft)
     }
@@ -2965,6 +2977,16 @@ private fun TelegramChatView(chat: TgChat) {
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.padding(vertical = 8.dp),
         ) {
+            if (openTopic != null) {
+                IconButton(
+                    onClick = { TelegramManager.closeTopic() },
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Outlined.ArrowBack,
+                        "Back to topics",
+                    )
+                }
+            }
             ChatAvatar(
                 chat.title, chat.kind,
                 onClick = {
@@ -2979,7 +3001,7 @@ private fun TelegramChatView(chat: TgChat) {
                 },
             ) {
                 Text(
-                    chat.title,
+                    openTopic?.title ?: chat.title,
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -2988,6 +3010,8 @@ private fun TelegramChatView(chat: TgChat) {
                 )
                 val typing = chat.typing
                 val sub = when {
+                    openTopic != null -> chat.title
+                    chat.forum -> "Topics"
                     typing.isNotBlank() -> typing
                     chat.online -> "online"
                     chat.username.isNotBlank() ->
@@ -3021,7 +3045,191 @@ private fun TelegramChatView(chat: TgChat) {
             }
         }
 
-        val listState = rememberLazyListState()
+        if (chat.forum && openTopic == null) {
+            // Forum: topics list (tap opens the topic thread;
+            // sending happens inside a topic).
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(vertical = 4.dp),
+            ) {
+                Text(
+                    "Topics",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                if (topicsLoading) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                    )
+                }
+                IconButton(
+                    onClick = {
+                        TelegramManager.loadTopics(chat.id)
+                    },
+                ) {
+                    Icon(Icons.Outlined.Refresh, "Refresh topics")
+                }
+            }
+            LazyColumn(
+                Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(bottom = 12.dp),
+            ) {
+                items(
+                    topics,
+                    key = { it.id },
+                    contentType = { "topic" },
+                ) { topic ->
+                    val scheme = MaterialTheme.colorScheme
+                    val preview = remember(
+                        topic.lastMessage, topic.lastEntities,
+                        scheme.primary,
+                    ) {
+                        tgAnnotated(
+                            topic.lastMessage,
+                            topic.lastEntities,
+                            linkColor = scheme.primary,
+                            quoteBackground =
+                                scheme.surfaceVariant,
+                            spoilerBackground =
+                                scheme.onSurfaceVariant,
+                            spoilerRevealed = false,
+                            annotate = false,
+                        )
+                    }
+                    Row(
+                        Modifier.fillMaxWidth()
+                            .clickable {
+                                TelegramManager.openTopic(topic)
+                            }
+                            .padding(vertical = 10.dp),
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                        horizontalArrangement =
+                            Arrangement.spacedBy(12.dp),
+                    ) {
+                        Box(
+                            Modifier.size(44.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    scheme.surfaceVariant,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                Icons.Outlined.Group, null,
+                                modifier = Modifier.size(22.dp),
+                                tint = scheme.onSurfaceVariant,
+                            )
+                        }
+                        Column(
+                            Modifier.weight(1f),
+                            verticalArrangement =
+                                Arrangement.spacedBy(2.dp),
+                        ) {
+                            Row(
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    topic.title,
+                                    fontWeight =
+                                        FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow =
+                                        TextOverflow.Ellipsis,
+                                    modifier =
+                                        Modifier.weight(1f),
+                                )
+                                if (topic.closed) {
+                                    SmallChip("closed")
+                                }
+                                if (topic.pinned) {
+                                    Icon(
+                                        Icons.Outlined.PushPin,
+                                        "Pinned topic",
+                                        modifier =
+                                            Modifier.size(14.dp),
+                                        tint =
+                                            scheme.onSurfaceVariant,
+                                    )
+                                }
+                                val timeText =
+                                    formatChatListTime(
+                                        topic.lastDate,
+                                    )
+                                if (timeText.isNotEmpty()) {
+                                    Text(
+                                        timeText,
+                                        style = MaterialTheme
+                                            .typography.labelSmall,
+                                        color =
+                                            scheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Row(
+                                verticalAlignment =
+                                    Alignment.CenterVertically,
+                                horizontalArrangement =
+                                    Arrangement.spacedBy(6.dp),
+                            ) {
+                                Text(
+                                    preview,
+                                    style = MaterialTheme
+                                        .typography.bodySmall,
+                                    color =
+                                        scheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow =
+                                        TextOverflow.Ellipsis,
+                                    modifier =
+                                        Modifier.weight(1f),
+                                )
+                                if (topic.unread > 0) {
+                                    CountBadge(
+                                        topic.unread,
+                                        muted = chat.muted,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    HorizontalDivider(
+                        Modifier.padding(start = 56.dp),
+                        color = scheme.outlineVariant
+                            .copy(alpha = 0.5f),
+                    )
+                }
+                if (topics.isEmpty() && !topicsLoading) {
+                    item(key = "no-topics") {
+                        Text(
+                            "No topics loaded.",
+                            color = MaterialTheme.colorScheme
+                                .onSurfaceVariant,
+                            modifier = Modifier.padding(20.dp),
+                        )
+                    }
+                }
+            }
+            TgMiniPlayerBar(
+                modifier = Modifier.padding(vertical = 8.dp),
+                horizontalPadding = 0.dp,
+            )
+            return@Column
+        }
+
+        // Keyed by chat+topic: a fresh list state starts at
+        // index 0, which reverseLayout puts at the bottom
+        // (newest). Unkeyed, the previous chat's scroll offset
+        // carried over and the chat opened mid-history.
+        val listState = remember(chat.id, openTopic?.id) {
+            androidx.compose.foundation.lazy.LazyListState()
+        }
         // reverseLayout: index 0 is the newest message at the
         // bottom; scrolling to the top reaches the end of the
         // reversed list, which triggers loadOlder().
@@ -3038,6 +3246,31 @@ private fun TelegramChatView(chat: TgChat) {
         }
         val reversedMessages = remember(messages) {
             messages.asReversed()
+        }
+        // Open at the bottom once history first lands (cache may
+        // render first, then the fetch replaces it), and follow
+        // new messages only while already at the bottom or when
+        // the new one is mine (command/reply-keyboard send).
+        var openedAtBottom by remember(
+            chat.id, openTopic?.id,
+        ) { mutableStateOf(false) }
+        var lastNewestId by remember(
+            chat.id, openTopic?.id,
+        ) { mutableStateOf(0L) }
+        LaunchedEffect(messages) {
+            val newest = messages.lastOrNull() ?: return@LaunchedEffect
+            val atBottom = listState.firstVisibleItemIndex <= 1
+            if (!openedAtBottom) {
+                openedAtBottom = true
+                lastNewestId = newest.id
+                listState.scrollToItem(0)
+            } else if (newest.id != lastNewestId) {
+                val wasMine = newest.outgoing
+                lastNewestId = newest.id
+                if (atBottom || wasMine) {
+                    listState.animateScrollToItem(0)
+                }
+            }
         }
         // Stable lambdas: fresh closures here made every
         // visible bubble recompose on any ChatView recomposition
@@ -4136,49 +4369,108 @@ private fun MessageBubble(
                         }
                     }
                 }
+                // Bot inline buttons: glass (translucent fill +
+                // hairline border over the bubble), with a
+                // spinner while a callback is in flight so the
+                // tap visibly registers before the answer lands.
+                var pendingButton by remember(message.id) {
+                    mutableStateOf<String?>(null)
+                }
                 message.buttons.forEach { row ->
                     Row(
                         horizontalArrangement =
                             Arrangement.spacedBy(6.dp),
                     ) {
                         row.forEach { button ->
-                            OutlinedButton(
-                                onClick = {
-                                    when (button.type) {
-                                        "url" -> openExternalUrl(
-                                            context, button.url,
-                                        )
-                                        "callback" ->
-                                            TelegramManager.callback(
-                                                message.id,
-                                                button.dataB64,
-                                            )
-                                        "switch" ->
-                                            onDraft(button.text)
-                                        else -> TelegramManager
-                                            .sendText(button.text)
-                                    }
-                                },
+                            val pending = pendingButton ==
+                                button.text + button.dataB64
+                            Surface(
                                 shape = PillShape,
-                                colors = ButtonDefaults
-                                    .outlinedButtonColors(
-                                        contentColor = palette.link,
-                                    ),
-                                modifier = Modifier.weight(1f),
-                                contentPadding = PaddingValues(
-                                    horizontal = 6.dp,
-                                    vertical = 4.dp,
+                                color = palette.text
+                                    .copy(alpha = 0.08f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    palette.text
+                                        .copy(alpha = 0.22f),
                                 ),
+                                modifier = Modifier.weight(1f)
+                                    .clickable(
+                                        enabled = pendingButton ==
+                                            null,
+                                    ) {
+                                        when (button.type) {
+                                            "url" ->
+                                                openExternalUrl(
+                                                    context,
+                                                    button.url,
+                                                )
+                                            "callback" -> {
+                                                pendingButton =
+                                                    button.text +
+                                                        button.dataB64
+                                                TelegramManager
+                                                    .callback(
+                                                        message.id,
+                                                        button.dataB64,
+                                                    )
+                                            }
+                                            "switch" ->
+                                                onDraft(button.text)
+                                            else -> TelegramManager
+                                                .sendText(
+                                                    button.text,
+                                                )
+                                        }
+                                    },
                             ) {
-                                Text(
-                                    button.text, maxLines = 2,
-                                    overflow =
-                                        TextOverflow.Ellipsis,
-                                    style = MaterialTheme.typography
-                                        .bodySmall,
-                                )
+                                Row(
+                                    Modifier.padding(
+                                        horizontal = 8.dp,
+                                        vertical = 7.dp,
+                                    ),
+                                    horizontalArrangement =
+                                        Arrangement.Center,
+                                    verticalAlignment =
+                                        Alignment.CenterVertically,
+                                ) {
+                                    if (pending) {
+                                        CircularProgressIndicator(
+                                            modifier =
+                                                Modifier.size(13.dp),
+                                            strokeWidth = 2.dp,
+                                            color = palette.link,
+                                        )
+                                        Spacer(Modifier.size(6.dp))
+                                    }
+                                    Text(
+                                        button.text, maxLines = 2,
+                                        overflow =
+                                            TextOverflow.Ellipsis,
+                                        textAlign = TextAlign.Center,
+                                        style = MaterialTheme
+                                            .typography.bodySmall,
+                                        fontWeight =
+                                            FontWeight.Medium,
+                                        color = palette.link,
+                                    )
+                                }
                             }
                         }
+                    }
+                }
+                // Clear the spinner when the bot answers/edits:
+                // a changed button set or a callback answer.
+                val callbackAnswer by TelegramManager
+                    .callbackAnswer.collectAsState()
+                LaunchedEffect(message.buttons, callbackAnswer) {
+                    if (callbackAnswer != null) {
+                        pendingButton = null
+                    }
+                }
+                LaunchedEffect(pendingButton) {
+                    if (pendingButton != null) {
+                        delay(15000)
+                        pendingButton = null
                     }
                 }
                 Row(
@@ -5073,6 +5365,7 @@ private fun MediaViewer(viewer: TelegramManager.Viewer) {
                 viewer.path.endsWith(".gif", true)
             val isGifVideo = !isGif &&
                 (viewer.kind == "gif" ||
+                    viewer.kind == "video" ||
                     viewer.kind == "video_sticker") &&
                 (viewer.mime.startsWith("video/") ||
                     viewer.path.endsWith(".mp4", true) ||
@@ -5127,11 +5420,9 @@ private fun tgAnnotated(
     annotate: Boolean,
 ): AnnotatedString = buildAnnotatedString {
     append(text)
-    entities.forEach { entity ->
-        val start = entity.offset.coerceIn(0, text.length)
-        val end = (entity.offset + entity.length)
-            .coerceIn(start, text.length)
-        if (end <= start) return@forEach
+    tgEntitySpans(text, entities).forEach { entity ->
+        val start = entity.start
+        val end = entity.end
         when (entity.type) {
             "bold" -> addStyle(
                 SpanStyle(fontWeight = FontWeight.Bold),
@@ -5665,6 +5956,188 @@ private fun TelegramProfileView(
                     shape = PillShape,
                     modifier = Modifier.fillMaxWidth().height(48.dp),
                 ) { Text("Open chat") }
+                // Profile photos: browse all of them, or jump
+                // straight to the current one. Video profile
+                // photos download as MP4 and play in the viewer.
+                val profilePhotos by TelegramManager
+                    .profilePhotos.collectAsState()
+                val profilePhotosLoading by TelegramManager
+                    .profilePhotosLoading.collectAsState()
+                var photoIndex by remember(current.id) {
+                    mutableStateOf(0)
+                }
+                Row(
+                    horizontalArrangement =
+                        Arrangement.spacedBy(8.dp),
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            photoIndex = 0
+                            TelegramManager.loadProfilePhotos()
+                        },
+                        enabled = !profilePhotosLoading,
+                        shape = PillShape,
+                        modifier = Modifier.weight(1f)
+                            .height(44.dp),
+                    ) {
+                        if (profilePhotosLoading) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                            )
+                            Spacer(Modifier.size(8.dp))
+                        }
+                        Text("All profile photos", maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            TelegramManager
+                                .showCurrentProfilePhoto()
+                        },
+                        enabled = !profilePhotosLoading,
+                        shape = PillShape,
+                        modifier = Modifier.weight(1f)
+                            .height(44.dp),
+                    ) {
+                        Text(
+                            "Show current profile photo",
+                            maxLines = 1,
+                        )
+                    }
+                }
+                if (profilePhotos.isNotEmpty()) {
+                    val index = photoIndex.coerceIn(
+                        0, profilePhotos.lastIndex,
+                    )
+                    val photo = profilePhotos[index]
+                    Row(
+                        verticalAlignment =
+                            Alignment.CenterVertically,
+                        horizontalArrangement =
+                            Arrangement.spacedBy(8.dp),
+                    ) {
+                        IconButton(
+                            onClick = {
+                                photoIndex =
+                                    (index - 1).coerceAtLeast(0)
+                            },
+                            enabled = index > 0,
+                        ) {
+                            Icon(
+                                Icons.Outlined
+                                    .KeyboardArrowLeft,
+                                "Previous profile photo",
+                            )
+                        }
+                        Column(
+                            Modifier.weight(1f),
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally,
+                        ) {
+                            Text(
+                                "${index + 1} / " +
+                                    "${profilePhotos.size}" +
+                                    if (photo.current) {
+                                        " · current"
+                                    } else "",
+                                style = MaterialTheme.typography
+                                    .labelMedium,
+                            )
+                            Text(
+                                listOf(
+                                    if (photo.hasVideo) {
+                                        "Video profile photo"
+                                    } else "Photo",
+                                    if (photo.date > 0) {
+                                        formatDateTime(
+                                            photo.date.toLong(),
+                                        )
+                                    } else "",
+                                ).filter { it.isNotBlank() }
+                                    .joinToString(" · "),
+                                style = MaterialTheme.typography
+                                    .bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 1,
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                photoIndex = (index + 1)
+                                    .coerceAtMost(
+                                        profilePhotos.lastIndex,
+                                    )
+                            },
+                            enabled =
+                                index < profilePhotos.lastIndex,
+                        ) {
+                            Icon(
+                                Icons.Outlined
+                                    .KeyboardArrowRight,
+                                "Next profile photo",
+                            )
+                        }
+                    }
+                    // Downloaded stills preview inline; video
+                    // photos play inline once downloaded.
+                    val local = photo.localPath
+                    if (local != null && photo.localIsVideo) {
+                        LoopingVideo(
+                            local,
+                            Modifier.fillMaxWidth()
+                                .height(240.dp)
+                                .clip(CardShape),
+                        )
+                    } else if (local != null) {
+                        val bmp = rememberDownsampledBitmap(
+                            local, maxPx = 512,
+                        )
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription =
+                                    "Profile photo",
+                                modifier = Modifier.fillMaxWidth()
+                                    .height(240.dp)
+                                    .clip(CardShape),
+                                contentScale =
+                                    ContentScale.Crop,
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            TelegramManager
+                                .downloadProfilePhoto(photo)
+                        },
+                        enabled = !profilePhotosLoading,
+                        shape = PillShape,
+                        modifier = Modifier.fillMaxWidth()
+                            .height(44.dp),
+                    ) {
+                        Icon(
+                            if (photo.hasVideo) {
+                                Icons.Outlined.PlayArrow
+                            } else Icons.Outlined.Photo,
+                            null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(Modifier.size(8.dp))
+                        Text(
+                            when {
+                                photo.localPath != null &&
+                                    photo.hasVideo ->
+                                    "Play profile video"
+                                photo.localPath != null ->
+                                    "View profile photo"
+                                photo.hasVideo ->
+                                    "Download and play video"
+                                else -> "Download profile photo"
+                            },
+                        )
+                    }
+                }
                 val me by TelegramManager.me.collectAsState()
                 if (current.isSelf || current.id == me?.id) {
                     OutlinedButton(
@@ -6517,10 +6990,16 @@ private val TgTagRed = Color(0xFFF04438)
 @Composable
 private fun LastFetchTag() {
     val lastFetchAt by TelegramManager.lastFetchAt.collectAsState()
+    val pollingActive by TelegramManager.pollingActive
+        .collectAsState()
     var now by remember {
         mutableLongStateOf(System.currentTimeMillis())
     }
-    LaunchedEffect(Unit) {
+    // Re-tick the age label, and snap "now" forward the moment
+    // a fetch/poll lands so the tag flips to "just now" on the
+    // same recomposition (collectAsState on both flows).
+    LaunchedEffect(lastFetchAt) {
+        now = System.currentTimeMillis()
         while (true) {
             delay(25_000)
             now = System.currentTimeMillis()
@@ -6556,10 +7035,18 @@ private fun LastFetchTag() {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            Box(
-                Modifier.size(6.dp).clip(CircleShape)
-                    .background(dotColor),
-            )
+            if (pollingActive) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(10.dp),
+                    strokeWidth = 1.5.dp,
+                    color = dotColor,
+                )
+            } else {
+                Box(
+                    Modifier.size(6.dp).clip(CircleShape)
+                        .background(dotColor),
+                )
+            }
             Text(
                 label,
                 style = MaterialTheme.typography.labelMedium.copy(
@@ -6827,7 +7314,10 @@ private fun pickDateTime(
 }
 
 @Composable
-private fun TgContactsPage(onBack: () -> Unit) {
+private fun TgContactsPage(
+    onBack: () -> Unit,
+    onOpenChat: (com.gnet.app.telegram.TgContact) -> Unit,
+) {
     val contacts by TelegramManager.contacts.collectAsState()
     val loading by TelegramManager.contactsLoading.collectAsState()
     var query by rememberSaveable { mutableStateOf("") }
@@ -7061,12 +7551,7 @@ private fun TgContactsPage(onBack: () -> Unit) {
             ) { contact ->
                 Row(
                     Modifier.fillMaxWidth()
-                        .clickable {
-                            TelegramManager.startChatWith(
-                                contact.id, contact.name,
-                                contact.username, contact.kind,
-                            )
-                        }
+                        .clickable { onOpenChat(contact) }
                         .padding(vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement =
@@ -7172,6 +7657,7 @@ private fun PrivacyRow(
     onPick: (String) -> Unit,
 ) {
     var menu by remember { mutableStateOf(false) }
+    var pending by remember { mutableStateOf<String?>(null) }
     val labels = mapOf(
         "everyone" to "Everyone",
         "contacts" to "My contacts",
@@ -7214,12 +7700,43 @@ private fun PrivacyRow(
                             },
                             onClick = {
                                 menu = false
-                                if (option != value) onPick(option)
+                                // Confirm before changing
+                                // privacy (it replaces the whole
+                                // rule list server-side).
+                                if (option != value) {
+                                    pending = option
+                                }
                             },
                         )
                     }
             }
         }
+    }
+    pending?.let { option ->
+        AlertDialog(
+            onDismissRequest = { pending = null },
+            title = { Text("Change privacy?") },
+            text = {
+                Text(
+                    "$label: ${labels[value] ?: value} -> " +
+                        "${labels[option] ?: option}. " +
+                        "This replaces the current rule, " +
+                        "including any per-user exceptions " +
+                        "set in other Telegram apps.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pending = null
+                    onPick(option)
+                }) { Text("Change") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pending = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
@@ -7231,6 +7748,9 @@ private fun TgSettingsPage(onBack: () -> Unit) {
     val blocked by TelegramManager.blocked.collectAsState()
     val busy by TelegramManager.tgBusy.collectAsState()
     var confirmTerminateOthers by remember { mutableStateOf(false) }
+    var confirmTerminate by remember {
+        mutableStateOf<com.gnet.app.telegram.TgSessionInfo?>(null)
+    }
     var photoPublic by remember { mutableStateOf(false) }
     val photoPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument(),
@@ -7271,6 +7791,41 @@ private fun TgSettingsPage(onBack: () -> Unit) {
             dismissButton = {
                 TextButton(
                     onClick = { confirmTerminateOthers = false },
+                ) { Text("Cancel") }
+            },
+        )
+    }
+    confirmTerminate?.let { session ->
+        AlertDialog(
+            onDismissRequest = { confirmTerminate = null },
+            title = { Text("Terminate session?") },
+            text = {
+                Text(
+                    "Sign out " +
+                        listOf(
+                            session.device, session.appName,
+                            session.country,
+                        ).filter { it.isNotBlank() }
+                            .joinToString(" · ")
+                            .ifBlank { "this session" } +
+                        "? That device will need to log in " +
+                        "again.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmTerminate = null
+                    TelegramManager.terminateSession(session)
+                }) {
+                    Text(
+                        "Terminate",
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { confirmTerminate = null },
                 ) { Text("Cancel") }
             },
         )
@@ -7602,8 +8157,7 @@ private fun TgSettingsPage(onBack: () -> Unit) {
                         if (!session.current) {
                             OutlinedButton(
                                 onClick = {
-                                    TelegramManager
-                                        .terminateSession(session)
+                                    confirmTerminate = session
                                 },
                                 shape = PillShape,
                             ) { Text("Terminate") }

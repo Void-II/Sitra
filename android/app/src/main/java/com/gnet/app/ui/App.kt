@@ -508,6 +508,96 @@ private fun GNetTopBar(
     }
 }
 
+
+/**
+ * One-time setup card on the VPN tab. Dismissing it persists
+ * [GNetSettings.setupCardDismissed] (hot settings), so it never
+ * shows again; there is deliberately no way back in the UI.
+ */
+@Composable
+private fun SetupInfoCard(
+    settings: GNetSettings,
+    onDismiss: () -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    RelayCard {
+        Column(
+            Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Outlined.Info, null,
+                    Modifier.size(18.dp),
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Spacer(Modifier.size(8.dp))
+                Text(
+                    "First-time setup",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
+                )
+                TextButton(onClick = onDismiss) { Text("Dismiss") }
+            }
+            Text(
+                "Deploy Code.gs (and the Worker, unless you only " +
+                    "use Apps Script direct), add the deployment, " +
+                    "install the CA, pick an outbound, connect.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (expanded) {
+                Text(
+                    "1. Worker (skip for Apps Script direct only): " +
+                        "deploy worker.js from github.com/Void-II/" +
+                        "Sitra to Cloudflare, set AUTH_KEY and " +
+                        "ADMIN_KEY secrets (long random values), " +
+                        "bind a KV namespace as OUTBOUNDS_KV, and " +
+                        "note the Worker URL.\n" +
+                        "2. Apps Script: create a project at " +
+                        "script.google.com, paste Code.gs from the " +
+                        "repo, set the same AUTH_KEY and your " +
+                        "WORKER_URL (leave WORKER_URL empty for " +
+                        "script-direct only). Run authorizeSitra() " +
+                        "once and approve the permissions, then " +
+                        "Deploy > Web app: execute as Me, access " +
+                        "Anyone. Copy the deployment ID. After any " +
+                        "Code.gs edit, deploy a NEW VERSION or the " +
+                        "change does not go live.\n" +
+                        "3. Add deployment: Script tab > Setup > " +
+                        "Deployments — paste the deployment ID and " +
+                        "the AUTH_KEY, then Save.\n" +
+                        "4. CA certificate: Script tab > Setup > CA " +
+                        "Certificate — save it and install it in " +
+                        "Android Settings (Security > CA " +
+                        "certificate). Without it, HTTPS sites " +
+                        "will fail.\n" +
+                        "5. Outbound: pick one in the Outbound " +
+                        "selector below. Apps Script direct (the " +
+                        "default) exits from Google and needs no " +
+                        "Worker; other outbounds exit via the " +
+                        "Worker.\n" +
+                        "6. Connect: tap the power button and allow " +
+                        "the Android VPN consent.\n\n" +
+                        "Quotas: Apps Script allows about " +
+                        "${settings.quotaPerDay} relay items/day " +
+                        "per Google account and Cloudflare about " +
+                        "${settings.cfQuotaPerDay} Worker " +
+                        "requests/day. Add more deployments (other " +
+                        "accounts) to spread the load; usage is " +
+                        "shown on the Script tab.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            TextButton(onClick = { expanded = !expanded }) {
+                Text(if (expanded) "Hide steps" else "Show steps")
+            }
+        }
+    }
+}
+
 // ── VPN tab ──────────────────────────────────────────────────────────────
 
 @Composable
@@ -598,6 +688,11 @@ private fun VpnScreen(
             .padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
+        if (!settings.setupCardDismissed) {
+            SetupInfoCard(settings) {
+                vm.update { it.copy(setupCardDismissed = true) }
+            }
+        }
         // Connection card: shield + status are the focal point;
         // via line, summary chips, session/speeds, relay ping and
         // lifetime totals stay quiet around them. Connect itself

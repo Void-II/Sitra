@@ -116,7 +116,9 @@ data class GNetSettings(
         Outbound("direct", "Direct (Worker fetch)"),
         Outbound(SCRIPT_DIRECT_ID, "Apps Script direct"),
     ),
-    val selectedOutboundId: String = "direct",
+    /** Default exit for new installs / unset selection: Apps Script
+     *  direct (no Worker needed). A stored user selection is kept. */
+    val selectedOutboundId: String = SCRIPT_DIRECT_ID,
     val domainRules: List<DomainRule> = emptyList(),
     val frontingGroups: List<FrontingGroup> = DEFAULT_FRONTING_GROUPS,
     /** Worker base URL for direct outbound management (fallback path). */
@@ -191,6 +193,14 @@ data class GNetSettings(
      *  legacy/export only, so stale whole-settings saves can never
      *  flip a switch back on. */
     val utilityUseGnet: Map<String, Boolean> = emptyMap(),
+    /** Preload the embedded Python/Telethon module once, idle after
+     *  launch, so first Telegram open does not pay interpreter +
+     *  import cost. Default ON; turning it off only takes effect on
+     *  the next process start (Python cannot be unloaded). */
+    val pythonPreload: Boolean = true,
+    /** One-time VPN-tab setup card discarded; never shown again
+     *  once true (hot/plain persisted flag). */
+    val setupCardDismissed: Boolean = false,
 ) {
     fun useGnetFor(utility: String): Boolean =
         utilityUseGnet[utility] ?: true
@@ -272,6 +282,8 @@ data class GNetSettings(
         put("utilityUseGnet", JSONObject().apply {
             utilityUseGnet.forEach { (k, v) -> put(k, v) }
         })
+        put("pythonPreload", pythonPreload)
+        put("setupCardDismissed", setupCardDismissed)
         put("scriptLabels", JSONObject().apply {
             scriptLabels.forEach { (k, v) -> put(k, v) }
         })
@@ -375,7 +387,9 @@ data class GNetSettings(
                 parallelRelay = json.optBoolean("parallelRelay", false),
                 cacheEnabled = json.optBoolean("cacheEnabled", true),
                 vpnMode = json.optBoolean("vpnMode", true),
-                selectedOutboundId = json.optString("selectedOutboundId", "direct"),
+                selectedOutboundId = json
+                    .optString("selectedOutboundId")
+                    .ifBlank { SCRIPT_DIRECT_ID },
                 workerUrl = json.optString("workerUrl"),
                 adminKey = json.optString("adminKey"),
                 manageViaScript = json.optBoolean("manageViaScript", true),
@@ -406,6 +420,9 @@ data class GNetSettings(
                             .map { it to obj.optBoolean(it, true) }
                             .toMap()
                     } ?: emptyMap(),
+                pythonPreload = json.optBoolean("pythonPreload", true),
+                setupCardDismissed =
+                    json.optBoolean("setupCardDismissed", false),
                 scriptLabels = json.optJSONObject("scriptLabels")?.let { obj ->
                     obj.keys().asSequence()
                         .map { it to obj.optString(it) }

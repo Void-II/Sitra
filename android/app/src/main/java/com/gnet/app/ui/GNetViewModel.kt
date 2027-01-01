@@ -652,7 +652,7 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
                 selectedOutboundId =
                     if (s.selectedOutboundId == SCRIPT_DIRECT_ID ||
                         merged.any { it.id == s.selectedOutboundId })
-                        s.selectedOutboundId else "direct",
+                        s.selectedOutboundId else SCRIPT_DIRECT_ID,
             )
         }
     }
@@ -681,7 +681,11 @@ class GNetViewModel(app: Application) : AndroidViewModel(app) {
                     _syncState.value =
                         "Deleted. KV changes may take ~a minute to apply everywhere."
                     if (settings.value.selectedOutboundId == id) {
-                        update { it.copy(selectedOutboundId = "direct") }
+                        update {
+                            it.copy(
+                                selectedOutboundId = SCRIPT_DIRECT_ID,
+                            )
+                        }
                     }
                 }
                 .onFailure { _syncState.value = "Delete failed: ${it.message}" }

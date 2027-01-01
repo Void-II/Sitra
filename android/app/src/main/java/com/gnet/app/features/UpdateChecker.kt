@@ -72,6 +72,7 @@ data class ReleaseInfo(
 )
 
 object UpdateChecker {
+    const val REPO_URL = "https://github.com/Void-II/Sitra"
     private const val LATEST_URL =
         "https://api.github.com/repos/Void-II/Sitra/releases/latest"
     const val ACTIONS_URL =

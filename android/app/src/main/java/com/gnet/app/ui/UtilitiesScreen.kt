@@ -16,6 +16,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Cloud
+import androidx.compose.material.icons.outlined.CrisisAlert
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.Email
@@ -23,6 +24,8 @@ import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Send
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.QrCode
+import androidx.compose.material.icons.outlined.RssFeed
+import androidx.compose.material.icons.outlined.ShowChart
 import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,11 +48,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.gnet.app.core.EmailControl
+import com.gnet.app.core.UtilityStop
 import com.gnet.app.core.GitHubControl
 import com.gnet.app.data.LogStore
 import com.gnet.app.data.SettingsStore
 import com.gnet.app.download.DownloadManager
 import com.gnet.app.features.AppLockStore
+import com.gnet.app.features.MahsaScreen
+import com.gnet.app.features.PricesScreen
+import com.gnet.app.features.RssScreen
 import com.gnet.app.features.QrShareScreen
 import com.gnet.app.features.SpeedTestScreen
 import com.gnet.app.features.UtilityLockGate
@@ -68,6 +75,9 @@ enum class UtilityPage(val label: String) {
     GITHUB("GitHub"),
     SPEEDTEST("Speed test"),
     QR("QR share"),
+    PRICES("Prices"),
+    RSS("RSS"),
+    MAHSA("Mahsa Alert"),
 }
 
 private data class UtilityEntry(
@@ -132,6 +142,27 @@ private val UTILITIES = listOf(
         UtilityPage.SPEEDTEST,
         "Relay throughput: ping, download and upload timed " +
             "through the Apps Script envelope, with history.",
+    ),
+    UtilityEntry(
+        "prices", "Prices", Icons.Outlined.ShowChart,
+        UtilityPage.PRICES,
+        "Crypto, currency and gold from free no-key APIs " +
+            "(CoinGecko/Binance, Frankfurter, gold-api). " +
+            "Watchlist, search and on-device cache.",
+    ),
+    UtilityEntry(
+        "rss", "RSS", Icons.Outlined.RssFeed,
+        UtilityPage.RSS,
+        "Persian feeds by default (BBC Persian, ISNA, " +
+            "Zoomit, Varzesh3); add or remove any RSS/Atom " +
+            "feed. Articles cached on device.",
+    ),
+    UtilityEntry(
+        "mahsa", "Mahsa Alert", Icons.Outlined.CrisisAlert,
+        UtilityPage.MAHSA,
+        "Mahsa Alert open GeoJSON layers (CC BY 4.0): " +
+            "browse, search and filter places by layer, " +
+            "cached on device.",
     ),
     UtilityEntry(
         "qr", "QR share", Icons.Outlined.QrCode,
@@ -200,6 +231,10 @@ fun UtilitiesScreen(
             "github" -> {
                 GitHubControl.stop()
                 "GitHub activity stopped."
+            }
+            "prices", "rss", "mahsa" -> {
+                UtilityStop.stop(entry.id)
+                "${entry.label} stopped. Refresh resumes."
             }
             else -> null
         }
@@ -288,8 +323,7 @@ fun UtilitiesScreen(
                                     "Stop ${entry.label}",
                                 modifier = Modifier.size(18.dp),
                                 tint = if (entry.page != null) {
-                                    MaterialTheme.colorScheme
-                                        .onSurfaceVariant
+                                    MaterialTheme.colorScheme.error
                                 } else {
                                     MaterialTheme.colorScheme
                                         .outlineVariant
@@ -376,6 +410,15 @@ fun UtilitiesScreen(
         }
         UtilityPage.QR -> UtilityLockGate("qr") {
             QrShareScreen(vm)
+        }
+        UtilityPage.PRICES -> UtilityLockGate("prices") {
+            PricesScreen(vm)
+        }
+        UtilityPage.RSS -> UtilityLockGate("rss") {
+            RssScreen(vm)
+        }
+        UtilityPage.MAHSA -> UtilityLockGate("mahsa") {
+            MahsaScreen(vm)
         }
     }
 }

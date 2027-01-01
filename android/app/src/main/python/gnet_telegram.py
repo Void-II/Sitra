@@ -596,6 +596,7 @@ _ENTITY_TYPES = {
     "MessageEntityCode": "code",
     "MessageEntityPre": "pre",
     "MessageEntityBlockquote": "blockquote",
+    "MessageEntityExpandableBlockquote": "blockquote",
     # Kotlin styles "text_url"/"url"; the old "link" value matched
     # nothing there, so links rendered as plain text.
     "MessageEntityTextUrl": "text_url",
@@ -1070,6 +1071,15 @@ def _message_obj(message):
         reply_to = getattr(message, "reply_to", None)
         reply_to_id = int(
             getattr(reply_to, "reply_to_msg_id", 0) or 0)
+    # Forum topic root id: reply_to_top_id when the reply header
+    # carries it; a direct reply to the topic root message has
+    # only reply_to_msg_id (Kotlin treats topic_id==reply target
+    # the same when filtering, see tgMessageInTopic).
+    topic_id = 0
+    reply_header = getattr(message, "reply_to", None)
+    if reply_header is not None:
+        topic_id = int(getattr(
+            reply_header, "reply_to_top_id", 0) or 0)
     forward_from = ""
     fwd = getattr(message, "fwd_from", None)
     if fwd is not None:
@@ -1084,6 +1094,7 @@ def _message_obj(message):
         "sender_id": sender_id,
         "sender_name": sender_name,
         "reply_to_id": reply_to_id,
+        "topic_id": topic_id,
         # Filled by _Client._serialize (needs an RPC / cache);
         # "" when not a reply or resolution failed.
         "reply_to_text": "",
@@ -1198,6 +1209,8 @@ def _dialog_obj(dialog):
         # owns it locally. Always "" from here.
         "typing": "",
         "is_saved": bool(getattr(entity, "is_self", False)),
+        # Forum supergroup (topics): Channel.forum.
+        "forum": bool(getattr(entity, "forum", False)),
         # Filled by _Client._dialogs from the folder filters.
         "folder_ids": [],
     }
@@ -1226,6 +1239,7 @@ def _entity_dialog_obj(entity):
         "draft": "",
         "typing": "",
         "is_saved": bool(getattr(entity, "is_self", False)),
+        "forum": bool(getattr(entity, "forum", False)),
         "folder_ids": [],
     }
 
@@ -1944,11 +1958,17 @@ class _Client:
             async for dialog in self.client.iter_dialogs(
                     limit=limit, archived=True):
                 obj = _dialog_obj(dialog)
-                obj["archived"] = True
                 if not obj["id"]:
                     continue
+                # Only folder_id==1 dialogs are archived. The
+                # archive-folder response also carries pinned
+                # main-list dialogs; those keep archived=False
+                # (and are added below only if the main page
+                # missed them). Never force archived=True here.
                 if obj["id"] in by_id:
-                    by_id[obj["id"]]["archived"] = True
+                    if obj["archived"]:
+                        by_id[obj["id"]]["archived"] = True
+                    continue
                 else:
                     by_id[obj["id"]] = obj
                     out.append(obj)
@@ -2172,14 +2192,19 @@ class _Client:
             })
         return {"hits": hits, "session": self._session()}
 
-    async def _history(self, chat_id, limit, offset_id):
+    async def _history(self, chat_id, limit, offset_id,
+                       topic_id=0):
         limit = max(1, int(limit))
         # Fetch one extra to know whether older history exists.
         # offset_id=0 -> latest; otherwise messages older than it
-        # (Telethon offset_id is exclusive).
+        # (Telethon offset_id is exclusive). Forum topic: reply_to
+        # = topic root id fetches that topic's thread only.
+        kwargs = {}
+        if int(topic_id or 0):
+            kwargs["reply_to"] = int(topic_id)
         fetched = await self.client.get_messages(
             int(chat_id), limit=limit + 1,
-            offset_id=int(offset_id or 0))
+            offset_id=int(offset_id or 0), **kwargs)
         fetched = [m for m in fetched if m is not None]
         has_more = len(fetched) > limit
         messages = list(reversed(fetched[:limit]))  # ascending
@@ -2253,9 +2278,10 @@ class _Client:
         return obj
 
     async def _send_message(self, chat_id, text, reply_to_id,
-                            quote_text):
+                            quote_text, topic_id=0):
         chat_id = int(chat_id)
         reply_to_id = int(reply_to_id or 0)
+        topic_id = int(topic_id or 0)
         plain, entity_dicts = parse_markdown(text or "")
         tl_entities = _entity_dicts_to_tl(entity_dicts)
         if quote_text and reply_to_id:
@@ -2267,6 +2293,7 @@ class _Client:
                 entities=tl_entities or None,
                 reply_to=types.InputReplyToMessage(
                     reply_to_msg_id=reply_to_id,
+                    top_msg_id=topic_id or None,
                     quote_text=quote_text),
             )
             result = await self.client(request)
@@ -2295,7 +2322,9 @@ class _Client:
             }
         message = await self.client.send_message(
             chat_id, plain,
-            reply_to=reply_to_id or None,
+            # In a forum topic with no specific reply target,
+            # replying to the topic root posts into the topic.
+            reply_to=reply_to_id or topic_id or None,
             formatting_entities=tl_entities,
             parse_mode=None,
         )
@@ -2864,6 +2893,150 @@ class _Client:
         result["session"] = self._session()
         return result
 
+    # -- profile photos / forum topics ------------------------------------
+    async def _profile_photos(self, chat_id, limit=100):
+        """All profile photos, newest first (index 0 = current).
+        Each: {id,date,has_video,width,height,current}. Video
+        profile photos are Photo objects with video_sizes; the
+        still sizes are only the poster frame."""
+        entity = await self.client.get_entity(int(chat_id))
+        photos = await self.client.get_profile_photos(
+            entity, limit=max(1, min(int(limit or 100), 100)))
+        out = []
+        for index, photo in enumerate(photos or []):
+            width = height = 0
+            for size in getattr(photo, "sizes", None) or []:
+                w = int(getattr(size, "w", 0) or 0)
+                h = int(getattr(size, "h", 0) or 0)
+                if w * h >= width * height:
+                    width, height = w, h
+            out.append({
+                "id": str(int(getattr(photo, "id", 0) or 0)),
+                "date": _epoch(getattr(photo, "date", None)),
+                "has_video": bool(
+                    getattr(photo, "video_sizes", None)),
+                "width": width,
+                "height": height,
+                "current": index == 0,
+            })
+        return {"photos": out, "session": self._session()}
+
+    async def _download_profile_photo(self, chat_id, photo_id,
+                                      path):
+        """Download one profile photo by id (photo_id ""/0 =
+        current). Video profile photos download the MP4 via
+        upload.GetFile on the video size's thumb type, so the
+        viewer plays motion instead of the poster frame; any
+        failure there falls back to the still."""
+        entity = await self.client.get_entity(int(chat_id))
+        photos = await self.client.get_profile_photos(
+            entity, limit=100)
+        wanted = str(photo_id or "")
+        photo = None
+        for candidate in photos or []:
+            if not wanted or wanted == "0" or str(int(
+                    getattr(candidate, "id", 0) or 0)) == wanted:
+                photo = candidate
+                break
+        if photo is None:
+            raise ValueError("Profile photo not found")
+        parent = os.path.dirname(os.path.abspath(path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        video_sizes = [
+            v for v in (getattr(photo, "video_sizes", None) or [])
+            if int(getattr(v, "size", 0) or 0) > 0
+            and getattr(v, "type", "")]
+        if video_sizes:
+            video = max(video_sizes, key=lambda v: int(v.size))
+            try:
+                types = _tl["types"]
+                functions = _tl["functions"]
+                location = types.InputPhotoFileLocation(
+                    id=int(photo.id),
+                    access_hash=int(photo.access_hash),
+                    file_reference=bytes(photo.file_reference),
+                    thumb_size=str(video.type))
+                offset = 0
+                total = int(video.size)
+                with open(path, "wb") as handle:
+                    while offset < total:
+                        result = await self.client(
+                            functions.upload.GetFileRequest(
+                                location=location, offset=offset,
+                                limit=512 * 1024))
+                        chunk = getattr(result, "bytes", b"") or b""
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        offset += len(chunk)
+                if offset > 0 and os.path.getsize(path) > 0:
+                    return {
+                        "path": path,
+                        "size": os.path.getsize(path),
+                        "mime": "video/mp4",
+                        "is_video": True,
+                        "photo_id": str(int(photo.id)),
+                        "session": self._session(),
+                    }
+            except Exception as e:
+                self._log(
+                    "profile video download failed, still "
+                    "fallback: {}: {}".format(type(e).__name__, e))
+        saved = await self.client.download_media(photo, file=path)
+        if not saved:
+            raise ValueError("Profile photo download failed")
+        return {
+            "path": saved,
+            "size": os.path.getsize(saved),
+            "mime": "image/jpeg",
+            "is_video": False,
+            "photo_id": str(int(getattr(photo, "id", 0) or 0)),
+            "session": self._session(),
+        }
+
+    async def _topics(self, chat_id, limit=100):
+        """Forum topics via messages.GetForumTopics. Each:
+        {id,title,unread,pinned,closed,last_date,last,
+        last_entities,icon_emoji_id}. Pinned first, then newest
+        activity (server order is already that; keep it)."""
+        functions = _tl["functions"]
+        peer = await self.client.get_input_entity(int(chat_id))
+        result = await self.client(
+            functions.messages.GetForumTopicsRequest(
+                peer=peer, offset_date=0, offset_id=0,
+                offset_topic=0,
+                limit=max(1, min(int(limit or 100), 100))))
+        top_messages = {}
+        for message in getattr(result, "messages", None) or []:
+            if message is not None:
+                top_messages[int(getattr(message, "id", 0)
+                                 or 0)] = message
+        out = []
+        for topic in getattr(result, "topics", None) or []:
+            if _cls(topic) != "ForumTopic":
+                continue
+            top = top_messages.get(int(
+                getattr(topic, "top_message", 0) or 0))
+            last_raw = _raw_text(top) if top is not None else ""
+            out.append({
+                "id": int(getattr(topic, "id", 0) or 0),
+                "title": getattr(topic, "title", "") or "Topic",
+                "unread": int(getattr(
+                    topic, "unread_count", 0) or 0),
+                "pinned": bool(getattr(topic, "pinned", False)),
+                "closed": bool(getattr(topic, "closed", False)),
+                "icon_emoji_id": str(int(getattr(
+                    topic, "icon_emoji_id", 0) or 0)),
+                "last_date": _epoch(getattr(top, "date", None))
+                if top is not None else 0,
+                "last": last_raw or (
+                    _media_label(top) if top is not None else ""),
+                "last_entities": _entities_obj(top, last_raw)
+                if last_raw else [],
+            })
+        return {"topics": out, "session": self._session()}
+
     # -- join / bots / callbacks -------------------------------------------
     async def _join(self, target):
         functions = _tl["functions"]
@@ -2920,6 +3093,8 @@ class _Client:
                 peer=int(chat_id), msg_id=int(msg_id), data=data))
         return {
             "answer": getattr(result, "message", None) or "",
+            # alert=True wants a modal, not a toast.
+            "alert": bool(getattr(result, "alert", False)),
             "url": getattr(result, "url", None) or "",
             "session": self._session(),
         }
@@ -3460,14 +3635,26 @@ class _Client:
                 # GetState now would only burn relay quota.
                 await self._sleep_poll(POLL_INTERVAL, gen)
                 continue
+            # Report every tick to Kotlin: the last-fetch tag,
+            # its spinner and the poll log all hang off these
+            # events. Without them polling was invisible and
+            # the tag aged even while ticks succeeded.
+            self._emit({"type": "poll", "state": "start"})
             try:
                 await self.client(
                     _tl["functions"].updates.GetStateRequest())
                 errors = 0
+                self._emit({"type": "poll", "state": "ok"})
             except asyncio.CancelledError:
+                self._emit({"type": "poll", "state": "stopped"})
                 raise
-            except Exception:
+            except Exception as e:
                 errors += 1  # next tick retries; errors surface on real calls
+                self._emit({
+                    "type": "poll", "state": "error",
+                    "error": "{}: {}".format(type(e).__name__, e),
+                    "errors": errors,
+                })
             interval = POLL_BACKOFF_INTERVAL \
                 if errors >= POLL_ERRORS_BEFORE_BACKOFF \
                 else POLL_INTERVAL
@@ -3766,14 +3953,16 @@ def dialogs(limit):
     return _wrap(lambda: _client._call(_client._dialogs(int(limit))))
 
 
-def history(chat_id, limit, offset_id=0):
+def history(chat_id, limit, offset_id=0, topic_id=0):
     return _wrap(lambda: _client._call(
-        _client._history(chat_id, int(limit), int(offset_id or 0))))
+        _client._history(chat_id, int(limit), int(offset_id or 0), int(topic_id or 0))))
 
 
-def send_message(chat_id, text, reply_to_id=0, quote_text=""):
+def send_message(chat_id, text, reply_to_id=0, quote_text="",
+                 topic_id=0):
     return _wrap(lambda: _client._call(_client._send_message(
-        chat_id, text, reply_to_id, quote_text or "")))
+        chat_id, text, reply_to_id, quote_text or "",
+        int(topic_id or 0))))
 
 
 def edit_message(chat_id, msg_id, text):
@@ -4011,3 +4200,18 @@ def blocked_list():
 def block_user(chat_id, blocked):
     return _wrap(lambda: _client._call(
         _client._block_user(chat_id, bool(blocked))))
+
+
+def profile_photos(chat_id):
+    return _wrap(lambda: _client._call(
+        _client._profile_photos(chat_id)))
+
+
+def download_profile_photo(chat_id, photo_id, path):
+    return _wrap(lambda: _client._call(
+        _client._download_profile_photo(
+            chat_id, str(photo_id or ""), path or "")))
+
+
+def topics(chat_id):
+    return _wrap(lambda: _client._call(_client._topics(chat_id)))
